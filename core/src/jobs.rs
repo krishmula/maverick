@@ -1,14 +1,14 @@
 //! The records of the job funnel: postings found, applications sent, and hiring posts.
 
 use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime};
 
 /// Declares an enum whose variants each have one stored name.
 /// `as_str` and `parse` come from the same list, so they cannot disagree.
 macro_rules! stored_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $name {
             $($variant),+
         }
@@ -67,6 +67,107 @@ stored_enum! {
         Drafted => "drafted",
         Sent => "sent",
         Replied => "replied",
+    }
+}
+
+stored_enum! {
+    /// What an email about an application says.
+    ReplyKind {
+        Received => "received",
+        Rejected => "rejected",
+        Interview => "interview",
+        Assessment => "assessment",
+        TakeHome => "take_home",
+        Other => "other",
+    }
+}
+
+impl ReplyKind {
+    /// The kind in plain words, such as `take-home`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ReplyKind::Received => "application received",
+            ReplyKind::Rejected => "rejection",
+            ReplyKind::Interview => "interview",
+            ReplyKind::Assessment => "assessment",
+            ReplyKind::TakeHome => "take-home",
+            ReplyKind::Other => "not about an application",
+        }
+    }
+}
+
+/// A day, or a day and a time, in the user's time zone, as an email states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Day(Date),
+    At(DateTime),
+}
+
+impl When {
+    /// Reads `2026-12-01` or `2026-12-01T17:00`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Ok(at) = text.parse::<DateTime>() {
+            return Some(When::At(at));
+        }
+        text.parse::<Date>().ok().map(When::Day)
+    }
+
+    /// The form `parse` reads.
+    pub fn as_text(self) -> String {
+        match self {
+            When::Day(day) => day.to_string(),
+            When::At(at) => at.strftime("%Y-%m-%dT%H:%M").to_string(),
+        }
+    }
+
+    pub fn date(self) -> Date {
+        match self {
+            When::Day(day) => day,
+            When::At(at) => at.date(),
+        }
+    }
+}
+
+/// An email about an application, as Maverick read it, and the record it was matched to.
+/// The Gmail message id identifies it, so each email is handled once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmailReply {
+    pub message_id: String,
+    pub thread_id: String,
+    /// The email address of the profile whose inbox holds it.
+    pub account: String,
+    pub received_at: Timestamp,
+    pub sender: String,
+    pub subject: String,
+    pub kind: ReplyKind,
+    pub company: Option<String>,
+    pub role: Option<String>,
+    /// The link of the posting it is about, when exactly one posting matched.
+    pub posting: Option<String>,
+    /// The tracker row of the application it is about, when one matched.
+    pub sheet_row: Option<u32>,
+    /// The link of the application it is about, or the one to record for the posting.
+    pub application: Option<String>,
+    /// The deadline the email states, such as for a take-home.
+    pub deadline: Option<When>,
+    /// When the interview is, if the email says.
+    pub interview_at: Option<When>,
+    /// What the email says, in one sentence.
+    pub summary: String,
+    /// True when this email is what showed the posting was applied to.
+    pub newly_applied: bool,
+}
+
+impl EmailReply {
+    /// The company and role, as one line for a card or a log.
+    pub fn job(&self) -> String {
+        match (self.role.as_deref(), self.company.as_deref()) {
+            (Some(role), Some(company)) => format!("{role} at {company}"),
+            (None, Some(company)) => company.to_owned(),
+            (Some(role), None) => role.to_owned(),
+            (None, None) => self.subject.clone(),
+        }
     }
 }
 

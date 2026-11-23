@@ -226,7 +226,7 @@ fn names_a_us_place(place: &str) -> bool {
 }
 
 /// Lowercase words. Letters, digits, `+` and `#` stay in a word, and so does a hyphen inside one.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut words = Vec::new();
     let mut word = String::new();

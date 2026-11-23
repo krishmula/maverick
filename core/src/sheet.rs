@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::credentials::Password;
 use crate::google::{self, Client};
-use crate::jobs::{Posting, Stage};
+use crate::jobs::{ApplicationStatus, EmailReply, Posting, ReplyKind, Stage};
 use crate::tracker::{self, APPLICATIONS, HIRING_POSTS, POSTINGS, Tracker};
 use crate::xlsx::{Cell, Row, Sheet};
 
@@ -95,6 +95,18 @@ pub struct Snapshot {
     pub rows: HashMap<String, u32>,
     /// The `Found` tab's columns by header, counting from 0.
     pub columns: HashMap<String, u32>,
+    /// The applications tab's columns by header, counting from 0.
+    pub application_columns: HashMap<String, u32>,
+}
+
+/// One cell to change, only while it still says one of `from`.
+#[derive(Debug, PartialEq)]
+pub struct Guarded {
+    /// The cell, such as `Found!H12`.
+    pub cell: String,
+    /// What the cell may say now, ignoring case, for the change to go in.
+    pub from: &'static [&'static str],
+    pub to: String,
 }
 
 /// One open session on the sheet: the sheet and a fresh access token for its account.
@@ -131,6 +143,11 @@ impl Session {
             .find(|sheet| sheet.name == POSTINGS)
             .ok_or("the sheet has no Found tab")?;
         let columns = header(found);
+        let application_columns = sheets
+            .iter()
+            .find(|sheet| sheet.name == APPLICATIONS)
+            .map(header)
+            .unwrap_or_default();
         let link_column = *columns.get("Link").ok_or("the Found tab has no Link column")?;
         let rows = found
             .rows
@@ -142,7 +159,12 @@ impl Session {
                 (!link.is_empty()).then_some((link, row.number))
             })
             .collect();
-        Ok(Snapshot { tracker, rows, columns })
+        Ok(Snapshot {
+            tracker,
+            rows,
+            columns,
+            application_columns,
+        })
     }
 
     /// Writes each decision into its row, if the row still says found. Returns how many it wrote.
@@ -165,26 +187,12 @@ impl Session {
         }
 
         // Read the status of each row again now: another scorer may have decided it since the pass began.
-        let ranges: Vec<String> = targets
+        let cells: Vec<String> = targets.iter().map(|(_, row)| cell_address(status, *row)).collect();
+        let still_found: Vec<bool> = self
+            .current(&cells)
+            .await?
             .iter()
-            .map(|(_, row)| format!("ranges={}", encoded(&cell_address(status, *row))))
-            .collect();
-        let current = google::call(
-            &self.token,
-            "GET",
-            &self.url(&format!("/values:batchGet?{}", ranges.join("&"))),
-            None,
-        )
-        .await?;
-        let still_found: Vec<bool> = current["valueRanges"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|range| {
-                range["values"][0][0]
-                    .as_str()
-                    .is_some_and(|text| text.trim().eq_ignore_ascii_case("found"))
-            })
+            .map(|text| text.trim().eq_ignore_ascii_case("found"))
             .collect();
 
         let fields = [
@@ -216,6 +224,51 @@ impl Session {
         Ok(written)
     }
 
+    /// What each cell says now, in order. An empty cell is empty text.
+    async fn current(&self, cells: &[String]) -> Result<Vec<String>, String> {
+        let ranges: Vec<String> = cells.iter().map(|cell| format!("ranges={}", encoded(cell))).collect();
+        let reply = google::call(
+            &self.token,
+            "GET",
+            &self.url(&format!("/values:batchGet?{}", ranges.join("&"))),
+            None,
+        )
+        .await?;
+        let mut said: Vec<String> = reply["valueRanges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|range| range["values"][0][0].as_str().unwrap_or_default().to_owned())
+            .collect();
+        said.resize(cells.len(), String::new());
+        Ok(said)
+    }
+
+    /// Writes what the email replies changed: a posting applied to, an application rejected.
+    /// Each cell changes only while it still says what Maverick expects, so a row someone else
+    /// changed is never overwritten. Returns how many cells it wrote.
+    pub async fn write_replies(&self, snapshot: &Snapshot, replies: &[EmailReply]) -> Result<usize, String> {
+        let changes = reply_changes(snapshot, replies);
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let cells: Vec<String> = changes.iter().map(|change| change.cell.clone()).collect();
+        let now = self.current(&cells).await?;
+        let data: Vec<Value> = changes
+            .iter()
+            .zip(&now)
+            .filter(|(change, said)| change.from.iter().any(|from| said.trim().eq_ignore_ascii_case(from)))
+            .map(|(change, _)| json!({ "range": change.cell, "values": [[change.to]] }))
+            .collect();
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let written = data.len();
+        let body = json!({ "valueInputOption": "RAW", "data": data });
+        google::call(&self.token, "POST", &self.url("/values:batchUpdate"), Some(&body)).await?;
+        Ok(written)
+    }
+
     /// Adds postings intake found as new rows at the end of the Found tab.
     pub async fn append_found(&self, snapshot: &Snapshot, postings: &[Posting]) -> Result<usize, String> {
         if postings.is_empty() {
@@ -239,6 +292,49 @@ impl Session {
         google::call(&self.token, "POST", &url, Some(&json!({ "values": rows }))).await?;
         Ok(postings.len())
     }
+}
+
+/// The cells the replies change. A posting becomes Applied while its row says Found or Review,
+/// and an application becomes Rejected while its row says Pending. One change per cell.
+pub fn reply_changes(snapshot: &Snapshot, replies: &[EmailReply]) -> Vec<Guarded> {
+    let mut changes: Vec<Guarded> = Vec::new();
+    let mut add = |change: Guarded| {
+        if !changes.iter().any(|known| known.cell == change.cell) {
+            changes.push(change);
+        }
+    };
+    let found_status = snapshot.columns.get("Status").copied();
+    let application_status = snapshot.application_columns.get("Status").copied();
+    for reply in replies.iter().filter(|reply| reply.kind != ReplyKind::Other) {
+        if let (Some(column), Some(row)) = (
+            found_status,
+            reply.posting.as_ref().and_then(|link| snapshot.rows.get(link)),
+        ) {
+            add(Guarded {
+                cell: cell_address(column, *row),
+                from: &["Found", "Review"],
+                to: stage_label(Stage::Applied),
+            });
+        }
+        if reply.kind == ReplyKind::Rejected
+            && let (Some(column), Some(row)) = (application_status, reply.sheet_row)
+        {
+            add(Guarded {
+                cell: tab_cell(APPLICATIONS, column, row),
+                from: &["Pending"],
+                to: status_label(ApplicationStatus::Rejected),
+            });
+        }
+    }
+    changes
+}
+
+/// The tracker's word for an application status, such as `Rejected`.
+fn status_label(status: ApplicationStatus) -> String {
+    let name = status.as_str();
+    let mut label = name[..1].to_uppercase();
+    label.push_str(&name[1..]);
+    label
 }
 
 /// The tracker's word for a stage, such as `Review`.
@@ -341,7 +437,12 @@ fn grid_sheets(reply: &Value) -> Vec<Sheet> {
 
 /// `Found!H12` for column 7 of row 12.
 fn cell_address(column: u32, row: u32) -> String {
-    format!("{POSTINGS}!{}{row}", column_letters(column))
+    tab_cell(POSTINGS, column, row)
+}
+
+/// `Sheet1!C4` for column 2 of row 4 of `Sheet1`.
+fn tab_cell(tab: &str, column: u32, row: u32) -> String {
+    format!("{tab}!{}{row}", column_letters(column))
 }
 
 fn column_letters(mut column: u32) -> String {
@@ -460,5 +561,78 @@ mod tests {
         assert_eq!(new_row_value(&posting, "Link"), json!("https://simplify.jobs/p/1"));
         assert_eq!(new_row_value(&posting, "Something else"), json!(""));
         assert_eq!(stage_label(Stage::Found), "Found");
+    }
+
+    #[test]
+    fn replies_change_a_found_or_review_row_to_applied_and_a_pending_application_to_rejected() {
+        let columns = |names: &[&str]| -> HashMap<String, u32> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(at, name)| ((*name).to_owned(), at as u32))
+                .collect()
+        };
+        let snapshot = Snapshot {
+            tracker: Tracker::default(),
+            rows: HashMap::from([("https://simplify.jobs/p/1".to_owned(), 12)]),
+            columns: columns(&[
+                "Found at",
+                "Source",
+                "Company",
+                "Title",
+                "Location",
+                "Link",
+                "Email subject",
+                "Status",
+            ]),
+            application_columns: columns(&["Company", "Applied On", "Status", "Notes"]),
+        };
+        let reply = |id: &str, kind: ReplyKind, posting: Option<&str>, row: Option<u32>| EmailReply {
+            message_id: id.into(),
+            thread_id: id.into(),
+            account: "ada@example.com".into(),
+            received_at: "2026-11-23T16:00:00Z".parse().unwrap(),
+            sender: "no-reply@ashbyhq.com".into(),
+            subject: "Your application".into(),
+            kind,
+            company: None,
+            role: None,
+            posting: posting.map(Into::into),
+            sheet_row: row,
+            application: None,
+            deadline: None,
+            interview_at: None,
+            summary: String::new(),
+            newly_applied: false,
+        };
+        let changes = reply_changes(
+            &snapshot,
+            &[
+                reply("m1", ReplyKind::Received, Some("https://simplify.jobs/p/1"), None),
+                reply("m2", ReplyKind::Interview, Some("https://simplify.jobs/p/1"), None),
+                reply(
+                    "m3",
+                    ReplyKind::Rejected,
+                    Some("https://simplify.jobs/p/not-in-sheet"),
+                    Some(4),
+                ),
+                reply("m4", ReplyKind::Interview, None, Some(5)),
+            ],
+        );
+        assert_eq!(
+            changes,
+            [
+                Guarded {
+                    cell: "Found!H12".into(),
+                    from: &["Found", "Review"],
+                    to: "Applied".into(),
+                },
+                Guarded {
+                    cell: "Sheet1!C4".into(),
+                    from: &["Pending"],
+                    to: "Rejected".into(),
+                },
+            ]
+        );
     }
 }

@@ -59,8 +59,18 @@ fn simplify_id(link: &str) -> Option<&str> {
 }
 
 /// The address used to spot the same posting arriving by two routes.
-fn comparable(address: &str) -> String {
+pub(crate) fn comparable(address: &str) -> String {
     apply::posting_address(address).unwrap_or_else(|| address.split(['?', '#']).next().unwrap_or("").to_owned())
+}
+
+/// The comparable address of every posting in `known`, from its link and its own address.
+pub(crate) fn seen_addresses(known: &[Posting]) -> HashSet<String> {
+    known
+        .iter()
+        .flat_map(|posting| [Some(posting_address(&posting.link)), posting.address.clone()])
+        .flatten()
+        .map(|address| comparable(&address))
+        .collect()
 }
 
 /// The listings in `list` that are open, software jobs, posted in the window before `now`,
@@ -73,12 +83,7 @@ pub fn new_postings(list: &str, known: &[Posting], now: Timestamp) -> Result<Vec
         .filter_map(|posting| simplify_id(&posting.link))
         .map(str::to_owned)
         .collect();
-    let mut seen_addresses: HashSet<String> = known
-        .iter()
-        .flat_map(|posting| [Some(posting_address(&posting.link)), posting.address.clone()])
-        .flatten()
-        .map(|address| comparable(&address))
-        .collect();
+    let mut seen_addresses = seen_addresses(known);
     let since = now.as_second() - WINDOW.as_secs();
     let mut found = Vec::new();
     for listing in listings {

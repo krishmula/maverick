@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::calendar::{self, Event, Slot};
 use crate::google;
+use crate::jobs::{EmailReply, ReplyKind, When};
 use crate::providers::{self, Job};
 use crate::ticktick::{self, Agenda, Due, Entry, NewTask, Priority, Project};
 
@@ -695,6 +696,15 @@ fn list_named(name: Option<&str>, lists: &[Project]) -> (String, String) {
     })
 }
 
+/// The list for job search tasks: the first open list whose name holds "job", or else the Inbox.
+fn job_list(lists: &[Project]) -> (String, String) {
+    let job_list = lists
+        .iter()
+        .find(|list| !list.closed && list.name.to_lowercase().contains("job"))
+        .map(|list| list.name.as_str());
+    list_named(job_list, lists)
+}
+
 /// The task Mav suggests after an application goes through: follow up in a week, at 10:00.
 pub fn follow_up(posting: &str, applied: &ZonedDateTime, lists: &[Project]) -> Option<Action> {
     let due = applied
@@ -703,11 +713,7 @@ pub fn follow_up(posting: &str, applied: &ZonedDateTime, lists: &[Project]) -> O
         .ok()?
         .to_datetime(Time::constant(10, 0, 0, 0));
     let due = due.to_zoned_datetime(applied.time_zone().clone()).ok()?;
-    let job_list = lists
-        .iter()
-        .find(|list| !list.closed && list.name.to_lowercase().contains("job"))
-        .map(|list| list.name.as_str());
-    let (list_id, list) = list_named(job_list, lists);
+    let (list_id, list) = job_list(lists);
     Some(Action::Task {
         task: NewTask {
             title: format!("Follow up on {posting}"),
@@ -717,6 +723,100 @@ pub fn follow_up(posting: &str, applied: &ZonedDateTime, lists: &[Project]) -> O
             priority: Priority::Medium,
         },
         list,
+    })
+}
+
+/// How long a prep block before an interview lasts.
+const PREP_MINUTES: i64 = 60;
+
+/// The cards Mav offers for an email reply about an application. An interview at a stated time
+/// gets a prep block in the free time just before it; one with no time yet gets a task to reply
+/// and schedule it. An assessment or a take-home gets a task due at its deadline, if the email
+/// states one. A confirmation for a posting not known as applied gets the usual follow-up.
+pub fn reply_cards(reply: &EmailReply, context: &Context) -> Vec<Action> {
+    let job = reply.job();
+    let (list_id, list) = job_list(&context.lists);
+    let task = |title: String, due: Option<Due>, remind_before: Option<i64>| Action::Task {
+        task: NewTask {
+            title,
+            list_id: list_id.clone(),
+            due,
+            remind_before,
+            priority: Priority::High,
+        },
+        list: list.clone(),
+    };
+    let due_at = |when: When| match when {
+        When::Day(day) => Some(Due::Day(day)),
+        When::At(at) => at.to_zoned_datetime(context.zone().clone()).ok().map(Due::At),
+    };
+    match reply.kind {
+        ReplyKind::Received => follow_up(
+            &job,
+            &reply.received_at.to_zoned_datetime(context.zone().clone()),
+            &context.lists,
+        )
+        .into_iter()
+        .collect(),
+        ReplyKind::Interview => {
+            let start = match reply.interview_at {
+                Some(When::At(at)) => at.to_zoned_datetime(context.zone().clone()).ok(),
+                _ => None,
+            };
+            match start {
+                Some(start) => prep_block(&job, &start, context).into_iter().collect(),
+                None => {
+                    let due = reply
+                        .deadline
+                        .and_then(due_at)
+                        .or_else(|| crate::mail::next_morning(&context.now).map(Due::At));
+                    vec![task(format!("Reply to schedule the interview for {job}"), due, Some(0))]
+                }
+            }
+        }
+        ReplyKind::Assessment | ReplyKind::TakeHome => {
+            let what = if reply.kind == ReplyKind::Assessment {
+                "online assessment"
+            } else {
+                "take-home"
+            };
+            let due = reply.deadline.and_then(due_at);
+            // A day-long deadline reminds at 9:00 that day; a timed one a day ahead.
+            let remind = match &due {
+                Some(Due::Day(_)) => Some(0),
+                Some(Due::At(_)) => Some(24 * 60),
+                None => None,
+            };
+            vec![task(format!("Finish the {what} for {job}"), due, remind)]
+        }
+        ReplyKind::Rejected | ReplyKind::Other => Vec::new(),
+    }
+}
+
+/// A prep block in the latest free stretch that ends by the interview, on its day or the day
+/// before, and not in the past. `None` when the calendar has no such stretch.
+fn prep_block(job: &str, interview: &ZonedDateTime, context: &Context) -> Option<Action> {
+    let length = PREP_MINUTES.minutes();
+    let days = [interview.date().checked_sub(1.days()).ok()?, interview.date()];
+    let (start, end) = days
+        .iter()
+        .flat_map(|day| calendar::free_slots(&context.events, *day, &context.now))
+        .filter_map(|slot| {
+            let end = slot.end.clone().min(interview.clone());
+            let start = end.checked_sub(length).ok()?;
+            (start >= slot.start).then_some((start, end))
+        })
+        .next_back()?;
+    let clashes = calendar::clashes(&context.events, &start, &end)
+        .into_iter()
+        .map(|event| event.title.clone())
+        .collect();
+    Some(Action::Block {
+        title: format!("Prep for the {job} interview"),
+        start,
+        end,
+        clashes,
+        profile: None,
     })
 }
 
@@ -1070,5 +1170,122 @@ mod tests {
         assert_eq!(action.facts()[0], ("List", "Job search".to_owned()));
         assert_eq!(action.facts()[1], ("Due", "Sun 29 Nov · 10:00".to_owned()));
         assert_eq!(action.facts()[2], ("Remind", "at the due time".to_owned()));
+    }
+
+    fn email(kind: ReplyKind) -> EmailReply {
+        EmailReply {
+            message_id: "m1".into(),
+            thread_id: "t1".into(),
+            account: "ada@example.com".into(),
+            received_at: "2026-11-22T18:00:00Z".parse().unwrap(),
+            sender: "no-reply@ashbyhq.com".into(),
+            subject: "Next steps".into(),
+            kind,
+            company: Some("Ramp".into()),
+            role: Some("Backend Engineer".into()),
+            posting: None,
+            sheet_row: None,
+            application: None,
+            deadline: None,
+            interview_at: None,
+            summary: "Ramp wrote.".into(),
+            newly_applied: false,
+        }
+    }
+
+    fn only_task(actions: Vec<Action>) -> (NewTask, String) {
+        match actions.as_slice() {
+            [Action::Task { task, list }] => (task.clone(), list.clone()),
+            other => panic!("expected one task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_interview_at_a_set_time_gets_a_prep_block_in_the_free_time_just_before_it() {
+        let context = context();
+        let mut invite = email(ReplyKind::Interview);
+        invite.interview_at = Some(When::At(date(2026, 11, 23).at(11, 30, 0, 0)));
+        let cards = reply_cards(&invite, &context);
+        let [
+            Action::Block {
+                title,
+                start,
+                end,
+                clashes,
+                profile,
+            },
+        ] = cards.as_slice()
+        else {
+            panic!("expected one block, got {cards:?}");
+        };
+        // The screen fills 10:00 to 11:00, so the last free hour before 11:30 is 9:00 to 10:00.
+        assert_eq!(title, "Prep for the Backend Engineer at Ramp interview");
+        assert_eq!(start.strftime("%F %H:%M").to_string(), "2026-11-23 09:00");
+        assert_eq!(end.strftime("%H:%M").to_string(), "10:00");
+        assert!(clashes.is_empty());
+        assert_eq!(profile, &None);
+
+        // An interview so soon that no free hour comes before it gets no block.
+        invite.interview_at = Some(When::At(date(2026, 11, 22).at(16, 30, 0, 0)));
+        assert!(reply_cards(&invite, &context).is_empty());
+    }
+
+    #[test]
+    fn an_interview_with_no_time_gets_a_task_to_reply_by_the_next_morning() {
+        let context = context();
+        let (task, list) = only_task(reply_cards(&email(ReplyKind::Interview), &context));
+        assert_eq!(
+            task.title,
+            "Reply to schedule the interview for Backend Engineer at Ramp"
+        );
+        assert_eq!(list, "Job search");
+        assert_eq!(task.list_id, "p1");
+        assert_eq!(task.priority, Priority::High);
+        assert_eq!(
+            due_label(task.due.as_ref().unwrap()),
+            due_label(&Due::At(
+                date(2026, 11, 23).at(10, 0, 0, 0).in_tz("America/Los_Angeles").unwrap()
+            ))
+        );
+        let mut by_friday = email(ReplyKind::Interview);
+        by_friday.deadline = Some(When::Day(date(2026, 11, 27)));
+        let (task, _) = only_task(reply_cards(&by_friday, &context));
+        assert_eq!(task.due, Some(Due::Day(date(2026, 11, 27))));
+    }
+
+    #[test]
+    fn an_assessment_or_take_home_is_due_at_its_deadline() {
+        let context = context();
+        let mut take_home = email(ReplyKind::TakeHome);
+        take_home.deadline = Some(When::At(date(2026, 11, 30).at(23, 59, 0, 0)));
+        let (task, _) = only_task(reply_cards(&take_home, &context));
+        assert_eq!(task.title, "Finish the take-home for Backend Engineer at Ramp");
+        assert_eq!(
+            task.due,
+            Some(Due::At(
+                date(2026, 11, 30)
+                    .at(23, 59, 0, 0)
+                    .in_tz("America/Los_Angeles")
+                    .unwrap()
+            ))
+        );
+        assert_eq!(task.remind_before, Some(24 * 60));
+
+        let mut assessment = email(ReplyKind::Assessment);
+        assessment.deadline = Some(When::Day(date(2026, 11, 25)));
+        let (task, _) = only_task(reply_cards(&assessment, &context));
+        assert_eq!(task.title, "Finish the online assessment for Backend Engineer at Ramp");
+        assert_eq!(task.remind_before, Some(0));
+        let (task, _) = only_task(reply_cards(&email(ReplyKind::Assessment), &context));
+        assert_eq!((task.due, task.remind_before), (None, None));
+    }
+
+    #[test]
+    fn a_confirmation_gets_the_follow_up_and_a_rejection_gets_nothing() {
+        let context = context();
+        let (task, _) = only_task(reply_cards(&email(ReplyKind::Received), &context));
+        assert_eq!(task.title, "Follow up on Backend Engineer at Ramp");
+        assert!(matches!(&task.due, Some(Due::At(at)) if at.date() == date(2026, 11, 29)));
+        assert!(reply_cards(&email(ReplyKind::Rejected), &context).is_empty());
     }
 }

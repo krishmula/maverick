@@ -74,6 +74,39 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX chat_lines_by_chat ON chat_lines (chat_id, id);
 ",
+    "
+    CREATE TABLE mail_seen (
+        message_id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        seen_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE mail_searches (
+        account TEXT PRIMARY KEY,
+        searched_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE replies (
+        message_id TEXT PRIMARY KEY REFERENCES mail_seen (message_id),
+        thread_id TEXT NOT NULL,
+        account TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('received', 'rejected', 'interview', 'assessment', 'take_home', 'other')),
+        company TEXT,
+        role TEXT,
+        posting TEXT,
+        sheet_row INTEGER,
+        application TEXT,
+        deadline TEXT,
+        interview_at TEXT,
+        summary TEXT NOT NULL,
+        newly_applied INTEGER NOT NULL CHECK (newly_applied IN (0, 1)),
+        synced INTEGER NOT NULL DEFAULT 0 CHECK (synced IN (0, 1)),
+        offered INTEGER NOT NULL DEFAULT 0 CHECK (offered IN (0, 1))
+    ) STRICT;
+",
 ];
 
 pub struct Store {
@@ -210,34 +243,7 @@ impl Store {
     /// A posting whose link the store already holds is left as it is.
     pub fn add_found(&mut self, postings: &[Posting]) -> Result<usize, StoreError> {
         let write = self.db.transaction()?;
-        let mut added = 0;
-        {
-            let mut insert = write.prepare(
-                "INSERT INTO postings
-                     (link, found_at, source, company, title, location, email_subject, stage, score, variant, flags,
-                      notes, address, sponsorship)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT (link) DO NOTHING",
-            )?;
-            for found in postings {
-                added += insert.execute(params![
-                    found.link,
-                    found.found_at.to_string(),
-                    found.source,
-                    found.company,
-                    found.title,
-                    found.location,
-                    found.email_subject,
-                    found.stage.as_str(),
-                    found.score,
-                    found.variant,
-                    found.flags,
-                    found.notes,
-                    found.address,
-                    found.sponsorship.map(Sponsorship::as_str),
-                ])?;
-            }
-        }
+        let added = insert_found(&write, postings)?;
         write.commit()?;
         Ok(added)
     }
@@ -355,8 +361,40 @@ impl Store {
     }
 }
 
+/// Adds found postings inside a write that is already open, and returns how many were new.
+/// A posting whose link the store already holds is left as it is.
+pub(crate) fn insert_found(write: &Connection, postings: &[Posting]) -> Result<usize, StoreError> {
+    let mut insert = write.prepare(
+        "INSERT INTO postings
+             (link, found_at, source, company, title, location, email_subject, stage, score, variant, flags,
+              notes, address, sponsorship)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT (link) DO NOTHING",
+    )?;
+    let mut added = 0;
+    for found in postings {
+        added += insert.execute(params![
+            found.link,
+            found.found_at.to_string(),
+            found.source,
+            found.company,
+            found.title,
+            found.location,
+            found.email_subject,
+            found.stage.as_str(),
+            found.score,
+            found.variant,
+            found.flags,
+            found.notes,
+            found.address,
+            found.sponsorship.map(Sponsorship::as_str),
+        ])?;
+    }
+    Ok(added)
+}
+
 /// Reads a text column that this file wrote, such as a state name or a time.
-fn stored<T>(row: &Row<'_>, column: usize, parse: impl Fn(&str) -> Option<T>) -> Result<T, StoreError> {
+pub(crate) fn stored<T>(row: &Row<'_>, column: usize, parse: impl Fn(&str) -> Option<T>) -> Result<T, StoreError> {
     let text: String = row.get(column)?;
     parse(&text).ok_or_else(|| {
         StoreError::FromSqlConversionFailure(

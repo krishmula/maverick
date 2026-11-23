@@ -97,16 +97,19 @@ pub enum Job {
     Mav,
     Forms,
     Scoring,
+    /// Reading email replies about applications.
+    Mail,
 }
 
 impl Job {
-    pub const ALL: [Job; 3] = [Job::Mav, Job::Forms, Job::Scoring];
+    pub const ALL: [Job; 4] = [Job::Mav, Job::Forms, Job::Scoring, Job::Mail];
 
     pub fn name(self) -> &'static str {
         match self {
             Job::Mav => "Mav chat",
             Job::Forms => "Form filling",
             Job::Scoring => "Scoring",
+            Job::Mail => "Email replies",
         }
     }
 }
@@ -156,6 +159,8 @@ pub struct Choices {
     pub forms: Option<Choice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring: Option<Choice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<Choice>,
 }
 
 pub fn choices_path() -> Option<PathBuf> {
@@ -194,6 +199,7 @@ impl Choices {
             Job::Mav => &self.mav,
             Job::Forms => &self.forms,
             Job::Scoring => &self.scoring,
+            Job::Mail => &self.mail,
         };
         chosen.clone().unwrap_or_default()
     }
@@ -203,6 +209,7 @@ impl Choices {
             Job::Mav => &mut self.mav,
             Job::Forms => &mut self.forms,
             Job::Scoring => &mut self.scoring,
+            Job::Mail => &mut self.mail,
         };
         *slot = Some(choice);
     }
