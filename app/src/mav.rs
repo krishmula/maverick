@@ -553,10 +553,12 @@ impl Mav {
         cx.notify();
     }
 
-    /// Offers a proposal Mav came up with itself, such as a follow-up after an application.
-    pub fn suggest(&mut self, why: String, action: Action, cx: &mut Context<Self>) {
+    /// Offers proposals Mav came up with itself, such as a follow-up after an application.
+    pub fn suggest(&mut self, why: String, actions: Vec<Action>, cx: &mut Context<Self>) {
         self.push(Item::Said(Speaker::Mav, why));
-        self.push(Item::Proposal(Box::new(action), Card::Proposed));
+        for action in actions {
+            self.push(Item::Proposal(Box::new(action), Card::Proposed));
+        }
         cx.notify();
     }
 

@@ -309,12 +309,128 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `maverick mail [--dry-run]`: reads email replies about applications and Notify.careers alerts
+/// in every profile's Gmail, and applies what they change. With `--dry-run` it prints what it
+/// found, what it would change and the cards Mav would offer, and writes nothing.
+pub fn mail(dry_run: bool) -> Result<(), Box<dyn Error>> {
+    use maverick_core::mail::{self, Offers};
+    use maverick_core::mav::Context;
+
+    let database = maverick_core::database_path().ok_or("this system has no application data directory")?;
+    let runtime = runtime()?;
+    if !dry_run {
+        let pass = runtime.block_on(async {
+            let sheet = maverick_core::sheet::linked_session().await?;
+            if let Some(session) = &sheet {
+                println!("Reading and writing the tracker sheet {:?}.", session.sheet.name);
+            }
+            maverick_core::funnel::run_mail(&database, sheet).await
+        })?;
+        let report = pass.mail?;
+        for reply in &report.replies {
+            print_reply(reply);
+        }
+        println!("{}", report.summary());
+        match pass.written {
+            Some(Ok(count)) => println!("{count} changes written to the tracker sheet."),
+            Some(Err(error)) => println!("The tracker sheet was not updated: {error}"),
+            None => {}
+        }
+        println!("Mav offers the cards in the app after its next pass.");
+        return Ok(());
+    }
+
+    let (read, offers) = runtime.block_on(async {
+        let read = mail::read(&database, jiff::Timestamp::now()).await?;
+        let offers = if read.replies.iter().any(mail::wants_cards) {
+            Context::read(jiff::ZonedDateTime::now())
+                .await
+                .map(|context| mail::offers(&read.replies, &context))
+        } else {
+            Ok(Offers::default())
+        };
+        Ok::<_, String>((read, offers))
+    })?;
+    println!("Dry run: nothing is written.");
+    for reply in &read.replies {
+        print_reply(reply);
+    }
+    for (_, posting) in &read.postings {
+        println!(
+            "  [Notify] {} at {} ({}) would be added as found",
+            posting.title,
+            posting.company,
+            posting_address(&posting.link)
+        );
+    }
+    println!(
+        "{} messages read: {} replies, {} Notify postings, {} about something else; {} wait for the next run.",
+        read.seen.len(),
+        read.replies.len(),
+        read.postings.len(),
+        read.unrelated,
+        read.waiting
+    );
+    for note in &read.notes {
+        println!("Note: {note}");
+    }
+    match offers {
+        Ok(offers) => {
+            for offer in offers.offers {
+                println!("Mav would offer: {}", offer.why);
+                for action in offer.actions {
+                    println!("  [{}] {}", action.kind(), action.title());
+                    for (label, value) in action.facts() {
+                        println!("      {label:<8} {value}");
+                    }
+                }
+            }
+        }
+        Err(error) => println!("The cards Mav would offer could not be made: {error}"),
+    }
+    Ok(())
+}
+
+/// What an email reply is, what it matched, and what it changes, for the terminal.
+fn print_reply(reply: &maverick_core::jobs::EmailReply) {
+    use maverick_core::jobs::ReplyKind;
+
+    println!(
+        "  [{}] {} | {:?} from {}",
+        reply.kind.name(),
+        reply.job(),
+        reply.subject,
+        reply.sender
+    );
+    println!("      {}", reply.summary);
+    let mut changes = Vec::new();
+    match &reply.posting {
+        Some(link) if reply.newly_applied => changes.push(format!("marks {link} applied")),
+        Some(link) => changes.push(format!("is about {link}")),
+        None => changes.push("matched no single posting".to_owned()),
+    }
+    if reply.kind == ReplyKind::Rejected {
+        match (reply.sheet_row, &reply.application) {
+            (Some(row), _) => changes.push(format!("marks the application in tracker row {row} rejected")),
+            (None, Some(link)) => changes.push(format!("marks the application {link} rejected")),
+            (None, None) => changes.push("matched no application".to_owned()),
+        }
+    }
+    if let Some(deadline) = reply.deadline {
+        changes.push(format!("due {}", deadline.as_text()));
+    }
+    if let Some(at) = reply.interview_at {
+        changes.push(format!("interview at {}", at.as_text()));
+    }
+    println!("      {}", changes.join("; "));
+}
+
 /// `maverick models <list|check|key|forget|use>`: sets up the models Maverick runs.
 pub fn models(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use maverick_core::credentials::Password;
     use maverick_core::providers::{self, Choice, Choices, Job, Provider, Status};
 
-    const USAGE: &str = "usage: maverick models list | check [provider] | key <provider> < key-file | forget <provider> | use <mav|forms|scoring> <provider> [model]";
+    const USAGE: &str = "usage: maverick models list | check [provider] | key <provider> < key-file | forget <provider> | use <mav|forms|scoring|mail> <provider> [model]";
     let provider_named = |name: &str| -> Result<Provider, Box<dyn Error>> {
         let wanted = name.to_lowercase().replace([' ', '-'], "");
         Provider::ALL
@@ -375,6 +491,7 @@ pub fn models(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 "mav" => Job::Mav,
                 "forms" => Job::Forms,
                 "scoring" => Job::Scoring,
+                "mail" => Job::Mail,
                 _ => return Err(USAGE.into()),
             };
             let choice = Choice {

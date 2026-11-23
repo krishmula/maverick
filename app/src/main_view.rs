@@ -242,7 +242,7 @@ impl MainView {
             for title in new {
                 if let Some(action) = maverick_core::mav::follow_up(&title, &now, &mav.lists()) {
                     let why = format!("Your application for {title} went through. Follow up in a week?");
-                    mav.suggest(why, action, cx);
+                    mav.suggest(why, vec![action], cx);
                 }
             }
         });
@@ -382,9 +382,23 @@ impl MainView {
         }));
     }
 
-    /// Shows the lists and the status a funnel pass left.
+    /// Shows the lists and the status a funnel pass left, and offers the cards the email asked for.
     fn refresh(&mut self, refreshed: Refreshed, window: &mut Window, cx: &mut Context<Self>) {
         self.funnel_status = Some(refreshed.status);
+        if let Some(offers) = refreshed.offers {
+            self.mav.update(cx, |mav, cx| {
+                for offer in offers.offers {
+                    mav.suggest(offer.why, offer.actions, cx);
+                }
+            });
+            // Marked only once the cards are in Mav, so a pass that never reached the window offers them again.
+            let marked = self.browser.read(cx).database().map(|database| {
+                maverick_core::store::Store::open(&database).and_then(|mut store| store.mark_offered(&offers.settled))
+            });
+            if let Some(Err(error)) = marked {
+                eprintln!("maverick: could not mark the email cards as offered: {error}");
+            }
+        }
         if let Some((jobs, cells)) = refreshed.lists {
             self.band.replace(cells);
             self.jobs.update(cx, |list, cx| {
@@ -1234,6 +1248,7 @@ mod tests {
         let pass = |status: &str, lists: Option<Vec<Job>>| crate::schedule::Refreshed {
             status: status.into(),
             lists: lists.map(|jobs| (jobs, Vec::new())),
+            offers: None,
         };
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |view, cx| {
@@ -1261,6 +1276,56 @@ mod tests {
             assert_eq!(
                 window.find("funnel-status").label(),
                 Some("The 10:00 AM check failed: offline")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_pass_with_email_cards_offers_them_in_mav(cx: &mut TestAppContext) {
+        use maverick_core::mail::{Offer, Offers};
+        use maverick_core::mav::Action;
+        use maverick_core::ticktick::{NewTask, Priority};
+
+        use crate::mav::Item;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (window, _, view) = open_window_and_view(&Bridge::new(), &runtime, None, Vec::new(), None, cx);
+        let task = |title: &str| Action::Task {
+            task: NewTask {
+                title: title.into(),
+                list_id: "inbox".into(),
+                due: None,
+                remind_before: None,
+                priority: Priority::High,
+            },
+            list: "Inbox".into(),
+        };
+        let refreshed = crate::schedule::Refreshed {
+            status: "Checked at 9:00 AM: email: 1 take-home".into(),
+            lists: None,
+            offers: Some(Offers {
+                offers: vec![Offer {
+                    why: "From your email: Ramp sent a take-home due Sunday.".into(),
+                    actions: vec![task("Finish the take-home for Ramp")],
+                }],
+                settled: vec!["m1".into(), "m2".into()],
+            }),
+        };
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.refresh(refreshed, window, cx));
+            let mav = view.read(cx).mav.clone();
+            let items = mav.read(cx).items();
+            assert_eq!(items.len(), 2);
+            assert!(
+                matches!(&items[0], Item::Said(_, said) if said == "From your email: Ramp sent a take-home due Sunday.")
+            );
+            assert!(
+                matches!(&items[1], Item::Proposal(action, _) if action.title() == "Finish the take-home for Ramp")
             );
         })
         .unwrap();
