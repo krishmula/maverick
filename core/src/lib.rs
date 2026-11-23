@@ -15,6 +15,7 @@ pub mod greenhouse;
 pub mod http;
 pub mod intake;
 pub mod jobs;
+pub mod lever;
 pub mod mav;
 pub mod model;
 pub mod page;

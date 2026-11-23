@@ -77,10 +77,11 @@ Click the icon at the left of the bar and pick Stealth, Sunset, Arctic, Neon or 
 
 ## Fill an application form
 
-Maverick fills application forms on two systems. It never clicks Submit.
+Maverick fills single-page application forms on three systems. It never clicks Submit. Workday applications have their own section below.
 
 - Ashby, on `jobs.ashbyhq.com`.
 - Greenhouse, on the boards Greenhouse hosts: `job-boards.greenhouse.io`, the older `boards.greenhouse.io`, and their `eu.` variants. A company's own careers page that shows a Greenhouse form inside it is not covered.
+- Lever, on `jobs.lever.co` and `jobs.eu.lever.co`, from the posting or from its `/apply` page. A company's own careers page that shows a Lever form inside it is not covered.
 
 1. Click **jobs** in the bar. The list holds the open postings from your imported tracker, best score first.
 2. Choose a job with a click or Enter. Maverick opens the form in a new Chrome tab and fills it.
@@ -99,6 +100,18 @@ Answers come from two places:
 The model leaves pay questions, demographic questions and agreements for you. Maverick lists every answer and every draft the model gave, with what it used, and every field it left.
 
 On a Greenhouse form, Maverick leaves the demographic, equal opportunity and education sections alone. It splits `name` into the First Name and Last Name fields at the first space, unless a rule covers those titles.
+
+On a Lever form, Maverick leaves these for you:
+
+- The equal opportunity section, the demographic surveys and the box that lets the company contact you about other jobs.
+- A university picker, the kind of list that searches as you type.
+- The hCaptcha check, which Lever runs when you click Submit.
+
+Lever reads the resume as soon as it is attached and puts what it finds into the contact fields, the location and the links. Maverick attaches the resume first, waits for Lever to finish, and then types its own answers over those fields. A field your answers do not cover, such as Current company with no rule for it, keeps what Lever read from the resume, and the report lists it as left for you. Check those fields before you submit.
+
+Lever's location field takes only a place from Lever's own list, which names places its own way, such as `Springfield, IL, USA`. Maverick searches with your `location` and picks the first place in the same city.
+
+Maverick treats Lever's Additional information box as an essay question. With a `background` in your answers file, the model drafts it like any other essay.
 
 After a fill, Maverick watches the tab for the system's confirmation. When you submit, it marks the posting as applied in the local database, records the application, and takes the job off the list. The watch stops after 30 minutes or when the tab closes.
 
@@ -364,7 +377,7 @@ To compare the scorer with the scores the database already holds, run `check-sco
 cargo test --workspace
 ```
 
-Four tests drive a real browser and do not run by default. They need a [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binary, because Google Chrome no longer accepts `--load-extension`:
+Five tests drive a real browser and do not run by default. They need a [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binary, because Google Chrome no longer accepts `--load-extension`:
 
 ```sh
 MAVERICK_E2E_CHROME="/path/to/Google Chrome for Testing" \
@@ -385,6 +398,14 @@ The fourth test does the same on a live Greenhouse form:
 MAVERICK_E2E_GREENHOUSE="https://job-boards.greenhouse.io/<board>/jobs/<posting id>" \
 	MAVERICK_E2E_CHROME="/path/to/Google Chrome for Testing" \
 	cargo test -p maverick --test chrome a_live_greenhouse -- --ignored --nocapture
+```
+
+The fifth test does the same on a live Lever form. Lever's demo company, `leverdemo`, lists postings that no one reviews, on both hosts. Lever reads the blank PDF when the test attaches it:
+
+```sh
+MAVERICK_E2E_LEVER="https://jobs.lever.co/<company>/<posting id>" \
+	MAVERICK_E2E_CHROME="/path/to/Google Chrome for Testing" \
+	cargo test -p maverick --test chrome a_live_lever -- --ignored --nocapture
 ```
 
 Six more tests cover Workday. Three run with the first command above, against rebuilt pages: one fills a page rebuilt to look like a Workday application, and two take a page rebuilt to look like Workday's sign-in through the sign-in and the new account, with a made-up sign-in in place of the Keychain. The other three reach live sites and need a posting's address:

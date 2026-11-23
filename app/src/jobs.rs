@@ -144,6 +144,7 @@ pub fn system_name(address: &str) -> Option<&'static str> {
     Some(match System::of(address)? {
         System::Ashby => "Ashby",
         System::Greenhouse => "Greenhouse",
+        System::Lever => "Lever",
         System::Workday => "Workday",
     })
 }
