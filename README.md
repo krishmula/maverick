@@ -155,7 +155,7 @@ When an application asks for an account, Maverick does this, once per fill:
 
 1. It types the email address and the password into the sign-in form and presses **Sign In**.
 2. If Workday refuses, it tries once to create your account at that employer, with the same email address and password. Workday gives the same answer for a wrong password and for an email address it does not know, so Maverick cannot tell the two apart. It ticks the consent box when the form has one.
-3. If Workday asks you to verify your email address, Maverick stops and says so. Open the email from Workday, verify, then click **Fill form** again. Maverick never reads your email.
+3. If Workday asks you to verify your email address, Maverick stops and says so. Open the email from Workday, verify, then click **Fill form** again. Maverick does not verify for you.
 4. If Workday also refuses the new account, Maverick stops and shows you what Workday said. It never tries the sign-in or the new account a second time in one fill.
 
 The report of a fill says **Signed in to Workday** or **Created your Workday account** when Maverick did either.
@@ -181,7 +181,7 @@ Check every answer before you continue. This is how far each part is verified:
 | Everything after a press of **Sign In** or **Create Account**: a good sign-in, a refusal, the new account, the request to verify your email address | A page rebuilt from Workday's public script. No live page |
 | Reading a page's fields, and filling text, an email, a phone number, a radio group, a check box and a drop-down list | The first page of two live applications that ask for no account, with made-up answers that were never saved |
 | Later pages, a signed-in session, the resume upload, groups of check boxes and long text | A page rebuilt from Workday's public scripts and public notes. No live page |
-| Noticing that you submitted | Nothing. Maverick may not mark a Workday posting as applied |
+| Noticing that you submitted | Nothing on the page. With Gmail connected, Workday's confirmation email marks the posting applied; see [Read replies in Gmail](#read-replies-in-gmail) |
 
 ## Import the job tracker
 
@@ -245,7 +245,7 @@ The number next to **mav** in the bar counts the tasks that are overdue or due t
 
 Mav can also finish, change, move and delete tasks you already have: "mark the lease done", "make the quiz prep high priority and move it to Thursday at 6", "move the dentist task to Personal". Mav also moves and deletes calendar events: "push my next event back an hour" keeps the event's length unless you name an end. Each one comes as a card that shows what changes, such as `low → high`, and runs only when you confirm it.
 
-When an application goes through, Mav offers a task to follow up a week later at 10:00, in a list whose name contains "job", or else the Inbox.
+When an application goes through, Mav offers a task to follow up a week later at 10:00, in a list whose name contains "job", or else the Inbox. Replies about your applications in Gmail bring cards too; see [Read replies in Gmail](#read-replies-in-gmail).
 
 Mav runs the `claude` command you are signed in to, like the form filler. To see what Mav would propose without the window, and without writing anything:
 
@@ -263,7 +263,7 @@ The first time Maverick opens, a guide walks through four steps: choose a model,
 
 - **Google profiles.** Before the first account, paste the ID and secret of your Google OAuth client (a Desktop app client from the Google Cloud console; see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
-- **Models.** Which model providers can run, and which provider and model each job uses: Mav chat, form filling and scoring. See [Choose the models](#choose-the-models).
+- **Models.** Which model providers can run, and which provider and model each job uses: Mav chat, form filling, scoring and email replies. See [Choose the models](#choose-the-models).
 - **Chrome.** Whether Chrome is connected.
 
 ### Choose the models
@@ -287,7 +287,7 @@ From the terminal:
 maverick models list                        # what is installed or keyed, and what each job uses
 maverick models check [provider]            # a real test of one provider, or all of them
 maverick models key openrouter < key-file   # stores and checks an API key
-maverick models use scoring codex [model]   # jobs: mav, forms, scoring
+maverick models use scoring codex [model]   # jobs: mav, forms, scoring, mail
 ```
 
 ### Connect TickTick
@@ -319,14 +319,15 @@ maverick tracker link "Tracker"
 From then on, each funnel pass does the following:
 
 1. It reads the sheet's three tabs into the database. The sheet is the source of truth.
-2. It adds the postings intake found as new rows in the Found tab.
-3. It scores what is still found and writes each decision back: Status, Score, Variant, Flags and Notes.
+2. It adds the postings intake and Notify.careers emails found as new rows in the Found tab.
+3. It writes what email replies changed: a posting applied to, an application rejected.
+4. It scores what is still found and writes each decision back: Status, Score, Variant, Flags and Notes.
 
-A decision goes only into a row whose Status still says Found when Maverick writes. So if another scorer works on the same sheet, Maverick never overwrites its decisions.
+A decision goes only into a row whose Status still says Found when Maverick writes. So if another scorer works on the same sheet, Maverick never overwrites its decisions. Changes from email follow the same rule; see [Read replies in Gmail](#read-replies-in-gmail).
 
 ## Find new postings
 
-While the app is open, it runs the funnel every hour from 8 AM to 11 PM Pacific time, starting a minute after launch. Each pass pulls new postings and then scores what is found. The bar shows what the last pass did, and the Jobs list updates. A pass never submits an application.
+While the app is open, it runs the funnel every hour from 8 AM to 11 PM Pacific time, starting a minute after launch. Each pass pulls new postings, reads new email, and then scores what is found. The bar shows what the last pass did, and the Jobs list updates. A pass never submits an application.
 
 Intake reads [Simplify's new-grad list](https://github.com/SimplifyJobs/New-Grad-Positions), which is also the source of the SWE List email, about a day earlier than the email. It adds open Software and AI/ML/Data listings from the last 72 hours that the database does not hold yet. It records each one by its Simplify page and keeps the original application address.
 
@@ -336,7 +337,48 @@ To run one pass now at any hour, run:
 cargo run --release -p maverick -- run
 ```
 
-Notify.careers postings still arrive only by email, so they still come in through the tracker import.
+Notify.careers postings arrive only by email. Each pass reads those emails in Gmail and adds their postings as found; see [Read replies in Gmail](#read-replies-in-gmail).
+
+## Read replies in Gmail
+
+Each funnel pass also reads new mail in every Google profile, to follow your applications after you send them. Maverick only reads: it never sends mail, changes a label or marks a message read.
+
+What it reads:
+
+- Mail that comes from an application system such as Greenhouse, Ashby, Workday or Lever, or from Notify.careers, or whose subject says application, interview, assessment, take-home, coding challenge, next steps or candidacy.
+- Only mail from a day before the last pass onward, and never more than 14 days back.
+- Of each message, the sender, the subject, the date and the plain text, cut to 6,000 characters. Never an attachment.
+- At most 20 messages a pass. The rest wait for the next pass.
+
+The text of each message goes to the model you chose for **Email replies** under [Choose the models](#choose-the-models), and nowhere else. The model says what the email is: an application received, a rejection, an interview, an online assessment, a take-home, or something else. It also gives the company, the role and any date the email states. Code then decides:
+
+1. It matches the email to one posting or one tracker application by company and role. The sender's address can name the company, as in `nvidia@myworkday.com`. An email that fits several postings equally matches none, and changes nothing.
+2. A reply about a posting marks it applied and records the application, if neither is done yet. This is how a Workday application gets marked applied.
+3. A rejection marks the application rejected.
+4. With the live tracker linked, the change goes into the sheet too. A posting's Status becomes Applied only while it still says Found or Review, and an application's Status becomes Rejected only while it still says Pending, so a row someone else changed is left alone. Interviews and assessments are not written to the sheet, because it has no Status for them.
+
+Mav then offers cards. Nothing is written to TickTick or Calendar until you click **Confirm**:
+
+- An interview at a stated time: a one-hour prep block in the last free hour before it, that day or the day before.
+- An interview with no time yet: a task to reply and schedule it, due by the deadline the email states, or else 10:00 the next morning.
+- An online assessment or a take-home: a task due at the deadline the email states, or with no date when it states none.
+- An application the email showed went through: the usual follow-up a week later.
+
+An email thread gets one card per kind, so a back-and-forth about scheduling asks once.
+
+A Notify.careers alert becomes found postings, like the ones intake finds. The model lists the postings the alert links to, and code keeps each one whose link is really in the email and that the database does not hold yet.
+
+Maverick keeps the id of each message it handled in the local database, so no message is applied twice. A profile that cannot read Gmail is skipped, and the bar says so: click **sign in again** on it under **connections**.
+
+To see what the email part of the next pass would find and change, and the cards Mav would offer, without writing anything:
+
+```sh
+maverick mail --dry-run
+```
+
+`maverick mail` runs the email part of a pass now. Its cards appear in the app after the app's next pass.
+
+Nobody has run this against a real inbox yet. Reading messages, matching them, the database changes, the sheet changes and the cards are tested against messages rebuilt to look like Greenhouse, Ashby, Workday and Notify.careers mail. Watch the first few passes.
 
 ## Score found postings
 
