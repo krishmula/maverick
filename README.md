@@ -126,11 +126,37 @@ Your standard answers live in `~/Library/Application Support/dev.maverick.app/an
   ],
   "target": [
     "Full-time backend or infrastructure jobs, new grad to mid-level, anywhere in the United States."
+  ],
+  "work": [
+    {
+      "title": "Software Engineer",
+      "company": "Example Robotics",
+      "location": "Springfield, Illinois",
+      "from": "2023-06",
+      "current": true,
+      "description": "Built a job queue in Rust that cut nightly batch time from 6 hours to 40 minutes."
+    },
+    { "title": "Software Engineering Intern", "company": "Example Labs", "from": "2022-05", "to": "2022-08" }
+  ],
+  "education": [
+    {
+      "school": "Example University",
+      "degree": "Bachelor's Degree",
+      "field": "Computer Science",
+      "from": "2019",
+      "to": "2023"
+    }
   ]
 }
 ```
 
-A rule answers every question that holds one of its `any` phrases and none of its `not` phrases. A yes or no question takes `yes` or `no`, a date takes `YYYY-MM-DD`, and a question with options takes the text of one option. `location` is optional.
+A rule answers every question that holds one of its `any` phrases and none of its `not` phrases. A yes or no question takes `yes` or `no`, a date takes `YYYY-MM-DD`, and a question with options takes the text of one option. A search list, such as a Workday school or country list, takes the text to search for. `location` is optional.
+
+`work` and `education` are optional. A form that asks for each job or each school in its own fields, such as Workday's **My Experience** page, takes them from here, in the order you list them, most recent first. Rules and the model never answer those fields.
+
+- A job needs `title`, `company` and `from`. `location`, `to`, `current` and `description` are optional. Set `current` to `true` for a job you still have, and leave out `to`.
+- A school needs `school`. `degree`, `field`, `from` and `to` are optional. Write `degree` as the form lists it, such as `Bachelor's Degree`.
+- Write each date as `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. Workday asks for the month and the year of a job, and the year of a school.
 
 ## Fill a Workday application
 
@@ -138,7 +164,7 @@ Maverick also fills applications on Workday sites, at `*.myworkdayjobs.com` and 
 
 1. Choose the job in Maverick, or click **Fill form** on the posting's tab. Maverick opens the application and chooses **Apply Manually**.
 2. Most employers then ask for an account. Maverick signs in with the sign-in you stored, as the next section describes. With none stored, it stops and tells you how to store one, and you can sign in to Workday in that tab yourself.
-3. On each page of the application, click **Fill form** on the tab's row. Maverick fills the page that is on screen.
+3. On each page of the application, click **Fill form** on the tab's row. Maverick fills the page that is on screen. On a page with work history or education, it first clicks **Add** until the page has an entry for each job and school in your answers file. It never deletes an entry.
 4. Review the page and click **Save and Continue** yourself. Maverick never clicks it, and it never submits.
 
 ### Sign in to Workday
@@ -162,12 +188,13 @@ The report of a fill says **Signed in to Workday** or **Created your Workday acc
 
 Nobody has pressed **Sign In** or **Create Account** on a live Workday site with this code. What Maverick does up to the press is verified on live sites with made-up values. What it does after the press follows Workday's public page script and is tested only against a page rebuilt from it. Watch the first real sign-in.
 
-Maverick fills text fields, the email and the phone number, drop-down lists, radio groups, check boxes and the resume upload. It leaves these for you:
+Maverick fills text fields, the email and the phone number, drop-down lists, radio groups, check boxes, the resume upload, search lists, dates, and the entries of your work history and your education.
 
-- Search lists, such as "How Did You Hear About Us?" and the country phone code.
-- Dates.
-- The entries of your work history and your education.
-- Every field on the voluntary disclosure and self-identification pages.
+- A search list, such as "How Did You Hear About Us?", the country phone code, or a school, gets the answer typed into its search box. Maverick picks the item spelled like your answer, or the only item that holds your answer, as "United Kingdom (+44)" holds "United Kingdom". If no item matches, the field fails and the report lists what the search offered. Maverick removes an item picked before only after the search found the new one.
+- A date gets the month, the day and the year your answer gives, in the parts the field has. A field that asks for a month fails when your answer gives only a year.
+- Work history and education come from `work` and `education` in your answers file. Without them, those fields are left for you, as they were before.
+
+Maverick leaves these for you: every field on the voluntary disclosure and self-identification pages, and the entries of other lists, such as languages and websites.
 
 Each fill saves the structure of the page to `~/Library/Application Support/dev.maverick.app/captures/workday-<time>.json`: the questions, the kind of each control, and the option labels. The file holds none of your answers. Maverick's Workday support was written without a Workday account, and these files show what real pages look like.
 
@@ -181,7 +208,10 @@ Check every answer before you continue. This is how far each part is verified:
 | Everything after a press of **Sign In** or **Create Account**: a good sign-in, a refusal, the new account, the request to verify your email address | A page rebuilt from Workday's public script. No live page |
 | Reading a page's fields, and filling text, an email, a phone number, a radio group, a check box and a drop-down list | The first page of two live applications that ask for no account, with made-up answers that were never saved |
 | Later pages, a signed-in session, the resume upload, groups of check boxes and long text | A page rebuilt from Workday's public scripts and public notes. No live page |
-| Noticing that you submitted | Nothing. Maverick may not mark a Workday posting as applied |
+| Search lists: the picked items, the search box and the list of results | A page rebuilt from Workday's public page script. What **Enter** does after typing comes from the atsfill notes only. No live page |
+| Dates: the month, day and year parts | A page rebuilt from Workday's public page script. No live page |
+| Work history and education: the sections, **Add**, the entries and their fields | A page rebuilt from Workday's public page script. No live page |
+| Noticing that you submitted | Workday's public page script only. Without an account, Workday shows a "Congratulations" box, and Maverick looks for its check mark. With an account, Workday opens a page that needs the account, and Maverick only guesses at it. Maverick may not mark a Workday posting as applied |
 
 ## Import the job tracker
 
@@ -387,7 +417,7 @@ MAVERICK_E2E_GREENHOUSE="https://job-boards.greenhouse.io/<board>/jobs/<posting 
 	cargo test -p maverick --test chrome a_live_greenhouse -- --ignored --nocapture
 ```
 
-Six more tests cover Workday. Three run with the first command above, against rebuilt pages: one fills a page rebuilt to look like a Workday application, and two take a page rebuilt to look like Workday's sign-in through the sign-in and the new account, with a made-up sign-in in place of the Keychain. The other three reach live sites and need a posting's address:
+Six more tests cover Workday. Three run with the first command above, against rebuilt pages: one fills a page rebuilt to look like a Workday application, with search lists, dates, work history and education, and two take a page rebuilt to look like Workday's sign-in through the sign-in and the new account, with a made-up sign-in in place of the Keychain. The other three reach live sites and need a posting's address:
 
 ```sh
 MAVERICK_E2E_WORKDAY="https://<company>.wd1.myworkdayjobs.com/<site>/job/<place>/<posting id>" \

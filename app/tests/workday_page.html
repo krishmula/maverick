@@ -3,7 +3,11 @@
   A RECONSTRUCTION of one page of a Workday application, not a copy of one. Nobody signed in to
   Workday to make it. The markup follows Workday's public page scripts (release 2026.47.19) and
   the atsfill project's notes on the signed-in wizard. See the top of core/src/workday.rs.
-  Every name and value here is made up.
+  The search lists, the dates and the lists of entries follow the apply script of the same release
+  (candidate-experience-apply-flow.min.js): `selectedItemList`, `selectedItem`, `promptOption`,
+  `DELETE_charm`, `searchBox`, `activeListContainer`, `promptLeafNode`, the `dateSection*-input`
+  spinbuttons, the `-section` and `-panel` groups and `add-button`. What Enter does in a search
+  box follows the atsfill notes. Every name and value here is made up.
 -->
 <title>Reconstructed Workday page</title>
 <style>
@@ -14,6 +18,9 @@
   /* Not from Workday: the drawn box takes the click here, to try the click on the label. */
   .box.drawn-over div { pointer-events: auto; }
   [role="listbox"] { border: 1px solid; margin: 0; padding: 0; list-style: none; width: 240px; background: white; }
+  [data-automation-id="selectedItemList"] { border: none; }
+  [data-automation-id="activeListContainer"] { border: 1px solid; width: 240px; background: white; }
+  [data-automation-id="promptLeafNode"] { padding: 2px; }
 </style>
 <div data-automation-id="applyFlowPage">
   <h2 data-automation-id="jobTitleHeading">Backend Engineer</h2>
@@ -33,11 +40,9 @@
 
     <div data-automation-id="formField-countryPhoneCode" data-fkit-id="phoneNumber--countryPhoneCode">
       <label for="phoneNumber--countryPhoneCode"><span>Country Phone Code<abbr aria-hidden="true">*</abbr></span></label>
-      <div data-automation-id="multiSelectContainer" data-uxi-widget-type="multiselect">
-        <div role="listbox" data-automation-id="selectedItemList" aria-label="items selected">
-          <div role="option" data-automation-id="selectedItem">United States of America (+1)</div>
-        </div>
-        <div data-automation-id="multiselectInputContainer"><input type="text" id="phoneNumber--countryPhoneCode" data-automation-id="searchBox"></div>
+      <div data-automation-id="multiselectInputContainer" data-prompt="United Kingdom (+44)|United States of America (+1)|Canada (+1)" data-single>
+        <ul role="listbox" data-automation-id="selectedItemList" aria-label="items selected"></ul>
+        <input type="text" id="phoneNumber--countryPhoneCode" data-automation-id="searchBox" data-uxi-widget-type="selectinput" data-picked="United States of America (+1)">
       </div>
     </div>
 
@@ -96,11 +101,11 @@
       <label for="primaryQuestionnaire--q3-dateSectionMonth-input"><span>When can you start?</span></label>
       <div data-automation-id="dateInputWrapper">
         <div data-automation-id="dateSectionMonth-display">MM</div>
-        <input type="text" id="primaryQuestionnaire--q3-dateSectionMonth-input" data-automation-id="dateSectionMonth-input" role="spinbutton" value="">
+        <input id="primaryQuestionnaire--q3-dateSectionMonth-input" data-automation-id="dateSectionMonth-input" role="spinbutton" data-max="12" value="">
         <div data-automation-id="dateSectionDay-display">DD</div>
-        <input type="text" id="primaryQuestionnaire--q3-dateSectionDay-input" data-automation-id="dateSectionDay-input" role="spinbutton" value="">
+        <input id="primaryQuestionnaire--q3-dateSectionDay-input" data-automation-id="dateSectionDay-input" role="spinbutton" data-max="31" value="">
         <div data-automation-id="dateSectionYear-display">YYYY</div>
-        <input type="text" id="primaryQuestionnaire--q3-dateSectionYear-input" data-automation-id="dateSectionYear-input" role="spinbutton" value="">
+        <input id="primaryQuestionnaire--q3-dateSectionYear-input" data-automation-id="dateSectionYear-input" role="spinbutton" data-max="9999" value="">
       </div>
     </div>
 
@@ -114,16 +119,71 @@
 
     <div data-automation-id="formField-source" data-fkit-id="source--source">
       <label for="source--source"><span>How Did You Hear About Us?<abbr aria-hidden="true">*</abbr></span></label>
-      <div data-automation-id="multiSelectContainer" data-uxi-widget-type="multiselect">
-        <div data-automation-id="multiselectInputContainer"><input type="text" id="source--source" data-automation-id="searchBox"></div>
+      <div data-automation-id="multiselectInputContainer" data-prompt="Job Board>LinkedIn|Job Board>LinkedIn Jobs Fair|Job Board>Indeed|Corporate Website|Employee Referral" data-single>
+        <ul role="listbox" data-automation-id="selectedItemList" aria-label="items selected"></ul>
+        <input type="text" id="source--source" data-automation-id="searchBox" data-uxi-widget-type="selectinput">
       </div>
     </div>
 
-    <div role="group" aria-labelledby="Work-Experience-section" data-fkit-id="workExperience-2">
-      <h4 id="Work-Experience-section">Work Experience 1</h4>
-      <div data-automation-id="formField-jobTitle" data-fkit-id="workExperience-2--jobTitle">
-        <label for="workExperience-2--jobTitle"><span>Job Title<abbr aria-hidden="true">*</abbr></span></label>
-        <div><input type="text" id="workExperience-2--jobTitle" value=""></div>
+    <div role="group" aria-labelledby="Work-Experience-section">
+      <h3 id="Work-Experience-section">Work Experience</h3>
+      <div><button type="button" data-automation-id="add-button" data-list="workExperience">Add</button></div>
+    </div>
+
+    <div role="group" aria-labelledby="Education-(Optional)-section">
+      <h3 id="Education-(Optional)-section">Education (Optional)</h3>
+      <div role="group" aria-labelledby="Education-(Optional)-1-panel">
+        <div><h4 id="Education-(Optional)-1-panel">Education (Optional) 1</h4></div>
+        <div data-fkit-id="education-5--null">
+          <div data-automation-id="formField-school" data-fkit-id="education-5--school">
+            <label for="education-5--school"><span>School or University<abbr aria-hidden="true">*</abbr></span></label>
+            <div data-automation-id="multiselectInputContainer" data-prompt="Example University|Example University of Technology|Other Example College" data-single>
+              <ul role="listbox" data-automation-id="selectedItemList" aria-label="items selected"></ul>
+              <input type="text" id="education-5--school" data-automation-id="searchBox" data-uxi-widget-type="selectinput">
+            </div>
+          </div>
+          <div data-automation-id="formField-degree" data-fkit-id="education-5--degree">
+            <label for="education-5--degree"><span>Degree</span></label>
+            <div>
+              <button type="button" id="education-5--degree" aria-haspopup="listbox" value="" data-options="Bachelor's Degree|Master's Degree">Select One</button>
+            </div>
+          </div>
+          <div data-automation-id="formField-fieldOfStudy" data-fkit-id="education-5--fieldOfStudy">
+            <label for="education-5--fieldOfStudy"><span>Field of Study</span></label>
+            <div data-automation-id="multiselectInputContainer" data-prompt="Computer Science|Computer Engineering|Mathematics" data-single>
+              <ul role="listbox" data-automation-id="selectedItemList" aria-label="items selected"></ul>
+              <input type="text" id="education-5--fieldOfStudy" data-automation-id="searchBox" data-uxi-widget-type="selectinput">
+            </div>
+          </div>
+          <div data-automation-id="formField-firstYearAttended" data-fkit-id="education-5--firstYearAttended">
+            <label for="education-5--firstYearAttended-dateSectionYear-input"><span>From</span></label>
+            <div data-automation-id="dateInputWrapper">
+              <div data-automation-id="dateSectionYear-display">YYYY</div>
+              <input id="education-5--firstYearAttended-dateSectionYear-input" data-automation-id="dateSectionYear-input" role="spinbutton" data-max="9999" value="">
+            </div>
+          </div>
+          <div data-automation-id="formField-lastYearAttended" data-fkit-id="education-5--lastYearAttended">
+            <label for="education-5--lastYearAttended-dateSectionYear-input"><span>To (Actual or Expected)</span></label>
+            <div data-automation-id="dateInputWrapper">
+              <div data-automation-id="dateSectionYear-display">YYYY</div>
+              <input id="education-5--lastYearAttended-dateSectionYear-input" data-automation-id="dateSectionYear-input" role="spinbutton" data-max="9999" value="">
+            </div>
+          </div>
+        </div>
+      </div>
+      <div><button type="button" data-automation-id="add-button" data-list="education">Add Another</button></div>
+    </div>
+
+    <div role="group" aria-labelledby="Languages-section">
+      <h3 id="Languages-section">Languages</h3>
+      <div><button type="button" data-automation-id="add-button" data-list="language">Add</button></div>
+    </div>
+
+    <div data-automation-id="formField-q5" data-fkit-id="primaryQuestionnaire--q5">
+      <label for="primaryQuestionnaire--q5"><span>Which office is closest to you?</span></label>
+      <div data-automation-id="multiselectInputContainer" data-prompt="Springfield|Shelbyville">
+        <ul role="listbox" data-automation-id="selectedItemList" aria-label="items selected"></ul>
+        <input type="text" id="primaryQuestionnaire--q5" data-automation-id="searchBox" data-uxi-widget-type="selectinput">
       </div>
     </div>
 
@@ -140,8 +200,10 @@
   </div>
 </div>
 <script>
-  // What the test reads back: the lists that were opened, and whether the page was left.
+  // What the test reads back: the lists that were opened, the Add buttons pressed, and whether the
+  // page was left.
   window.opened = [];
+  window.added = [];
   document.querySelector('[data-automation-id="pageFooterNextButton"]').addEventListener("click", () => (window.advanced = true));
 
   // The list as Workday's script draws it: outside the field, with the keyboard focus, naming its
@@ -193,6 +255,126 @@
       button.setAttribute("aria-controls", list.id);
       window.opened.push(button.id);
       list.focus();
+    });
+  }
+
+  // A date section as Workday's spinbutton keeps it: the number typed over it, cut to its size,
+  // and shown padded in the section's display.
+  const spinbutton = (input) => {
+    input.addEventListener("input", () => {
+      const size = input.dataset.max.length;
+      const number = parseInt(input.value.replace(/\D/g, "").slice(0, size), 10);
+      input.value = isNaN(number) ? "" : String(Math.min(number, Number(input.dataset.max)));
+      const display = input.previousElementSibling;
+      if (display?.dataset.automationId?.endsWith("-display")) {
+        display.textContent = input.value === "" ? display.dataset.placeholder : input.value.padStart(size, "0");
+      }
+    });
+    const display = input.previousElementSibling;
+    if (display) display.dataset.placeholder = display.textContent;
+  };
+  document.querySelectorAll('[role="spinbutton"]').forEach(spinbutton);
+
+  // A search list as Workday's script draws it: picked items as pills with a delete charm, and
+  // a list of rows outside the field. Per the atsfill notes, Enter after typing picks the only
+  // item that matches, at any depth, or lists the matching items; Enter on an empty box lists
+  // the top of the tree, where a group opens with a click. Nothing is picked on a mere look.
+  let rows = 0;
+  const closeLists = () => document.querySelectorAll('[data-automation-id="activeListContainer"]').forEach((list) => list.remove());
+  const prompt = (container) => {
+    const input = container.querySelector('[data-automation-id="searchBox"]');
+    const picked = container.querySelector('[data-automation-id="selectedItemList"]');
+    const items = container.dataset.prompt.split("|").map((item) => item.split(">"));
+    const pick = (name) => {
+      if ("single" in container.dataset && picked.children.length > 0) return;
+      const pill = document.createElement("li");
+      pill.setAttribute("data-automation-id", "menuItem");
+      pill.innerHTML = '<div data-automation-id="selectedItem" role="option"><div data-automation-id="promptOption"></div><span data-automation-id="DELETE_charm" aria-label="delete" style="display: inline-block; width: 12px; height: 12px; border: 1px solid">x</span></div>';
+      pill.querySelector('[data-automation-id="promptOption"]').textContent = name;
+      pill.querySelector('[data-automation-id="DELETE_charm"]').addEventListener("click", () => setTimeout(() => pill.remove(), 100));
+      picked.append(pill);
+    };
+    if (input.dataset.picked) pick(input.dataset.picked);
+    const show = (names, groups) => {
+      closeLists();
+      const list = document.createElement("div");
+      list.setAttribute("data-automation-id", "activeListContainer");
+      list.setAttribute("role", "listbox");
+      for (const name of names) {
+        const row = document.createElement("div");
+        row.id = `menuItem-${++rows}`;
+        row.setAttribute("role", "option");
+        row.setAttribute("data-automation-id", "menuItem");
+        row.innerHTML = '<div data-automation-id="promptLeafNode"><div data-automation-id="promptOption"></div></div>';
+        const node = row.firstChild;
+        node.setAttribute("data-uxi-multiselectlistitem-hassidecharm", String(groups.includes(name)));
+        node.firstChild.textContent = name;
+        node.addEventListener("click", () => {
+          if (groups.includes(name)) return show(items.filter((item) => item[0] === name).map((item) => item[1]), []);
+          pick(name);
+          closeLists();
+        });
+        list.append(row);
+      }
+      // The list comes from the server a moment later.
+      setTimeout(() => document.body.append(list), 300);
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeLists();
+      if (event.key !== "Enter") return;
+      const typed = input.value.trim().toLowerCase();
+      if (typed === "") return show([...new Set(items.map((item) => item[0]))], items.filter((item) => item.length > 1).map((item) => item[0]));
+      const found = items.map((item) => item.at(-1)).filter((name) => name.toLowerCase().includes(typed));
+      if (found.length === 1) {
+        input.value = "";
+        setTimeout(() => pick(found[0]), 300);
+      } else show(found, []);
+    });
+  };
+  document.querySelectorAll('[data-automation-id="multiselectInputContainer"]').forEach(prompt);
+
+  // A list of entries as Workday's apply script draws it: each entry a group of its own, labelled
+  // by its header, with fields named `<list>-<number>--<field>`. The new entry comes a moment
+  // after the press, and the button then says "Add Another".
+  let instances = 7;
+  const field = (id, label, control) =>
+    `<div data-automation-id="formField-${id.split("--")[1]}" data-fkit-id="${id}"><label for="${id}"><span>${label}</span></label><div>${control}</div></div>`;
+  const monthYear = (id, label) => field(id, label,
+    `<div data-automation-id="dateInputWrapper">` +
+    `<div data-automation-id="dateSectionMonth-display">MM</div><input id="${id}-dateSectionMonth-input" data-automation-id="dateSectionMonth-input" role="spinbutton" data-max="12" value="">` +
+    `<div data-automation-id="dateSectionYear-display">YYYY</div><input id="${id}-dateSectionYear-input" data-automation-id="dateSectionYear-input" role="spinbutton" data-max="9999" value="">` +
+    `</div>`);
+  for (const button of document.querySelectorAll('[data-automation-id="add-button"]')) {
+    button.addEventListener("click", () => {
+      window.added.push(button.dataset.list);
+      if (button.dataset.list !== "workExperience") return;
+      const section = button.closest('[role="group"]');
+      const number = section.querySelectorAll('[aria-labelledby$="-panel"]').length + 1;
+      const prefix = `workExperience-${++instances}`;
+      const panel = document.createElement("div");
+      panel.setAttribute("role", "group");
+      panel.setAttribute("aria-labelledby", `Work-Experience-${number}-panel`);
+      panel.innerHTML =
+        `<div><h4 id="Work-Experience-${number}-panel">Work Experience ${number}</h4><button type="button">Delete</button></div>` +
+        `<div data-fkit-id="${prefix}--null">` +
+        field(`${prefix}--jobTitle`, "Job Title<abbr>*</abbr>", `<input type="text" id="${prefix}--jobTitle">`) +
+        field(`${prefix}--companyName`, "Company<abbr>*</abbr>", `<input type="text" id="${prefix}--companyName">`) +
+        field(`${prefix}--location`, "Location", `<input type="text" id="${prefix}--location">`) +
+        field(`${prefix}--currentlyWorkHere`, "I currently work here", `<input type="checkbox" id="${prefix}--currentlyWorkHere">`) +
+        monthYear(`${prefix}--startDate`, "From<abbr>*</abbr>") +
+        monthYear(`${prefix}--endDate`, "To<abbr>*</abbr>") +
+        field(`${prefix}--roleDescription`, "Role Description", `<textarea id="${prefix}--roleDescription"></textarea>`) +
+        `</div>`;
+      setTimeout(() => {
+        button.parentElement.before(panel);
+        panel.querySelectorAll('[role="spinbutton"]').forEach(spinbutton);
+        // The end date goes while the box says the job is current.
+        const current = panel.querySelector(`[id="${prefix}--currentlyWorkHere"]`);
+        current.addEventListener("change", () => {
+          panel.querySelector(`[data-fkit-id="${prefix}--endDate"]`).style.display = current.checked ? "none" : "";
+        });
+        button.textContent = "Add Another";
+      }, 300);
     });
   }
 

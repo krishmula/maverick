@@ -23,12 +23,29 @@
 //!   typing text, an email and a phone number, a radio group, a single check box, and reading and
 //!   picking from a drop-down list.
 //! - NOT checked against a live page: every later page of an application, a signed-in session,
-//!   file uploads, groups of check boxes, long text, and `SUBMITTED`. These rest on two sources:
-//!   Workday's own public page scripts (`candidate-experience-jobs/cx-jobs.min.js` and
-//!   `candidate-experience-apply-flow/candidate-experience-apply-flow.min.js`, release 2026.47.19),
-//!   which name the `data-automation-id` values and draw the controls, and the atsfill project's
-//!   notes on the wizard as it saw it signed in (<https://shbernal.github.io/atsfill/adapters/workday/>).
-//!   The tests run these parts against a reconstruction of that markup, not against Workday.
+//!   file uploads, groups of check boxes, long text, search lists, dates, the entries of the work
+//!   history and the education, and `SUBMITTED`. These rest on two sources: Workday's own public
+//!   page scripts (`candidate-experience-jobs/cx-jobs.min.js` and
+//!   `candidate-experience-apply-flow/candidate-experience-apply-flow.min.js`, release 2026.47.19,
+//!   fetched again on 2026-11-23 and unchanged), which name the `data-automation-id` values and
+//!   draw the controls, and the atsfill project's notes on the wizard as it saw it signed in
+//!   (<https://shbernal.github.io/atsfill/adapters/workday/>). The tests run these parts against a
+//!   reconstruction of that markup, not against Workday.
+//!
+//! What each of the later controls rests on:
+//!
+//! - Search lists (`search`): the markup of the picked items, the search box and the list of
+//!   rows is read from the page script. That Enter after typing picks the only matching item or
+//!   lists the matches is from the atsfill notes only. Which items an employer lists, and how its
+//!   server matches the typed text, is known from neither.
+//! - Dates (`enter_date`): the `dateSection*-input` spinbuttons, the number each takes and the
+//!   moment the field keeps the date are read from the page script. A live page with a date was
+//!   not found without an account.
+//! - Work history and education (`add_entries`, `entries`): the `-section` and `-panel` groups,
+//!   `add-button`, the field names (`jobTitle`, `companyName`, `location`, `currentlyWorkHere`,
+//!   `startDate`, `endDate`, `roleDescription`, `school` or `schoolName`, `degree`, `fieldOfStudy`,
+//!   `firstYearAttended`, `lastYearAttended`) and the `<list>-<number>--` ids are read from the
+//!   page script. That the first entry can have no number is from the atsfill notes.
 //!
 //! Each fill of an application page saves the page's structure to a file, so the next version of
 //! this code can be built on real markup. See `capture`.
@@ -41,7 +58,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::answers::{Answer, Answers, Kind, Question, Role};
+use crate::answers::{self, Answer, Answers, Kind, Question, Role, SchoolPart, When, WorkPart};
 use crate::apply::{
     self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles, text_of,
 };
@@ -63,13 +80,22 @@ const PAGE_GAP: Duration = Duration::from_millis(300);
 const STEADY_LOOKS: u32 = 5;
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
-/// Matches the page Workday loads after a signed-in applicant submits. UNVERIFIED: no submission
-/// was made to see it.
+/// Matches what Workday shows after an applicant submits. UNVERIFIED: no submission was made to
+/// see it. Workday's apply script (release 2026.47.19) ends a submission in one of two ways:
 ///
-/// Workday's apply script ends a submission with `location.pathname = <site>/jobTasks/completed/application`,
-/// and every public page of a Workday site repeats its own address in this `meta` element.
-/// That the completed page does so too is an assumption.
-pub const SUBMITTED: &str = r#"meta[property="og:url"][content$="/jobTasks/completed/application"]"#;
+/// - With no signed-in account, it loads the site's home page with `?Job_Application_ID=` and
+///   shows its sign-in box in a "Congratulations" state: a check mark in an
+///   `auth_form_img_container`, over "Your application has successfully been submitted." The same
+///   container holds the employer's logo as an `img` on an ordinary sign-in box, and the script
+///   shows no logo in the "Congratulations" state, so a container without an `img` is the mark.
+/// - With a signed-in account, it sets `location.pathname = <site>/jobTasks/completed/application`.
+///   That page needs the account, and nothing in the public scripts says what it draws. The second
+///   selector assumes it repeats its address in the `og:url` element as a site's home page does.
+///   The sign-in page a live site served for that address without an account had no such element.
+pub const SUBMITTED: &str = concat!(
+    r#"[data-automation-id="signInContent"] [data-automation-id="auth_form_img_container"]:not(:has(img)), "#,
+    r#"meta[property="og:url"][content$="/jobTasks/completed/application"]"#,
+);
 
 /// Where in a posting's pages an address points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -869,21 +895,28 @@ async fn press(page: &Page, button: &str, typed: &Typed<'_>, doing: &'static str
 /// Fills the application page on screen: reads its fields from the page itself, saves a capture
 /// of its structure under `captures`, then enters the answers. It never leaves the page.
 ///
+/// Before it reads the page, it adds an entry to the work history and the education for each job
+/// and school in the answers file that the page has no entry for yet. It never deletes one.
+///
 /// Only partly verified against live Workday pages. See the top of this module.
 pub async fn fill_page(page: &Page, answers: &Answers, job: Job, captures: Option<&Path>) -> Result<Report, FillError> {
+    let added = add_entries(page, answers).await?;
     let seen = page.evaluate(READ).await.map_err(during("reading the page's fields"))?;
     let read = match fields(&seen) {
         Ok(fields) => with_options(page, fields).await,
         Err(error) => Err(error),
     };
-    let unverified = "Check every answer: most of Maverick's Workday filling is not verified on live pages yet.";
+    let unverified = match added.as_slice() {
+        [] => String::new(),
+        added => format!("Added {}. ", added.join(" and ")),
+    } + "Check every answer: most of Maverick's Workday filling is not verified on live pages yet.";
     let note = match captures.map(|folder| capture(folder, &seen, &read)) {
         Some(Ok(file)) => format!(
             "{unverified} The structure of this page, without your answers, is saved in {}.",
             file.display()
         ),
         Some(Err(problem)) => format!("{unverified} The structure of this page could not be saved: {problem}."),
-        None => unverified.to_owned(),
+        None => unverified,
     };
     let fields = read.map_err(|error| match error {
         FillError::UnexpectedForm(problem) => FillError::UnexpectedForm(format!("{problem}. {note}")),
@@ -897,6 +930,92 @@ pub async fn fill_page(page: &Page, answers: &Answers, job: Job, captures: Optio
     let mut report = apply::fill_form(page, answers, form, &Workday).await?;
     report.note = Some(note);
     Ok(report)
+}
+
+/// The section of the page that holds a list of entries, such as `workExperience`, with its own
+/// Add button, the number of entries it holds and its heading. Null when the page has none.
+///
+/// Per Workday's apply script, a list is a `group` labelled by its heading's id, which ends in
+/// `-section`. Each entry is a `group` labelled `<heading> <number>-panel`, its fields' ids start
+/// with `<list>-<number>--`, and the list's own button, `add-button`, says "Add" or "Add Another".
+/// A list without entries is known by its heading alone.
+const SECTION: &str = r#"((list) => {
+    const text = (element) => (element?.textContent ?? "").replace(/\s+/g, " ").trim();
+    const group = '[role="group"][aria-labelledby$="-section"]';
+    const own = (section) => [...section.querySelectorAll('[data-automation-id="add-button"]')]
+        .find((button) => button.closest(group) === section) ?? null;
+    const entry = new RegExp(`^${list}(-\\d+)?--`);
+    const entries = (section) => new Set([...section.querySelectorAll("[data-fkit-id]")]
+        .map((element) => element.getAttribute("data-fkit-id"))
+        .filter((id) => entry.test(id))
+        .map((id) => id.split("--")[0])).size;
+    const heading = (section) => text(document.getElementById(section.getAttribute("aria-labelledby")));
+    const named = (section) => (list === "education" ? /education/i : /work|employment|experience/i).test(heading(section));
+    const sections = [...document.querySelectorAll(group)].filter((section) => own(section) !== null);
+    const section = sections.find((section) => entries(section) > 0) ?? sections.find(named) ?? null;
+    return section && { heading: heading(section), entries: entries(section), add: own(section) };
+})"#;
+
+/// Clicks a list's Add button until the page holds an entry for each job or school the answers
+/// file lists, and says what it added, such as "1 entry to Work Experience". Lists the page does
+/// not show are skipped, and no entry is ever deleted.
+///
+/// UNVERIFIED on a live page: it follows Workday's apply script, and the tests run it against a
+/// reconstruction of that markup.
+async fn add_entries(page: &Page, answers: &Answers) -> Result<Vec<String>, FillError> {
+    let doing = "adding entries to the work history and the education";
+    let mut added = Vec::new();
+    for (list, wanted) in [
+        ("workExperience", answers.work.len()),
+        ("education", answers.education.len()),
+    ] {
+        let section = format!("({SECTION})({})", quoted(list));
+        let (mut count, mut heading) = (0, String::new());
+        for _ in 0..wanted {
+            let seen = page
+                .evaluate(&format!(
+                    "(({section}) ?? null) && {{ heading: {section}.heading, entries: {section}.entries }}"
+                ))
+                .await
+                .map_err(during(doing))?;
+            let Some(entries) = seen["entries"].as_u64() else { break };
+            if entries as usize >= wanted {
+                break;
+            }
+            heading = seen["heading"].as_str().unwrap_or(list).to_owned();
+            let add = Locator::script(
+                format!("the Add button of {heading}"),
+                format!("({section})?.add ?? null"),
+            );
+            page.click(&add).await.map_err(during(doing))?;
+            // Workday draws the new entry after a moment.
+            let more = format!("(({section})?.entries ?? 0) > {entries}");
+            if !waits(page, &more, FORM_WAIT).await.map_err(during(doing))? {
+                break;
+            }
+            count += 1;
+        }
+        match count {
+            0 => {}
+            1 => added.push(format!("1 entry to {heading}")),
+            count => added.push(format!("{count} entries to {heading}")),
+        }
+    }
+    Ok(added)
+}
+
+/// Waits up to `limit` for a JavaScript condition to hold.
+async fn waits(page: &Page, condition: &str, limit: Duration) -> Result<bool, PageError> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if page.evaluate(condition).await? == true {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(PAGE_GAP).await;
+    }
 }
 
 /// Reads the page in one pass: the fields as this module understands them, and the page's
@@ -933,8 +1052,10 @@ const READ: &str = r#"(() => {
         else if (boxes.length > 1) [control, options] = ["checkboxes", labels(boxes)];
         else if (boxes.length === 1) control = "checkbox";
         else if (texts.length === 1) control = texts[0].tagName === "TEXTAREA" ? "textarea" : "text";
+        const panel = field.closest('[role="group"][aria-labelledby$="-panel"]');
         return {
             id,
+            panel: panel ? text(document.getElementById(attribute(panel, "aria-labelledby"))) : null,
             unique: ids.filter((other) => other === id).length === 1,
             title: text(heading).replace(/\*$/, "").trim() || attribute(field, "data-automation-id"),
             required: starred || field.querySelector('[aria-required="true"]') !== null,
@@ -994,6 +1115,10 @@ const READ: &str = r#"(() => {
 /// Turns what `READ` saw into fields. A control this code does not know, or cannot find again
 /// by a plain id, becomes a field that is left for the user.
 ///
+/// A field of a work history or education entry is marked with its entry, which the answers
+/// file's `work` and `education` lists answer. The title then starts with the entry's name, such
+/// as "Work Experience 2: Job Title".
+///
 /// A drop-down list comes back as a choice with no options. `with_options` reads them.
 pub fn fields(seen: &Value) -> Result<Vec<Field>, FillError> {
     #[derive(Deserialize)]
@@ -1005,6 +1130,8 @@ pub fn fields(seen: &Value) -> Result<Vec<Field>, FillError> {
     #[derive(Deserialize)]
     struct SeenField {
         id: Option<String>,
+        #[serde(default)]
+        panel: Option<String>,
         unique: bool,
         title: String,
         required: bool,
@@ -1015,7 +1142,13 @@ pub fn fields(seen: &Value) -> Result<Vec<Field>, FillError> {
 
     let seen = Seen::deserialize(seen).map_err(|error| FillError::UnexpectedForm(error.to_string()))?;
     let voluntary = is_voluntary(&seen.page, &seen.step);
-    let fields = seen.fields.into_iter().map(|field| {
+    let ids: Vec<&str> = seen
+        .fields
+        .iter()
+        .map(|field| field.id.as_deref().unwrap_or_default())
+        .collect();
+    let entries = entries(&ids);
+    let fields = seen.fields.into_iter().zip(entries).map(|(field, entry)| {
         // The id goes into CSS selectors, so it must be plain, and it must find one field.
         let plain = |id: &String| {
             !id.is_empty()
@@ -1029,8 +1162,8 @@ pub fn fields(seen: &Value) -> Result<Vec<Field>, FillError> {
         let kind = match field.control.as_str() {
             _ if voluntary => unsupported("voluntary disclosure"),
             _ if id.is_empty() => unsupported("unidentified"),
-            // The same question repeats for each job and each school, and each needs its own answer.
-            _ if in_a_list(&id) => unsupported("repeated entry"),
+            // Other lists, such as languages and websites, have no answers of their own.
+            _ if in_a_list(&id) && entry.is_none() => unsupported("repeated entry"),
             "text" => text_kind(&id, &field.title, field.input.as_deref()),
             "textarea" => Kind::LongText,
             "dropdown" => Kind::Choice { options: Vec::new() },
@@ -1038,23 +1171,26 @@ pub fn fields(seen: &Value) -> Result<Vec<Field>, FillError> {
             "checkboxes" if named => Kind::Choices { options: field.options },
             "checkbox" => Kind::YesNo,
             "file" => Kind::File,
-            "date" => unsupported("date"),
-            "prompt" => unsupported("search list"),
+            "date" => Kind::Date,
+            "prompt" => Kind::Search,
             _ => unsupported("unrecognized"),
         };
         let about_resume = |text: &str| {
             let text = text.to_lowercase();
             text.contains("resume") || text.contains("cv")
         };
-        let role = (kind == Kind::File && (about_resume(&id) || about_resume(&field.title))).then_some(Role::Resume);
+        let role = match entry {
+            Some(entry) => Some(Role::Entry(entry)),
+            None => (kind == Kind::File && (about_resume(&id) || about_resume(&field.title))).then_some(Role::Resume),
+        };
+        let title = match field.panel.filter(|panel| !panel.is_empty()) {
+            Some(panel) => format!("{panel}: {}", field.title),
+            None => field.title,
+        };
         Field {
             path: id,
             required: field.required,
-            question: Question {
-                title: field.title,
-                kind,
-                role,
-            },
+            question: Question { title, kind, role },
         }
     });
     Ok(fields.collect())
@@ -1079,6 +1215,72 @@ fn in_a_list(id: &str) -> bool {
         .is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// The entry of each field id, for the fields of work history and education entries. An entry's
+/// fields share a prefix, such as `workExperience-8` in `workExperience-8--jobTitle`, and the
+/// entries count from 0 in the order the page shows them. The first entry can go without a
+/// number, as in `workExperience--jobTitle`.
+fn entries(ids: &[&str]) -> Vec<Option<answers::Entry>> {
+    let (mut work, mut schools): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    fn index<'a>(seen: &mut Vec<&'a str>, prefix: &'a str) -> usize {
+        seen.iter().position(|known| *known == prefix).unwrap_or_else(|| {
+            seen.push(prefix);
+            seen.len() - 1
+        })
+    }
+    ids.iter()
+        .map(|id| {
+            let (prefix, part) = id.split_once("--")?;
+            let numbered = |list: &str| {
+                prefix.strip_prefix(list).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest
+                            .strip_prefix('-')
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+            };
+            // A part can hold more of the path, as in a group within the entry. Its own name is last.
+            let part = part.rsplit("--").next().unwrap_or(part);
+            if numbered("workExperience") {
+                Some(answers::Entry::Work(index(&mut work, prefix), work_part(part)))
+            } else if numbered("education") {
+                Some(answers::Entry::Education(
+                    index(&mut schools, prefix),
+                    school_part(part),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The part of a job a field asks for, by the field's name in Workday's apply script.
+fn work_part(name: &str) -> WorkPart {
+    match name {
+        "jobTitle" => WorkPart::Title,
+        "companyName" => WorkPart::Company,
+        "location" => WorkPart::Location,
+        "currentlyWorkHere" => WorkPart::Current,
+        "startDate" => WorkPart::From,
+        "endDate" => WorkPart::To,
+        "roleDescription" => WorkPart::Description,
+        _ => WorkPart::Other,
+    }
+}
+
+/// The part of a school a field asks for. A tenant that lists schools asks for `school` in a
+/// search list, and another asks for `schoolName` in a text field.
+fn school_part(name: &str) -> SchoolPart {
+    match name {
+        "school" | "schoolName" => SchoolPart::School,
+        "degree" => SchoolPart::Degree,
+        "fieldOfStudy" => SchoolPart::Field,
+        "firstYearAttended" => SchoolPart::From,
+        "lastYearAttended" => SchoolPart::To,
+        _ => SchoolPart::Other,
+    }
+}
+
 fn text_kind(id: &str, title: &str, input: Option<&str>) -> Kind {
     let name = id.rsplit("--").next().unwrap_or_default().to_lowercase();
     let title = title.to_lowercase();
@@ -1100,7 +1302,9 @@ async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>,
         }
         field.question.kind = match options(page, &field.path).await {
             Ok(options) if !options.is_empty() => Kind::Choice { options },
-            Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_)) => Kind::Unsupported("list that did not open".into()),
+            Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NotListed(_)) => {
+                Kind::Unsupported("list that did not open".into())
+            }
             Err(Problem::Page(PageError::Bridge(error))) => {
                 return Err(during(format!("reading the options of {:?}", field.question.title))(
                     PageError::Bridge(error),
@@ -1223,6 +1427,8 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             tick(page, &within(id, "input[type=\"checkbox\"]"), *yes).await?;
             Ok(if *yes { "Yes" } else { "No" }.to_owned())
         }
+        (Answer::Choice(item), Kind::Search) => search(page, id, item).await,
+        (Answer::Date(when), _) => enter_date(page, id, *when).await,
         (Answer::Choice(option), _) => {
             let button = dropdown(id);
             if page.evaluate(&format!("!!({})", button.as_script())).await? != true {
@@ -1278,8 +1484,258 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             page.wait_for(&listed, UPLOAD_WAIT).await?;
             Ok(name)
         }
-        // No date field is offered for an answer yet. See `fields`.
-        (Answer::Date(_), _) => Err(Problem::Mismatch("Maverick cannot enter a date on Workday yet")),
+    }
+}
+
+/// The search box of a search list. It carries `searchBox` while it is shown.
+const SEARCH_BOX: &str = "[data-automation-id=\"searchBox\"], input[data-uxi-widget-type=\"selectinput\"]";
+
+/// What a search list shows: the items it holds, and the rows of its open list.
+///
+/// Per Workday's page script, a picked item is a `selectedItem` with its name in a `promptOption`,
+/// and the open list is an `activeListContainer` whose rows are `promptLeafNode`s, each with its
+/// name in a `promptOption`. A row that opens a group of items, such as "Job Board", has a side
+/// charm, so `data-uxi-multiselectlistitem-hassidecharm` is "true".
+const SEARCHED: &str = r#"((field) => {
+    const text = (element) => (element?.textContent ?? "").replace(/\s+/g, " ").trim();
+    const picked = [...(field?.querySelectorAll('[data-automation-id="selectedItem"]') ?? [])]
+        .map((item) => text(item.querySelector('[data-automation-id="promptOption"]') ?? item));
+    const list = document.querySelector('[data-automation-id="activeListContainer"]');
+    const rows = [...(list?.querySelectorAll('[data-automation-id="promptLeafNode"]') ?? [])].map((row) => ({
+        label: text(row.querySelector('[data-automation-id="promptOption"]')),
+        group: row.getAttribute("data-uxi-multiselectlistitem-hassidecharm") === "true",
+    }));
+    return { picked, open: list !== null, rows };
+})"#;
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Searched {
+    picked: Vec<String>,
+    open: bool,
+    rows: Vec<Row>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Row {
+    label: String,
+    group: bool,
+}
+
+/// How long a search list gets to show what it found. The search runs on Workday's server.
+const SEARCH_WAIT: Duration = Duration::from_secs(10);
+
+/// Picks one item of a search list: types the answer into its search box and presses Enter.
+/// Workday then picks the only item that matches, or lists the items that do, and a matching row
+/// is clicked. An item picked before is removed only once the search has found the new one, as a
+/// list that takes one item needs. Reports what the list holds afterwards, or what the search
+/// offered when nothing matched.
+///
+/// UNVERIFIED on a live page. The markup is from Workday's page script, and what Enter does is
+/// from the atsfill project's notes on the signed-in wizard.
+async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> {
+    let look = format!("{SEARCHED}({})", container(id));
+    let input = within(id, SEARCH_BOX);
+    let before = searched(page, &look, None).await?;
+    if let Some(at) = matching(&before.picked, wanted) {
+        return Ok(before.picked[at].clone());
+    }
+    let mut seen = run_search(page, &input, &look, wanted).await?;
+    if let Some(at) = matching(&seen.picked, wanted) {
+        close_search(page, &look).await?;
+        return Ok(seen.picked[at].clone());
+    }
+    let leaves = |seen: &Searched| -> Vec<String> {
+        seen.rows
+            .iter()
+            .filter(|row| !row.group)
+            .map(|row| row.label.clone())
+            .collect()
+    };
+    if matching(&leaves(&seen), wanted).is_some()
+        && let [_] = seen.picked.as_slice()
+    {
+        close_search(page, &look).await?;
+        let delete = within(
+            id,
+            "[data-automation-id=\"selectedItem\"] [data-automation-id=\"DELETE_charm\"]",
+        );
+        page.click(&delete).await?;
+        if !settles(page, &format!("{look}.picked.length === 0")).await? {
+            return Err(Problem::Mismatch("the item picked before could not be removed"));
+        }
+        seen = run_search(page, &input, &look, wanted).await?;
+        if let Some(at) = matching(&seen.picked, wanted) {
+            close_search(page, &look).await?;
+            return Ok(seen.picked[at].clone());
+        }
+    }
+    let found = leaves(&seen);
+    let Some(at) = matching(&found, wanted) else {
+        close_search(page, &look).await?;
+        // The typed text would stay in the search box.
+        page.fill(&input, "").await?;
+        page.press(Key::Backspace).await?;
+        return Err(Problem::NotListed(seen.rows.into_iter().map(|row| row.label).collect()));
+    };
+    let label = &found[at];
+    let row = Locator::script(
+        format!("the item {label:?}"),
+        format!(
+            "([...document.querySelectorAll('[data-automation-id=\"activeListContainer\"] [data-automation-id=\"promptLeafNode\"]')]\
+             .find((row) => (row.querySelector('[data-automation-id=\"promptOption\"]')?.textContent ?? '')\
+             .replace(/\\s+/g, ' ').trim() === {}) ?? null)",
+            quoted(label)
+        ),
+    );
+    page.click(&row).await?;
+    let picked = format!("{look}.picked.includes({})", quoted(label));
+    let held = settles(page, &picked).await?;
+    close_search(page, &look).await?;
+    if held {
+        Ok(label.clone())
+    } else {
+        let seen = searched(page, &look, None).await?;
+        Err(Problem::Shows(seen.picked.join(", ")))
+    }
+}
+
+/// Types into a search list's box, presses Enter and returns what the list then shows.
+async fn run_search(page: &Page, input: &Locator, look: &str, wanted: &str) -> Result<Searched, Problem> {
+    let before = searched(page, look, None).await?.picked;
+    page.fill(input, wanted).await?;
+    page.press(Key::Enter).await?;
+    searched(page, look, Some(&before)).await
+}
+
+/// Looks at a search list until it shows the same thing `STEADY_LOOKS` times in a row. After a
+/// search, given the items picked before it, it waits for the list to open or for the picked
+/// items to change first.
+async fn searched(page: &Page, look: &str, after_search: Option<&[String]>) -> Result<Searched, Problem> {
+    let deadline = Instant::now() + if after_search.is_some() { SEARCH_WAIT } else { PAGE_GAP };
+    let (mut last, mut steady) = (None, 0);
+    loop {
+        let seen = Searched::deserialize(page.evaluate(look).await?)
+            .map_err(|_| Problem::Mismatch("the search list could not be read"))?;
+        let answered = after_search.is_none_or(|before| seen.open || seen.picked != before);
+        steady = if last.as_ref() == Some(&seen) { steady + 1 } else { 1 };
+        if (answered && steady >= STEADY_LOOKS) || Instant::now() >= deadline {
+            return Ok(seen);
+        }
+        last = Some(seen);
+        tokio::time::sleep(PAGE_GAP / 3).await;
+    }
+}
+
+/// Closes a search list's open list, when one is open.
+async fn close_search(page: &Page, look: &str) -> Result<(), Problem> {
+    if page.evaluate(&format!("{look}.open")).await? == true {
+        page.press(Key::Escape).await?;
+        settles(page, &format!("!{look}.open")).await?;
+    }
+    Ok(())
+}
+
+/// The item that matches an answer: the one spelled the same, regardless of case and spacing,
+/// or else the only one that holds the answer, as "United Kingdom (+44)" holds "United Kingdom".
+fn matching(items: &[String], wanted: &str) -> Option<usize> {
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let wanted = plain(wanted);
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(at) = items.iter().position(|item| plain(item) == wanted) {
+        return Some(at);
+    }
+    let holding: Vec<usize> = (0..items.len())
+        .filter(|&at| plain(&items[at]).contains(&wanted))
+        .collect();
+    match holding.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// The sections of a Workday date, in the order `date_parts` takes them.
+const DATE_SECTIONS: [&str; 3] = ["Year", "Month", "Day"];
+
+/// The text of each section of a date field: null for a section the field does not have.
+fn date_sections(id: &str) -> String {
+    format!(
+        "({}).map((part) => {}?.querySelector(`input[data-automation-id=\"dateSection${{part}}-input\"]`)?.value ?? null)",
+        serde_json::to_string(&DATE_SECTIONS).expect("names are plain JSON"),
+        container(id)
+    )
+}
+
+/// Types a date into a Workday date field, one section at a time, and reads it back.
+///
+/// Per Workday's page script, a date is a set of `spinbutton` inputs, `dateSectionMonth-input`,
+/// `dateSectionDay-input` and `dateSectionYear-input`, and a field shows only the sections its
+/// precision needs: a work entry's dates take a month and a year, a school's a year. Each input
+/// takes the number typed over it, and the field keeps the date once the keyboard focus leaves.
+async fn enter_date(page: &Page, id: &str, when: When) -> Result<String, Problem> {
+    let shown: Vec<Option<String>> =
+        serde_json::from_value(page.evaluate(&date_sections(id)).await?).unwrap_or_default();
+    let present: Vec<bool> = shown.iter().map(Option::is_some).collect();
+    let wanted = date_parts(&present, when)?;
+    let expected = serde_json::to_string(&wanted).expect("numbers are plain JSON");
+    let holds = format!(
+        "JSON.stringify({}.map((value) => value === null ? null : parseInt(value, 10))) === {}",
+        date_sections(id),
+        quoted(&expected)
+    );
+    if page.evaluate(&holds).await? == true {
+        return Ok(date_text(&wanted));
+    }
+    for (part, value) in DATE_SECTIONS.iter().zip(&wanted) {
+        if let Some(value) = value {
+            let input = within(id, &format!("input[data-automation-id=\"dateSection{part}-input\"]"));
+            page.fill(&input, &value.to_string()).await?;
+        }
+    }
+    page.press(Key::Tab).await?;
+    if settles(page, &holds).await? {
+        return Ok(date_text(&wanted));
+    }
+    let shown: Vec<Option<String>> =
+        serde_json::from_value(page.evaluate(&date_sections(id)).await?).unwrap_or_default();
+    Err(Problem::Shows(
+        shown.into_iter().flatten().collect::<Vec<_>>().join("/"),
+    ))
+}
+
+/// The number to type into each section of a date field that has it, year first. `present` says
+/// which sections the field has, in the order of `DATE_SECTIONS`.
+fn date_parts(present: &[bool], when: When) -> Result<[Option<i16>; 3], Problem> {
+    let given = [
+        Some(when.year()),
+        when.month().map(i16::from),
+        when.day().map(i16::from),
+    ];
+    if !present.contains(&true) {
+        return Err(Problem::Mismatch(
+            "the date field has no month, day or year to type into",
+        ));
+    }
+    let mut parts = [None; 3];
+    for (at, part) in parts.iter_mut().enumerate() {
+        if present.get(at) == Some(&true) {
+            *part = Some(given[at].ok_or(match at {
+                1 => Problem::Mismatch("the field asks for a month, and the answer gives only a year"),
+                _ => Problem::Mismatch("the field asks for a day, and the answer gives no day"),
+            })?);
+        }
+    }
+    Ok(parts)
+}
+
+/// A date as `YYYY-MM-DD`, or shorter when the field took no day or month.
+fn date_text(parts: &[Option<i16>; 3]) -> String {
+    match parts {
+        [Some(year), Some(month), Some(day)] => format!("{year:04}-{month:02}-{day:02}"),
+        [Some(year), Some(month), None] => format!("{year:04}-{month:02}"),
+        [Some(year), None, None] => format!("{year:04}"),
+        other => other.iter().flatten().map(i16::to_string).collect::<Vec<_>>().join("/"),
     }
 }
 
@@ -1610,10 +2066,8 @@ mod tests {
                 "applyFlowMyExpPage",
                 "My Experience",
                 vec![
-                    seen_field("startDate--date", "Start date", "date"),
-                    seen_field("source--source", "How Did You Hear About Us?", "prompt"),
                     seen_field("signature--draw", "Sign here", "unknown"),
-                    seen_field("workExperience-8--jobTitle", "Job Title", "text"),
+                    seen_field("language-3--language", "Language", "text"),
                     seen_field("a\"] , body [x=\"", "Name", "text"),
                     twice,
                     absent,
@@ -1621,8 +2075,6 @@ mod tests {
                 ]
             ),
             [
-                unsupported("date"),
-                unsupported("search list"),
                 unsupported("unrecognized"),
                 unsupported("repeated entry"),
                 unsupported("unidentified"),
@@ -1635,6 +2087,146 @@ mod tests {
             fields(&json!({ "fields": [] })),
             Err(FillError::UnexpectedForm(_))
         ));
+    }
+
+    #[test]
+    fn a_date_and_a_search_list_are_fields_with_answers() {
+        assert_eq!(
+            kinds(
+                "applyFlowQuestionnairePage",
+                "Application Questions",
+                vec![
+                    seen_field("primaryQuestionnaire--q3", "When can you start?", "date"),
+                    seen_field("source--source", "How Did You Hear About Us?", "prompt"),
+                ]
+            ),
+            [Kind::Date, Kind::Search]
+        );
+    }
+
+    #[test]
+    fn the_fields_of_each_job_and_school_are_marked_with_their_entry() {
+        let mut current = seen_field(
+            "workExperience-8--currentlyWorkHere",
+            "I currently work here",
+            "checkbox",
+        );
+        current["panel"] = json!("Work Experience 1");
+        let mut title = seen_field("workExperience-8--jobTitle", "Job Title", "text");
+        title["panel"] = json!("Work Experience 1");
+        let seen = json!({ "page": "applyFlowMyExpPage", "step": "My Experience", "fields": [
+            title,
+            seen_field("workExperience-8--startDate", "From", "date"),
+            current,
+            seen_field("workExperience-12--jobTitle", "Job Title", "text"),
+            seen_field("workExperience-12--roleDescription", "Role Description", "textarea"),
+            seen_field("workExperience-12--other", "Manager", "text"),
+            seen_field("education-5--school", "School or University", "prompt"),
+            seen_field("education-5--degree", "Degree", "dropdown"),
+            seen_field("education-5--fieldOfStudy", "Field of Study", "prompt"),
+            seen_field("education-5--firstYearAttended", "From", "date"),
+            seen_field("education-9--schoolName", "School or University", "text"),
+            seen_field("education-9--lastYearAttended", "To", "date"),
+            seen_field("language-3--language", "Language", "text"),
+        ] });
+        let fields = fields(&seen).unwrap();
+        let roles: Vec<Option<Role>> = fields.iter().map(|field| field.question.role).collect();
+        let (work, school) = (answers::Entry::Work, answers::Entry::Education);
+        assert_eq!(
+            roles,
+            [
+                Some(Role::Entry(work(0, WorkPart::Title))),
+                Some(Role::Entry(work(0, WorkPart::From))),
+                Some(Role::Entry(work(0, WorkPart::Current))),
+                Some(Role::Entry(work(1, WorkPart::Title))),
+                Some(Role::Entry(work(1, WorkPart::Description))),
+                Some(Role::Entry(work(1, WorkPart::Other))),
+                Some(Role::Entry(school(0, SchoolPart::School))),
+                Some(Role::Entry(school(0, SchoolPart::Degree))),
+                Some(Role::Entry(school(0, SchoolPart::Field))),
+                Some(Role::Entry(school(0, SchoolPart::From))),
+                Some(Role::Entry(school(1, SchoolPart::School))),
+                Some(Role::Entry(school(1, SchoolPart::To))),
+                None,
+            ]
+        );
+        let kinds: Vec<&Kind> = fields.iter().map(|field| &field.question.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                &Kind::Text,
+                &Kind::Date,
+                &Kind::YesNo,
+                &Kind::Text,
+                &Kind::LongText,
+                &Kind::Text,
+                &Kind::Search,
+                &Kind::Choice { options: vec![] },
+                &Kind::Search,
+                &Kind::Date,
+                &Kind::Text,
+                &Kind::Date,
+                &unsupported("repeated entry"),
+            ]
+        );
+        assert_eq!(fields[0].question.title, "Work Experience 1: Job Title");
+        assert_eq!(fields[1].question.title, "From");
+
+        // The first entry can go without a number.
+        assert_eq!(
+            entries(&[
+                "workExperience--jobTitle",
+                "workExperience-4--jobTitle",
+                "education--degree",
+                "name--first"
+            ]),
+            [
+                Some(work(0, WorkPart::Title)),
+                Some(work(1, WorkPart::Title)),
+                Some(school(0, SchoolPart::Degree)),
+                None,
+            ]
+        );
+        assert_eq!(
+            entries(&["workExperienceNote--text", "workExperience-x--jobTitle", ""]),
+            [None, None, None]
+        );
+    }
+
+    #[test]
+    fn a_search_answer_matches_the_item_spelled_the_same_or_the_only_one_that_holds_it() {
+        let items = |labels: &[&str]| labels.iter().map(|&label| label.to_owned()).collect::<Vec<_>>();
+        let codes = items(&["United Kingdom (+44)", "United States of America (+1)"]);
+        assert_eq!(matching(&codes, "united kingdom"), Some(0));
+        assert_eq!(matching(&codes, "United  States of America (+1)"), Some(1));
+        assert_eq!(matching(&codes, "United"), None);
+        assert_eq!(matching(&codes, "France"), None);
+        assert_eq!(matching(&codes, " "), None);
+        // The one spelled the same wins over others that hold it.
+        let sources = items(&["LinkedIn Jobs", "LinkedIn", "Indeed"]);
+        assert_eq!(matching(&sources, "LinkedIn"), Some(1));
+        assert_eq!(matching(&[], "LinkedIn"), None);
+    }
+
+    #[test]
+    fn a_date_is_typed_into_the_sections_its_field_has() {
+        let day = When::Day(jiff::civil::date(2027, 1, 18));
+        let month = When::Month { year: 2023, month: 6 };
+        let (all, month_year, year) = ([true, true, true], [true, true, false], [true, false, false]);
+        let parts = |present: &[bool], when| date_parts(present, when).ok();
+        assert_eq!(parts(&all, day), Some([Some(2027), Some(1), Some(18)]));
+        assert_eq!(parts(&month_year, day), Some([Some(2027), Some(1), None]));
+        assert_eq!(parts(&month_year, month), Some([Some(2023), Some(6), None]));
+        assert_eq!(parts(&year, month), Some([Some(2023), None, None]));
+        assert_eq!(parts(&year, When::Year(2019)), Some([Some(2019), None, None]));
+        assert_eq!(parts(&all, month), None);
+        assert_eq!(parts(&month_year, When::Year(2019)), None);
+        assert_eq!(parts(&[false, false, false], day), None);
+        assert_eq!(parts(&[], day), None);
+
+        assert_eq!(date_text(&[Some(2027), Some(1), Some(18)]), "2027-01-18");
+        assert_eq!(date_text(&[Some(2023), Some(6), None]), "2023-06");
+        assert_eq!(date_text(&[Some(2019), None, None]), "2019");
     }
 
     #[test]

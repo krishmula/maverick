@@ -81,6 +81,7 @@ fn request(facts: &[String], job: &str, questions: &[&Question]) -> String {
             Kind::YesNo => "yes or no".to_owned(),
             Kind::Date => "date".to_owned(),
             Kind::Location => "location".to_owned(),
+            Kind::Search => "the name of one item to search a list for".to_owned(),
             Kind::LongText => "long text".to_owned(),
             Kind::Choice { options } | Kind::Choices { options } => format!("one of {}", json!(options)),
             _ => "text".to_owned(),

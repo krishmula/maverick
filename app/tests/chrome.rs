@@ -451,6 +451,18 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
             { "any": ["anything else"], "answer": "Nothing to add." },
             { "any": ["when can you start"], "answer": "2027-01-18" },
             { "any": ["legally able"], "answer": "yes" },
+            { "any": ["country phone code"], "answer": "united states of america" },
+            { "any": ["how did you hear"], "answer": "LinkedIn" },
+            { "any": ["closest"], "answer": "Capital City" },
+        ],
+        "work": [
+            { "title": "Software Engineer", "company": "Example Robotics", "location": "Springfield, IL",
+              "from": "2023-06", "current": true, "description": "Built a job queue in Rust." },
+            { "title": "Intern", "company": "Example Labs", "from": "2022-05", "to": "2022-08" },
+        ],
+        "education": [
+            { "school": "Example University", "degree": "Bachelor's Degree", "field": "Computer Science",
+              "from": "2019", "to": "2023" },
         ],
     }))
     .unwrap();
@@ -463,7 +475,7 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
         .await
         .unwrap();
 
-    let left = |kind: &str| format!("left: Maverick cannot fill a {kind} field yet");
+    let lacks = |list: &str| format!("left: your {list} entry in the answers file does not give this");
     let told = |outcomes: &[Outcome]| -> Vec<(String, String)> {
         let result = |outcome: &Outcome| match &outcome.result {
             FieldResult::Filled { shown, .. } => format!("filled: {shown}"),
@@ -475,23 +487,49 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
             .map(|outcome| (outcome.title.clone(), result(outcome)))
             .collect()
     };
+    let filled = |shown: &str| format!("filled: {shown}");
     let expected: Vec<(String, String)> = [
-        ("First Name", "filled: Ada".to_owned()),
-        ("Country Phone Code", left("search list")),
-        ("Phone Number", "filled: 415 555 0100".to_owned()),
-        ("State", "filled: Illinois".to_owned()),
-        ("Have you worked for Example Co before?", "filled: No".to_owned()),
-        ("I have a preferred name", "filled: No".to_owned()),
-        ("Which offices could you work from?", "filled: Remote".to_owned()),
-        ("Anything else we should know?", "filled: Nothing to add.".to_owned()),
-        ("When can you start?", left("date")),
-        ("Resume/CV", "filled: Ada-Example-Resume.pdf".to_owned()),
-        ("How Did You Hear About Us?", left("search list")),
-        ("Job Title", left("repeated entry")),
+        ("First Name", filled("Ada")),
+        ("Country Phone Code", filled("United States of America (+1)")),
+        ("Phone Number", filled("415 555 0100")),
+        ("State", filled("Illinois")),
+        ("Have you worked for Example Co before?", filled("No")),
+        ("I have a preferred name", filled("No")),
+        ("Which offices could you work from?", filled("Remote")),
+        ("Anything else we should know?", filled("Nothing to add.")),
+        ("When can you start?", filled("2027-01-18")),
+        ("Resume/CV", filled("Ada-Example-Resume.pdf")),
+        ("How Did You Hear About Us?", filled("LinkedIn")),
+        ("Work Experience 1: Job Title", filled("Software Engineer")),
+        ("Work Experience 1: Company", filled("Example Robotics")),
+        ("Work Experience 1: Location", filled("Springfield, IL")),
+        ("Work Experience 1: I currently work here", filled("Yes")),
+        ("Work Experience 1: From", filled("2023-06")),
+        ("Work Experience 1: To", lacks("work")),
         (
-            "Are you legally able to work in this country?",
-            "filled: Yes".to_owned(),
+            "Work Experience 1: Role Description",
+            filled("Built a job queue in Rust."),
         ),
+        ("Work Experience 2: Job Title", filled("Intern")),
+        ("Work Experience 2: Company", filled("Example Labs")),
+        ("Work Experience 2: Location", lacks("work")),
+        ("Work Experience 2: I currently work here", filled("No")),
+        ("Work Experience 2: From", filled("2022-05")),
+        ("Work Experience 2: To", filled("2022-08")),
+        ("Work Experience 2: Role Description", lacks("work")),
+        (
+            "Education (Optional) 1: School or University",
+            filled("Example University"),
+        ),
+        ("Education (Optional) 1: Degree", filled("Bachelor's Degree")),
+        ("Education (Optional) 1: Field of Study", filled("Computer Science")),
+        ("Education (Optional) 1: From", filled("2019")),
+        ("Education (Optional) 1: To (Actual or Expected)", filled("2023")),
+        (
+            "Which office is closest to you?",
+            "FAILED: the search found nothing".to_owned(),
+        ),
+        ("Are you legally able to work in this country?", filled("Yes")),
     ]
     .into_iter()
     .map(|(title, result)| (title.to_owned(), result))
@@ -501,7 +539,11 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
     assert_eq!(
         required,
         [
-            true, true, true, true, true, false, false, false, false, true, true, true, false
+            true, true, true, true, true, false, false, false, false, true, true, // My Information
+            true, true, false, false, true, true, false, // Work Experience 1
+            true, true, false, false, true, true, false, // Work Experience 2
+            true, false, false, false, false, // Education 1
+            false, false,
         ]
     );
 
@@ -517,11 +559,18 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
                     state: document.getElementById("address--countryRegion").textContent,
                     ticked,
                     more: value("primaryQuestionnaire--q2"),
-                    month: value("primaryQuestionnaire--q3-dateSectionMonth-input"),
-                    title: value("workExperience-2--jobTitle"),
+                    start: ["Month", "Day", "Year"].map((part) => value(`primaryQuestionnaire--q3-dateSection${part}-input`)),
+                    shown: document.querySelector('[data-automation-id="dateSectionMonth-display"]').textContent,
+                    titles: ["workExperience-8--jobTitle", "workExperience-9--jobTitle"].map(value),
+                    ended: ["workExperience-8", "workExperience-9"].map((entry) => ["Month", "Year"].map((part) => value(`${entry}--endDate-dateSection${part}-input`))),
+                    years: ["firstYearAttended", "lastYearAttended"].map((name) => value(`education-5--${name}-dateSectionYear-input`)),
+                    picked: [...document.querySelectorAll('[data-automation-id="selectedItemList"]')]
+                        .map((list) => [...list.querySelectorAll('[data-automation-id="promptOption"]')].map((item) => item.textContent)),
+                    searched: [...document.querySelectorAll('[data-automation-id="searchBox"]')].map((box) => box.value),
+                    added: window.added,
                     file: document.querySelector('input[type="file"]').files[0].name,
                     opened: window.opened,
-                    lists: document.querySelectorAll('ul[role="listbox"]').length,
+                    lists: document.querySelectorAll('ul[role="listbox"]:not([data-automation-id]), [data-automation-id="activeListContainer"]').length,
                     advanced: window.advanced === true,
                 };
             })()"#,
@@ -534,12 +583,30 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
             "first": "Ada",
             "phone": "415 555 0100",
             "state": "Illinois",
-            "ticked": ["No", "Remote"],
+            "ticked": ["No", "Remote", "I currently work here"],
             "more": "Nothing to add.",
-            "month": "",
-            "title": "",
+            "start": ["1", "18", "2027"],
+            "shown": "01",
+            "titles": ["Software Engineer", "Intern"],
+            "ended": [["", ""], ["8", "2022"]],
+            "years": ["2019", "2023"],
+            "picked": [
+                ["United States of America (+1)"],
+                ["LinkedIn"],
+                ["Example University"],
+                ["Computer Science"],
+                [],
+            ],
+            "searched": ["", "", "", "", ""],
+            "added": ["workExperience", "workExperience"],
             "file": "Ada-Example-Resume.pdf",
-            "opened": ["address--countryRegion", "primaryQuestionnaire--q4", "address--countryRegion"],
+            "opened": [
+                "address--countryRegion",
+                "education-5--degree",
+                "primaryQuestionnaire--q4",
+                "address--countryRegion",
+                "education-5--degree",
+            ],
             "lists": 0,
             "advanced": false,
         })
@@ -554,13 +621,24 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
     assert_eq!(saved.len(), 1);
     assert!(note.contains(&saved[0].display().to_string()), "{note}");
     let capture = fs::read_to_string(&saved[0]).unwrap();
-    for private in ["Prefilled Person", "(+1)", "Ada", "415", "Nothing to add"] {
+    for private in [
+        "Prefilled Person",
+        "(+1)",
+        "Ada",
+        "415",
+        "Nothing to add",
+        "Example Robotics",
+        "Software Engineer",
+        "LinkedIn",
+        "Computer Science",
+        "2023",
+    ] {
         assert!(!capture.contains(private), "the capture holds {private:?}");
     }
     let capture: serde_json::Value = serde_json::from_str(&capture).unwrap();
     assert_eq!(capture["page"], "applyFlowMyInfoPage");
     assert_eq!(capture["step"], "My Information");
-    assert_eq!(capture["structure"]["fields"].as_array().unwrap().len(), 13);
+    assert_eq!(capture["structure"]["fields"].as_array().unwrap().len(), 32);
     assert_eq!(capture["structure"]["fields"][3]["label"], "State*");
     assert_eq!(
         capture["structure"]["fields"][3]["controls"][0],
@@ -590,6 +668,9 @@ async fn a_reconstructed_workday_page_is_read_and_filled_without_leaving_it() {
     // A second run finds every answer in place and changes none of them.
     let again = workday::fill_page(&page, &answers, job, None).await.unwrap();
     assert_eq!(told(&again.outcomes), expected);
+    assert!(note.starts_with("Added 2 entries to Work Experience. "), "{note}");
+    assert!(again.note.unwrap().starts_with("Check every answer"));
+    assert_eq!(page.evaluate("window.added.length").await.unwrap(), 2);
     assert_eq!(page.evaluate("window.advanced === true").await.unwrap(), false);
 }
 

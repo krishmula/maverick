@@ -220,8 +220,10 @@ pub async fn fill_form(page: &Page, answers: &Answers, form: Form, system: &impl
     let open = |essays: bool| -> Vec<usize> {
         (0..fields.len())
             .filter(|&index| {
-                let kind = &fields[index].question.kind;
-                let supported = !matches!(kind, Kind::File | Kind::Unsupported(_));
+                let Question { kind, role, .. } = &fields[index].question;
+                // A model never makes up a job or a school: those come from the answers file alone.
+                let supported =
+                    !matches!(kind, Kind::File | Kind::Unsupported(_)) && !matches!(role, Some(Role::Entry(_)));
                 planned[index].is_err() && supported && matches!(kind, Kind::LongText) == essays
             })
             .collect()
@@ -336,6 +338,8 @@ pub enum Problem {
     /// The field does not show what was entered.
     Shows(String),
     Mismatch(&'static str),
+    /// A search list offers no item that matches the answer. It holds what the list did offer.
+    NotListed(Vec<String>),
 }
 
 impl fmt::Display for Problem {
@@ -345,6 +349,12 @@ impl fmt::Display for Problem {
             Self::Shows(shown) if shown.is_empty() => f.write_str("the field stayed empty"),
             Self::Shows(shown) => write!(f, "the field shows {shown:?} instead"),
             Self::Mismatch(problem) => f.write_str(problem),
+            Self::NotListed(offered) if offered.is_empty() => f.write_str("the search found nothing"),
+            Self::NotListed(offered) => write!(
+                f,
+                "no item matches the answer; the search offered {}",
+                offered.join(", ")
+            ),
         }
     }
 }

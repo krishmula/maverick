@@ -5,6 +5,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use jiff::civil::Date;
 use serde::Deserialize;
@@ -34,6 +35,133 @@ pub struct Answers {
     /// Scoring judges each posting against these and the background.
     #[serde(default)]
     pub target: Vec<String>,
+    /// The user's jobs, most recent first, for forms that ask for each one in its own fields.
+    #[serde(default)]
+    pub work: Vec<Work>,
+    /// The user's schools, most recent first, for forms that ask for each one in its own fields.
+    #[serde(default)]
+    pub education: Vec<Education>,
+}
+
+/// One job of the user's work history.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Work {
+    pub title: String,
+    pub company: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    pub from: When,
+    /// Left out while the user still works there.
+    #[serde(default)]
+    pub to: Option<When>,
+    /// True while the user still works there. A form then gets no end date.
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One school of the user's education.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Education {
+    pub school: String,
+    /// Spelled as the form lists it, such as `Bachelor's Degree`.
+    #[serde(default)]
+    pub degree: Option<String>,
+    /// The field of study, such as `Computer Science`.
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub from: Option<When>,
+    #[serde(default)]
+    pub to: Option<When>,
+}
+
+/// A date as exactly as the user gave it: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(try_from = "String")]
+pub enum When {
+    Year(i16),
+    Month { year: i16, month: i8 },
+    Day(Date),
+}
+
+impl When {
+    pub fn year(self) -> i16 {
+        match self {
+            Self::Year(year) | Self::Month { year, .. } => year,
+            Self::Day(date) => date.year(),
+        }
+    }
+
+    pub fn month(self) -> Option<i8> {
+        match self {
+            Self::Year(_) => None,
+            Self::Month { month, .. } => Some(month),
+            Self::Day(date) => Some(date.month()),
+        }
+    }
+
+    pub fn day(self) -> Option<i8> {
+        match self {
+            Self::Day(date) => Some(date.day()),
+            _ => None,
+        }
+    }
+
+    /// The date, when the user gave the day.
+    pub fn full(self) -> Option<Date> {
+        match self {
+            Self::Day(date) => Some(date),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for When {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let wrong = || format!("{text:?} is not a date written as YYYY, YYYY-MM or YYYY-MM-DD");
+        let number = |part: &str, digits: usize| {
+            (part.len() == digits && part.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| part.parse::<i16>().ok())
+                .flatten()
+        };
+        match text.split('-').collect::<Vec<_>>().as_slice() {
+            [year] => number(year, 4).map(Self::Year).ok_or_else(wrong),
+            [year, month] => match (number(year, 4), number(month, 2)) {
+                (Some(year), Some(month @ 1..=12)) => Ok(Self::Month {
+                    year,
+                    month: month as i8,
+                }),
+                _ => Err(wrong()),
+            },
+            [_, _, _] => text.parse().map(Self::Day).map_err(|_| wrong()),
+            _ => Err(wrong()),
+        }
+    }
+}
+
+impl TryFrom<String> for When {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Year(year) => write!(f, "{year:04}"),
+            Self::Month { year, month } => write!(f, "{year:04}-{month:02}"),
+            Self::Day(date) => write!(f, "{date}"),
+        }
+    }
 }
 
 /// Answers every question whose text holds one of `any` and none of `not`.
@@ -76,6 +204,8 @@ pub enum Kind {
     Choices {
         options: Vec<String>,
     },
+    /// Search a list too long to show, such as schools or countries, and pick the item found.
+    Search,
     /// A kind of field this code does not fill.
     Unsupported(String),
 }
@@ -87,15 +217,50 @@ pub enum Role {
     FirstName,
     LastName,
     Resume,
+    /// A field of one entry in a list the form repeats for each job or each school.
+    Entry(Entry),
+}
+
+/// Which entry of the user's work history or education a field belongs to, and which part of it
+/// the field asks for. The index counts from 0 in the order of the answers file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    Work(usize, WorkPart),
+    Education(usize, SchoolPart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorkPart {
+    Title,
+    Company,
+    Location,
+    /// Whether the user still works there.
+    Current,
+    From,
+    To,
+    Description,
+    /// A part the answers file does not hold.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SchoolPart {
+    School,
+    Degree,
+    Field,
+    From,
+    To,
+    /// A part the answers file does not hold.
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Text(String),
     YesNo(bool),
-    Date(Date),
+    Date(When),
     File(PathBuf),
-    /// The option to pick, spelled as the form spells it.
+    /// The option to pick, spelled as the form spells it. For a search, what to search for.
     Choice(String),
     Choices(Vec<String>),
 }
@@ -110,6 +275,10 @@ pub enum Unanswered {
     NotADate(String),
     NoSuchOption(String),
     Unsupported(String),
+    /// The form has an entry for a job or a school that the answers file does not list.
+    NoEntry(&'static str),
+    /// The matching entry of the answers file does not give this part.
+    EntryLacks(&'static str),
 }
 
 impl fmt::Display for Unanswered {
@@ -121,6 +290,8 @@ impl fmt::Display for Unanswered {
             Self::NotADate(answer) => write!(f, "this needs a date, and your standard answer is {answer:?}"),
             Self::NoSuchOption(answer) => write!(f, "none of the options is your standard answer, {answer:?}"),
             Self::Unsupported(kind) => write!(f, "Maverick cannot fill a {kind} field yet"),
+            Self::NoEntry(list) => write!(f, "your answers file lists no {list} entry for this"),
+            Self::EntryLacks(list) => write!(f, "your {list} entry in the answers file does not give this"),
         }
     }
 }
@@ -145,6 +316,7 @@ impl Kind {
                 .map(Answer::Date)
                 .map_err(|_| Unanswered::NotADate(stated.to_owned())),
             Self::Choice { options } => option(options, stated).map(Answer::Choice),
+            Self::Search => Ok(Answer::Choice(stated.to_owned())),
             Self::Choices { options } => option(options, stated).map(|option| Answer::Choices(vec![option])),
             // A model cannot supply a file, and an unsupported field cannot be filled at all.
             Self::File => Err(Unanswered::NoRule),
@@ -161,6 +333,7 @@ impl Answers {
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
         match (&question.kind, question.role) {
+            (kind, Some(Role::Entry(entry))) => return self.entry_answer(entry, kind),
             (Kind::File, Some(Role::Resume)) => return Ok(Answer::File(self.resume.clone())),
             (Kind::File, _) => return Err(Unanswered::NoRule),
             (Kind::Email, _) => return Ok(Answer::Text(self.email.clone())),
@@ -179,6 +352,41 @@ impl Answers {
             },
         };
         question.kind.answer_from(stated)
+    }
+
+    /// The answer to one part of a job or a school, from the `work` and `education` lists.
+    fn entry_answer(&self, entry: Entry, kind: &Kind) -> Result<Answer, Unanswered> {
+        let stated = match entry {
+            Entry::Work(index, part) => {
+                let work = self.work.get(index).ok_or(Unanswered::NoEntry("work"))?;
+                let yes_no = |yes: bool| Some(if yes { "yes" } else { "no" }.to_owned());
+                let stated = match part {
+                    WorkPart::Title => Some(work.title.clone()),
+                    WorkPart::Company => Some(work.company.clone()),
+                    WorkPart::Location => work.location.clone(),
+                    WorkPart::Current => yes_no(work.current),
+                    WorkPart::From => Some(work.from.to_string()),
+                    WorkPart::To if work.current => None,
+                    WorkPart::To => work.to.map(|to| to.to_string()),
+                    WorkPart::Description => work.description.clone(),
+                    WorkPart::Other => None,
+                };
+                stated.ok_or(Unanswered::EntryLacks("work"))?
+            }
+            Entry::Education(index, part) => {
+                let school = self.education.get(index).ok_or(Unanswered::NoEntry("education"))?;
+                let stated = match part {
+                    SchoolPart::School => Some(school.school.clone()),
+                    SchoolPart::Degree => school.degree.clone(),
+                    SchoolPart::Field => school.field.clone(),
+                    SchoolPart::From => school.from.map(|from| from.to_string()),
+                    SchoolPart::To => school.to.map(|to| to.to_string()),
+                    SchoolPart::Other => None,
+                };
+                stated.ok_or(Unanswered::EntryLacks("education"))?
+            }
+        };
+        kind.answer_from(&stated)
     }
 
     /// The first word of the name, and the rest of it as the last name. A name of one word has no last name.
@@ -348,7 +556,7 @@ mod tests {
         );
         assert_eq!(
             ask("What is your earliest start date?", Kind::Date),
-            Ok(Answer::Date(jiff::civil::date(2027, 1, 18)))
+            Ok(Answer::Date(When::Day(jiff::civil::date(2027, 1, 18))))
         );
         assert_eq!(
             ask("Earliest start date", Kind::Text),
@@ -422,6 +630,174 @@ mod tests {
             role: None,
         };
         assert_eq!(answers.answer(&question), Err(Unanswered::NoRule));
+    }
+
+    #[test]
+    fn a_date_is_read_as_exactly_as_it_is_written() {
+        assert_eq!("2023".parse(), Ok(When::Year(2023)));
+        assert_eq!("2023-06".parse(), Ok(When::Month { year: 2023, month: 6 }));
+        assert_eq!(" 2023-06-30 ".parse(), Ok(When::Day(jiff::civil::date(2023, 6, 30))));
+        for wrong in [
+            "23",
+            "2023-6",
+            "2023-13",
+            "2023-00",
+            "2023-02-30",
+            "June 2023",
+            "2023-06-30-1",
+            "",
+        ] {
+            assert!(wrong.parse::<When>().is_err(), "{wrong}");
+        }
+        for written in ["2023", "2023-06", "2023-06-30"] {
+            assert_eq!(written.parse::<When>().unwrap().to_string(), written);
+        }
+        let month: When = "2023-06".parse().unwrap();
+        assert_eq!(
+            (month.year(), month.month(), month.day(), month.full()),
+            (2023, Some(6), None, None)
+        );
+    }
+
+    fn with_history() -> Answers {
+        let mut answers = answers();
+        let history: Answers = serde_json::from_str(
+            r#"{
+                "name": "Ada Example", "email": "ada@example.com", "phone": "1", "resume": "/r.pdf",
+                "work": [
+                    { "title": "Software Engineer", "company": "Example Robotics", "from": "2023-06", "current": true,
+                      "description": "Built a job queue in Rust." },
+                    { "title": "Intern", "company": "Example Labs", "location": "Springfield, IL",
+                      "from": "2022-05", "to": "2022-08" }
+                ],
+                "education": [
+                    { "school": "Example University", "degree": "Bachelor's Degree", "field": "Computer Science",
+                      "from": "2019", "to": "2023" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        answers.work = history.work;
+        answers.education = history.education;
+        answers
+    }
+
+    fn entry(answers: &Answers, entry: Entry, kind: Kind) -> Result<Answer, Unanswered> {
+        answers.answer(&Question {
+            title: "Work Experience 1: Anything".into(),
+            kind,
+            role: Some(Role::Entry(entry)),
+        })
+    }
+
+    #[test]
+    fn an_entry_field_takes_its_part_of_the_matching_job_or_school() {
+        let answers = with_history();
+        let text = |text: &str| Ok(Answer::Text(text.into()));
+        assert_eq!(
+            entry(&answers, Entry::Work(0, WorkPart::Title), Kind::Text),
+            text("Software Engineer")
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(1, WorkPart::Company), Kind::Text),
+            text("Example Labs")
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(1, WorkPart::Location), Kind::Text),
+            text("Springfield, IL")
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(0, WorkPart::Description), Kind::LongText),
+            text("Built a job queue in Rust.")
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(0, WorkPart::Current), Kind::YesNo),
+            Ok(Answer::YesNo(true))
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(1, WorkPart::Current), Kind::YesNo),
+            Ok(Answer::YesNo(false))
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(0, WorkPart::From), Kind::Date),
+            Ok(Answer::Date(When::Month { year: 2023, month: 6 }))
+        );
+        assert_eq!(
+            entry(&answers, Entry::Work(1, WorkPart::To), Kind::Date),
+            Ok(Answer::Date(When::Month { year: 2022, month: 8 }))
+        );
+        assert_eq!(
+            entry(&answers, Entry::Education(0, SchoolPart::School), Kind::Search),
+            Ok(Answer::Choice("Example University".into()))
+        );
+        let degrees = Kind::Choice {
+            options: vec!["Master's Degree".into(), "Bachelor's Degree".into()],
+        };
+        assert_eq!(
+            entry(&answers, Entry::Education(0, SchoolPart::Degree), degrees),
+            Ok(Answer::Choice("Bachelor's Degree".into()))
+        );
+        assert_eq!(
+            entry(&answers, Entry::Education(0, SchoolPart::To), Kind::Date),
+            Ok(Answer::Date(When::Year(2023)))
+        );
+    }
+
+    #[test]
+    fn an_entry_field_the_answers_file_does_not_cover_gets_no_answer() {
+        let history = with_history();
+        // A job the user still has gets no end date, and a part the file does not hold gets nothing.
+        assert_eq!(
+            entry(&history, Entry::Work(0, WorkPart::To), Kind::Date),
+            Err(Unanswered::EntryLacks("work"))
+        );
+        assert_eq!(
+            entry(&history, Entry::Work(0, WorkPart::Location), Kind::Text),
+            Err(Unanswered::EntryLacks("work"))
+        );
+        assert_eq!(
+            entry(&history, Entry::Education(0, SchoolPart::Other), Kind::Text),
+            Err(Unanswered::EntryLacks("education"))
+        );
+        assert_eq!(
+            entry(&history, Entry::Work(2, WorkPart::Title), Kind::Text),
+            Err(Unanswered::NoEntry("work"))
+        );
+        assert_eq!(
+            entry(&history, Entry::Education(0, SchoolPart::School), Kind::Text),
+            Ok(Answer::Text("Example University".into()))
+        );
+        // Without the lists, every entry field is left, and the rules never answer one.
+        assert_eq!(
+            entry(&answers(), Entry::Work(0, WorkPart::Title), Kind::Text),
+            Err(Unanswered::NoEntry("work"))
+        );
+        assert_eq!(
+            entry(&answers(), Entry::Education(0, SchoolPart::Field), Kind::Search),
+            Err(Unanswered::NoEntry("education"))
+        );
+    }
+
+    #[test]
+    fn an_answers_file_without_the_lists_still_loads_and_a_wrong_entry_is_an_error() {
+        let plain = r#"{ "name": "A", "email": "a@example.com", "phone": "1", "resume": "/r.pdf" }"#;
+        let answers: Answers = serde_json::from_str(plain).unwrap();
+        assert!(answers.work.is_empty() && answers.education.is_empty());
+        for wrong in [
+            r#"{ "name": "A", "email": "a@example.com", "phone": "1", "resume": "/r.pdf", "work": [{ "title": "T", "company": "C", "from": "June 2023" }] }"#,
+            r#"{ "name": "A", "email": "a@example.com", "phone": "1", "resume": "/r.pdf", "work": [{ "title": "T", "from": "2023" }] }"#,
+            r#"{ "name": "A", "email": "a@example.com", "phone": "1", "resume": "/r.pdf", "education": [{ "school": "S", "major": "M" }] }"#,
+        ] {
+            assert!(serde_json::from_str::<Answers>(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_search_list_takes_the_answer_as_the_text_to_search_for() {
+        assert_eq!(
+            ask("How did you hear about us?", Kind::Search),
+            Ok(Answer::Choice("linkedin".into()))
+        );
     }
 
     #[test]

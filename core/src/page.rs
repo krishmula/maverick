@@ -56,6 +56,7 @@ pub enum Key {
     Escape,
     ArrowDown,
     ArrowUp,
+    Backspace,
 }
 
 impl Key {
@@ -66,6 +67,7 @@ impl Key {
             Self::Escape => "Escape",
             Self::ArrowDown => "ArrowDown",
             Self::ArrowUp => "ArrowUp",
+            Self::Backspace => "Backspace",
         }
     }
 
@@ -76,6 +78,7 @@ impl Key {
             Self::Escape => 27,
             Self::ArrowDown => 40,
             Self::ArrowUp => 38,
+            Self::Backspace => 8,
         }
     }
 }

@@ -265,7 +265,10 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                 Err(Problem::Mismatch("the button did not stay pressed"))
             }
         }
-        (Answer::Date(date), _) => {
+        (Answer::Date(when), _) => {
+            let date = when.full().ok_or(Problem::Mismatch(
+                "this date needs a day, and the answer gives only a month or a year",
+            ))?;
             let input = Locator::css(&format!("[data-field-path=\"{path}\"] input"));
             let written = date.strftime("%m/%d/%Y").to_string();
             page.fill(&input, &written).await?;
