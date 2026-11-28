@@ -4,7 +4,7 @@
 //! A check never blocks an application: "None, apply cold" is a normal verdict.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -1272,6 +1272,46 @@ pub async fn write_draft(profile: &Profile, ask: &Ask<'_>) -> Result<Written, St
 }
 
 /// The day in Pacific time, which the daily cap counts by.
+/// The draft each person was last messaged with, about anything, by `linkedin::profile_address`.
+/// A person counts as messaged once a draft to them was typed into LinkedIn, sent or replied to,
+/// so Maverick never messages one person twice, however many postings name them.
+pub fn messaged(drafts: &[Draft]) -> HashMap<String, &Draft> {
+    let mut messaged: HashMap<String, &Draft> = HashMap::new();
+    for draft in drafts {
+        if !matches!(draft.status, Outreach::Typed | Outreach::Sent | Outreach::Replied) {
+            continue;
+        }
+        let key = linkedin::profile_address(&draft.profile_url);
+        if messaged
+            .get(&key)
+            .is_none_or(|before| before.updated_at < draft.updated_at)
+        {
+            messaged.insert(key, draft);
+        }
+    }
+    messaged
+}
+
+/// Why no message goes to someone already messaged.
+pub fn messaged_before(draft: &Draft) -> String {
+    format!(
+        "You already messaged {} on {}. Maverick messages each person once.",
+        draft.person,
+        pacific_day(draft.updated_at).strftime("%b %-d")
+    )
+}
+
+/// The draft the person at `profile_url` was messaged with, other than the draft `except`.
+fn messaged_with(database: &Path, profile_url: &str, except: Option<i64>) -> Result<Option<Draft>, String> {
+    let drafts = Store::open(database)
+        .and_then(|store| store.drafts())
+        .map_err(|error| format!("the database failed: {error}"))?;
+    let others: Vec<Draft> = drafts.into_iter().filter(|draft| Some(draft.id) != except).collect();
+    Ok(messaged(&others)
+        .get(&linkedin::profile_address(profile_url))
+        .map(|&draft| draft.clone()))
+}
+
 pub fn pacific_day(at: Timestamp) -> Date {
     at.in_tz("America/Los_Angeles")
         .expect("the time zone database has Pacific time")
@@ -1392,6 +1432,10 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
         } else if let Some(flag) = poster_flag(&post, &reading.company) {
             run.flagged += 1;
             kept.notes = Some(flag);
+            None
+        } else if let Some(before) = messaged_with(database, post.poster_url.as_deref().unwrap_or_default(), None)? {
+            run.flagged += 1;
+            kept.notes = Some(format!("Not drafted: {}", messaged_before(&before)));
             None
         } else if drafted >= DRAFTS_PER_DAY {
             run.flagged += 1;
@@ -1677,6 +1721,9 @@ pub async fn draft_for_post(
     let read = post_and_credit(database, post_link, &mut linkedin).await;
     linkedin.close().await;
     let (post, credit, credits_unread) = read?;
+    if let Some(before) = messaged_with(database, post.poster_url.as_deref().unwrap_or_default(), None)? {
+        return Err(messaged_before(&before));
+    }
     let slot = Slot::to_reach(post.degree.as_deref(), credit);
     let ask = Ask {
         slot,
@@ -1836,6 +1883,9 @@ async fn draft_to(
         .profile_url
         .clone()
         .ok_or_else(|| format!("no LinkedIn profile is known for {}", person.name))?;
+    if let Some(before) = messaged_with(database, &profile_url, None)? {
+        return Err(messaged_before(&before));
+    }
     let posting = Store::open(database)
         .map_err(said)?
         .postings()
@@ -2110,6 +2160,9 @@ pub async fn type_approved(
         .and_then(|store| store.draft(id))
         .map_err(said)?
         .ok_or("the draft is no longer in the database")?;
+    if let Some(before) = messaged_with(database, &draft.profile_url, Some(draft.id))? {
+        return Err(messaged_before(&before));
+    }
     let written = check_written(draft.subject.as_deref(), &draft.text, draft.slot)?;
     let typed = linkedin::type_draft(
         bridge,
@@ -2812,5 +2865,52 @@ mod tests {
         assert!(context.contains("Backend Engineer role at Example Co"));
         assert!(context.contains("Hi Bo, I applied to the backend role."));
         assert_eq!(draft.slot.switched(), Some(Slot::InMail));
+    }
+
+    #[tokio::test]
+    async fn a_person_messaged_once_is_not_messaged_again_about_anything() {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let at: Timestamp = "2026-11-24T18:00:00Z".parse().unwrap();
+        let draft = |about: &str, profile: &str| Draft {
+            id: 0,
+            about: About::Posting(about.into()),
+            person: "Bo Sample".into(),
+            headline: "Engineer".into(),
+            profile_url: profile.into(),
+            slot: Slot::Note,
+            subject: None,
+            text: "Hi Bo, I applied to the backend role.".into(),
+            status: Outreach::Drafted,
+            created_at: at,
+            updated_at: at,
+        };
+        let mut store = Store::open(&database).unwrap();
+        let first = store
+            .add_draft(&draft("p/1", "https://www.linkedin.com/in/bo-sample/"))
+            .unwrap()
+            .unwrap();
+        let second = store
+            .add_draft(&draft("p/2", "https://linkedin.com/in/bo-sample?trk=x"))
+            .unwrap()
+            .unwrap();
+        // A draft alone is no message.
+        assert!(messaged(&store.drafts().unwrap()).is_empty());
+        store.set_draft_status(first, Outreach::Sent, at).unwrap();
+        let drafts = store.drafts().unwrap();
+        let sent = messaged(&drafts);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent["https://www.linkedin.com/in/bo-sample/"].id, first);
+
+        // Typing the second draft is refused before anything reaches LinkedIn.
+        let refused = type_approved(&database, crate::bridge::Bridge::new(), second, None).await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "You already messaged Bo Sample on Nov 24. Maverick messages each person once."
+        );
+        assert_eq!(
+            Store::open(&database).unwrap().draft(second).unwrap().unwrap().status,
+            Outreach::Drafted
+        );
     }
 }

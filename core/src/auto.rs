@@ -201,9 +201,12 @@ pub fn to_reach(
         })
         .collect();
     best_first(&mut chosen);
+    // One person can show up under two forms of their profile link.
     let reached = |profile: &str| {
+        let profile = linkedin::profile_address(profile);
         drafts.iter().any(|draft| {
-            draft.profile_url == profile && !matches!(draft.status, Outreach::Drafted | Outreach::NotStarted)
+            linkedin::profile_address(&draft.profile_url) == profile
+                && !matches!(draft.status, Outreach::Drafted | Outreach::NotStarted)
         })
     };
     let mut picks: Vec<Pick> = Vec::new();
@@ -597,10 +600,14 @@ mod tests {
             check("skipped", &["eve"]),
             check("low", &["fay"]),
         ];
-        // Di's draft waits; Ada already got one about another posting, so she is not reached again.
+        // Di's draft waits; Ada already got one about another posting, under another form of her
+        // profile link, so she is not reached again.
         let drafts = [
             draft(7, "b", "di", Outreach::Drafted, NOW),
-            draft(8, "x", "ada", Outreach::Sent, "2026-11-20T18:00:00Z"),
+            Draft {
+                profile_url: "https://linkedin.com/in/ada?trk=people".into(),
+                ..draft(8, "x", "ada", Outreach::Sent, "2026-11-20T18:00:00Z")
+            },
         ];
         let picks = to_reach(
             &postings,
