@@ -554,7 +554,7 @@ impl Browser {
         let Some(run) = self.queue.get(address) else {
             return;
         };
-        let (Some(tab), true) = (run.tab.clone(), matches!(run.step, Step::Ready | Step::NeedsYou(_))) else {
+        let (Some(mut tab), true) = (run.tab.clone(), matches!(run.step, Step::Ready | Step::NeedsYou(_))) else {
             return;
         };
         let Some(system) = System::of(address) else {
@@ -573,6 +573,13 @@ impl Browser {
         );
         self.log(entry, cx);
         if !filled {
+            if tab.tab.url.is_empty() {
+                tab.tab.url = address.to_owned();
+            }
+            if let Some(run) = self.queue.get_mut(address) {
+                run.step = Step::Filling;
+            }
+            cx.notify();
             self.run_fill(address.to_owned(), title, Target::Tab(tab), false, true, cx);
             return;
         }
@@ -638,12 +645,19 @@ impl Browser {
             while let Some(step) = progress.recv().await {
                 let shown = this.update(cx, |this, cx| {
                     if let Some(run) = this.queue.get_mut(&address) {
-                        match step {
-                            Progress::Opened(tab) => run.tab = Some(tab),
-                            Progress::Filling => run.step = Step::Filling,
-                            Progress::Submitting => run.step = Step::Submitting,
+                        let changed = match step {
+                            Progress::Opened(tab) => {
+                                run.tab = Some(tab);
+                                false
+                            }
+                            Progress::Filling => std::mem::replace(&mut run.step, Step::Filling) != Step::Filling,
+                            Progress::Submitting => {
+                                std::mem::replace(&mut run.step, Step::Submitting) != Step::Submitting
+                            }
+                        };
+                        if changed {
+                            this.log_step(&address, cx);
                         }
-                        this.log_step(&address, cx);
                     }
                     cx.notify();
                 });
@@ -1067,7 +1081,7 @@ async fn fill_form(
                 id: number("id")?,
                 window_id: number("windowId")?,
                 title: String::new(),
-                url: String::new(),
+                url: form.clone(),
                 active,
             };
             (Tab { connection, tab }, Some(form), address)
@@ -1096,8 +1110,27 @@ async fn fill_form(
             Err(error) => Err(error.into()),
         },
         None => {
-            progress(Progress::Filling);
-            system.fill(&page, &answers).await
+            let reentry = if system == System::Workday {
+                page.evaluate("location.href")
+                    .await
+                    .ok()
+                    .and_then(|value| value.as_str().and_then(|current| workday_reentry(current, &address)))
+            } else {
+                None
+            };
+            match reentry {
+                Some(form) => match page.navigate(&form).await {
+                    Ok(()) => {
+                        progress(Progress::Filling);
+                        system.fill(&page, &answers).await
+                    }
+                    Err(error) => Err(error.into()),
+                },
+                None => {
+                    progress(Progress::Filling);
+                    system.fill(&page, &answers).await
+                }
+            }
         }
     };
     // Maverick submits only a form in which nothing is left for the user.
@@ -1151,6 +1184,24 @@ async fn fill_form(
         title,
         address,
     })
+}
+
+/// When a Workday tab is on another page of the same employer's site (such as `/login` after
+/// email verification), returns the posting's `/apply` address so Maverick can re-enter the flow.
+fn workday_reentry(current: &str, address: &str) -> Option<String> {
+    if System::of(current).is_some() || current.contains("/jobTasks/completed/") {
+        return None;
+    }
+    fn host(url: &str) -> Option<&str> {
+        url.strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|host| !host.is_empty())
+    }
+    if host(current)?.eq_ignore_ascii_case(host(address)?) {
+        System::Workday.form_address(address)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1679,6 +1730,125 @@ mod tests {
         assert!(
             !logged.iter().any(|(kind, _)| *kind == ActivityKind::Submitted),
             "{logged:?}"
+        );
+    }
+
+    /// A Workday tab opened by the queue and handed back after stopping on a page or sign-in wall
+    /// is recognized as the posting's form and attached to, even when the stored tab URL was empty.
+    #[gpui_kit::test]
+    fn a_workday_form_handed_back_attaches_to_its_tab(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("bridge.sock");
+        let answers = scratch.path().join("answers.json");
+        std::fs::write(
+            &answers,
+            r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/tmp/ada.pdf" }"#,
+        )
+        .unwrap();
+        let bridge = Bridge::new();
+        let listener = bridge::bind(&socket).unwrap();
+        runtime.spawn(bridge.clone().serve(listener));
+        // Fake Chrome answers Browser::new's ping, then tabs.activate, then fails debugger.attach
+        // so we can see that fill_form recognized the Workday tab and got past System::of(on).
+        let chrome = fake_chrome(
+            &socket,
+            vec![
+                json!({ "kind": "result", "value": null }),
+                json!({ "kind": "result", "value": null }),
+                json!({ "kind": "error", "message": "stopped at attach" }),
+            ],
+        );
+        while bridge.connections().is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let connection = bridge.connections()[0];
+        let background = runtime.handle().clone();
+        let address = "https://example-co.wd5.myworkdayjobs.com/careers/job/backend-engineer_r-1042".to_owned();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| Browser::new(bridge, background, Err("none".into()), Some(answers), None, cx))
+        });
+        let tab = Tab {
+            connection,
+            tab: BrowserTab {
+                id: 42,
+                window_id: 5,
+                title: String::new(),
+                url: String::new(),
+                active: false,
+            },
+        };
+        let stopped = Report {
+            outcomes: Vec::new(),
+            model_problem: None,
+            note: None,
+            end: apply::End::Stopped("Workday did not take My Experience.".into()),
+        };
+        browser.update(cx, |browser, _| {
+            browser.queue.adopt(queue::Run {
+                title: "Backend Engineer at Example Co".into(),
+                address: address.clone(),
+                step: Step::NeedsYou("Workday did not take My Experience.".into()),
+                tab: Some(tab),
+                report: Some(stopped),
+            });
+        });
+        browser.update(cx, |browser, cx| browser.finish(&address, cx));
+        let (step, logged) = settled(cx, &browser, &address);
+        let asked = chrome.join().unwrap();
+        let methods: Vec<&str> = asked
+            .iter()
+            .filter_map(|req| req["method"].as_str())
+            .filter(|method| *method != "ping")
+            .collect();
+        assert_eq!(methods, ["tabs.activate", "debugger.attach"]);
+        assert!(
+            matches!(&step, Step::NeedsYou(why) if why.contains("stopped at attach")),
+            "{step:?}"
+        );
+        let kinds: Vec<ActivityKind> = logged.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [ActivityKind::Decided, ActivityKind::Waits]);
+    }
+
+    #[test]
+    fn workday_reentry_returns_to_apply_from_login_pages_only() {
+        let posting = "https://example-co.wd5.myworkdayjobs.com/careers/job/backend-engineer_r-1042";
+        let apply = "https://example-co.wd5.myworkdayjobs.com/careers/job/backend-engineer_r-1042/apply";
+        assert_eq!(
+            workday_reentry("https://example-co.wd5.myworkdayjobs.com/en-US/Careers/login", posting).as_deref(),
+            Some(apply)
+        );
+        assert_eq!(
+            workday_reentry(
+                "https://example-co.wd5.myworkdayjobs.com/en-US/Careers/userHome",
+                posting
+            )
+            .as_deref(),
+            Some(apply)
+        );
+        assert_eq!(
+            workday_reentry(
+                "https://example-co.wd5.myworkdayjobs.com/en-US/Careers/job/Remote/Backend-Engineer_R-1042/apply/applyManually",
+                posting
+            ),
+            None
+        );
+        assert_eq!(
+            workday_reentry(
+                "https://example-co.wd5.myworkdayjobs.com/Careers/jobTasks/completed/application",
+                posting
+            ),
+            None
+        );
+        assert_eq!(
+            workday_reentry("https://other-co.wd5.myworkdayjobs.com/en-US/Careers/login", posting),
+            None
         );
     }
 }
