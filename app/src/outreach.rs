@@ -1130,6 +1130,16 @@ impl OutreachView {
             .into_any_element()
     }
 
+    /// The draft the person at `profile` was last messaged with, about anything.
+    pub fn messaged_row(&self, profile: &str) -> Option<&DraftRow> {
+        let profile = maverick_core::linkedin::profile_address(profile);
+        self.drafts
+            .iter()
+            .filter(|row| matches!(row.draft.status, Outreach::Typed | Outreach::Sent | Outreach::Replied))
+            .filter(|row| maverick_core::linkedin::profile_address(&row.draft.profile_url) == profile)
+            .max_by_key(|row| row.draft.updated_at)
+    }
+
     /// One person at a posting, with their own ways to reach them: a draft to them, or where their
     /// draft stands, and their LinkedIn profile.
     #[expect(clippy::too_many_arguments, reason = "each is what one row shows")]
@@ -1187,6 +1197,26 @@ impl OutreachView {
                     Slot::Message => "message",
                 };
                 ui::chip(signal, format!("{form} {word}"), palette).into_any_element()
+            }
+            // Someone messaged about another posting or post is not messaged again.
+            (_, None) if let Some(earlier) = profile.as_deref().and_then(|profile| self.messaged_row(profile)) => {
+                let day = maverick_core::outreach::pacific_day(earlier.draft.updated_at).strftime("%b %-d");
+                let said = format!("messaged {day}");
+                div()
+                    .id(id("messaged"))
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(format!("{said}, about {}", earlier.about))
+                    .flex_none()
+                    .child(ui::chip(Signal::Done, said, palette))
+                    .tooltip({
+                        let tip = SharedString::from(format!(
+                            "You messaged {} about {}. Maverick messages each person once.",
+                            earlier.draft.person, earlier.about
+                        ));
+                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .into_any_element()
             }
             (_, None) => {
                 let first = person.degree.as_deref() == Some("1st");
@@ -2030,6 +2060,56 @@ mod tests {
             for profile in ["bo-sample", "di-other"] {
                 assert_eq!(window.find(id("profile", profile)).label(), Some("Open profile"));
             }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_person_messaged_about_one_posting_is_not_offered_a_draft_at_another(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let id = seeded(&database);
+        let mut store = Store::open(&database).unwrap();
+        store
+            .set_draft_status(id, Outreach::Sent, "2026-11-24T18:00:00Z".parse().unwrap())
+            .unwrap();
+        // The other posting names Bo too, under another form of the same profile link, and Cy.
+        let bo = "https://linkedin.com/in/bo-sample?trk=people";
+        store
+            .save_check(&Check {
+                posting_link: "https://simplify.jobs/p/2".into(),
+                verdict: Verdict::TeamMember,
+                team: None,
+                people: vec![
+                    Person {
+                        name: "Bo Sample".into(),
+                        title: "Storage Engineer".into(),
+                        profile_url: Some(bo.into()),
+                        degree: Some("2nd".into()),
+                    },
+                    Person {
+                        name: "Cy Person".into(),
+                        title: "Software Engineer".into(),
+                        profile_url: Some("https://www.linkedin.com/in/cy-person/".into()),
+                        degree: Some("2nd".into()),
+                    },
+                ],
+                note: None,
+                checked_at: "2026-11-24T19:00:00Z".parse().unwrap(),
+            })
+            .unwrap();
+        let runtime = runtime();
+        let (window, _) = opened(cx, &database, &runtime, &["https://simplify.jobs/p/2"], &[]);
+        let id = |what: &str, profile: &str| SharedString::from(format!("{what}-https://simplify.jobs/p/2|{profile}"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(id("draft", bo)).is_none());
+            assert_eq!(
+                window.find(id("messaged", bo)).label(),
+                Some("messaged Nov 24, about Backend Engineer at Example Co")
+            );
+            let cy = "https://www.linkedin.com/in/cy-person/";
+            assert_eq!(window.find(id("draft", cy)).label(), Some("Draft to Cy Person"));
         })
         .unwrap();
     }

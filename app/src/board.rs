@@ -29,6 +29,7 @@ use maverick_core::apply::{self, System};
 use maverick_core::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
 };
+use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
 use maverick_core::platform::{Platform, address_of};
 use maverick_core::score::APPLY_READY;
@@ -428,8 +429,8 @@ fn step_chip(step: &Step, palette: &Palette) -> Div {
     }
 }
 
-/// The card's line on whom to reach: the people found, or why there is no one.
-fn reach_line(check: Option<&Check>, palette: &Palette) -> Div {
+/// The card's line on whom to reach: the people found and not yet `messaged`, or why there is no one.
+fn reach_line(check: Option<&Check>, messaged: impl Fn(&Person) -> bool, palette: &Palette) -> Div {
     let Some(check) = check else {
         return ui::caps("outreach not checked yet")
             .truncate()
@@ -442,7 +443,13 @@ fn reach_line(check: Option<&Check>, palette: &Palette) -> Div {
         };
         return ui::caps(said).truncate().text_color(palette.faint);
     };
-    let more = match check.people.len() {
+    let fresh: Vec<&Person> = check.people.iter().filter(|person| !messaged(person)).collect();
+    let Some(next) = fresh.first() else {
+        return ui::caps(format!("already messaged {}", person_line(first)))
+            .truncate()
+            .text_color(palette.faint);
+    };
+    let more = match fresh.len() {
         1 => String::new(),
         count => format!("  +{}", count - 1),
     };
@@ -451,7 +458,7 @@ fn reach_line(check: Option<&Check>, palette: &Palette) -> Div {
         .gap(px(7.))
         .child(ui::square(palette.signal(verdict_signal(check.verdict))))
         .child(
-            ui::caps(format!("reach {}{more}", person_line(first)))
+            ui::caps(format!("reach {}{more}", person_line(next)))
                 .truncate()
                 .text_color(palette.muted),
         )
@@ -497,7 +504,13 @@ impl ListDelegate for Rows {
                 let mut more = vec![entry.found_at.strftime("%b %-d").to_string()];
                 more.extend(entry.location.clone());
                 let outreach = self.outreach.read(cx);
-                let reach = reach_line(outreach.check(&entry.link), &palette);
+                let messaged = |person: &Person| {
+                    person
+                        .profile_url
+                        .as_deref()
+                        .is_some_and(|profile| outreach.messaged_row(profile).is_some())
+                };
+                let reach = reach_line(outreach.check(&entry.link), messaged, &palette);
                 let draft = outreach.draft_status(&entry.link).map(|status| {
                     let (signal, word) = draft_state(status);
                     let word = if status == Outreach::Typed { "typed" } else { word };
