@@ -1052,7 +1052,7 @@ async fn fill_form(
                 .first()
                 .ok_or_else(|| said(BridgeError::NotConnected))?;
             // The tab starts empty, so the debugger is attached before the form loads.
-            let blank = Command::OpenTab {
+            let blank = Command::OpenApplicationTab {
                 url: "about:blank".into(),
                 active,
             };
@@ -1251,7 +1251,7 @@ mod tests {
                 chrome.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let value = match (request["method"].as_str(), request["command"].as_str()) {
-                    (Some("tabs.create"), _) => {
+                    (Some("tabs.createApplication"), _) => {
                         next_tab += 1;
                         if request["url"] == "about:blank" {
                             open += 1;

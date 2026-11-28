@@ -8,6 +8,8 @@ const DEVTOOLS_PROTOCOL = "1.3";
 let port = null;
 let lastAttempt = 0;
 let tabsTimer = null;
+// Applications can open concurrently. Finish setting up the group before the next tab joins it.
+let grouping = Promise.resolve();
 // Tabs this extension holds a debugger on. Chrome shows its debugging bar while any are held.
 const debugged = new Set();
 
@@ -83,16 +85,42 @@ function tabsChanged() {
   }, TABS_DEBOUNCE_MS);
 }
 
+async function groupApplicationTab({ id: tabIds, windowId }) {
+  // Session storage survives the extension going idle without reusing IDs after Chrome restarts.
+  const key = `applicationGroup:${windowId}`;
+  const { [key]: groupId } = await chrome.storage.session.get(key);
+  if (groupId !== undefined) {
+    const groups = await chrome.tabGroups.query({ windowId });
+    if (groups.some((group) => group.id === groupId)) {
+      await chrome.tabs.group({ tabIds, groupId });
+      return;
+    }
+  }
+  const created = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+  await chrome.storage.session.set({ [key]: created });
+  await chrome.tabGroups.update(created, { title: "Maverick", color: "blue" });
+}
+
 async function run(request) {
   switch (request.method) {
     case "ping":
       return null;
-    case "tabs.activate":
-      await chrome.tabs.update(request.tabId, { active: true });
-      await chrome.windows.update(request.windowId, { focused: true });
+    case "tabs.activate": {
+      const tab = await chrome.tabs.update(request.tabId, { active: true });
+      // The user may have moved the tab to another window since the app saw it.
+      await chrome.windows.update(tab.windowId, { focused: true });
       return null;
-    case "tabs.create": {
+    }
+    case "tabs.create":
+    case "tabs.createApplication": {
       const tab = await chrome.tabs.create({ url: request.url, active: request.active });
+      if (request.method === "tabs.createApplication") {
+        // The form can still be filled if Chrome cannot group the tab, e.g. during a tab drag.
+        grouping = grouping.then(() => groupApplicationTab(tab)).catch((error) => {
+          console.warn("Could not group Maverick application tab", error);
+        });
+        await grouping;
+      }
       if (request.active) await chrome.windows.update(tab.windowId, { focused: true });
       return { id: tab.id, windowId: tab.windowId };
     }
