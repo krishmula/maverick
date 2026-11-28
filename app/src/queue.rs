@@ -153,6 +153,16 @@ impl Queue {
         }
     }
 
+    /// Takes in a run that was under way before Maverick restarted, unless the posting is in
+    /// the queue already. Returns whether it was taken in.
+    pub fn adopt(&mut self, run: Run) -> bool {
+        if self.get(&run.address).is_some() {
+            return false;
+        }
+        self.runs.push(run);
+        true
+    }
+
     /// Takes a posting out while it still waits. One that started stays, since its tab is open.
     pub fn withdraw(&mut self, address: &str) {
         self.runs

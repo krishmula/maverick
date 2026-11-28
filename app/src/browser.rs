@@ -1,5 +1,6 @@
 //! What the window knows about the browser. Views observe this and call its methods.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use gpui_kit::{Context, Task};
 use maverick_core::answers::Answers;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
-use maverick_core::jobs::{Activity, ActivityKind, Application, Failure};
+use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
 use maverick_core::page::Page;
 use maverick_core::platform::address_of;
 use maverick_core::store::Store;
@@ -64,6 +65,9 @@ pub struct Browser {
     applied: Vec<Applied>,
     /// The activity log, the newest first.
     activity: Vec<Activity>,
+    /// Approved postings with no application recorded, as they stood when Maverick started, by
+    /// the address of their form. An open tab on one of these forms gets watched again.
+    unwatched: HashMap<String, (String, String)>,
     /// Keeps each entry of the activity log in the local database, in the order they came.
     keeper: Option<tokio::sync::mpsc::UnboundedSender<Activity>>,
     /// The connections the last latency measurement covered.
@@ -123,6 +127,7 @@ impl Browser {
             });
             keeper
         });
+        let unwatched = database.as_deref().map(unsubmitted).unwrap_or_default();
         let mut browser = Self {
             state: bridge.state(),
             bridge,
@@ -133,6 +138,7 @@ impl Browser {
             applied: Vec::new(),
             activity,
             keeper,
+            unwatched,
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
@@ -150,6 +156,7 @@ impl Browser {
             browser.measured = browser.bridge.connections();
             browser.measure(cx);
         }
+        browser.watch_again(cx);
         browser
     }
 
@@ -631,9 +638,78 @@ impl Browser {
                 self.measure(cx);
             }
         }
+        self.watch_again(cx);
         self.pump(cx);
         cx.notify();
     }
+
+    /// Watches again each open tab on the form of an approved posting that a run before a
+    /// restart left for the user, so a submit there is still recorded.
+    fn watch_again(&mut self, cx: &mut Context<Self>) {
+        let BrowserState::Connected { tabs } = &self.state else {
+            return;
+        };
+        let found: Vec<(Tab, String)> = tabs
+            .iter()
+            .filter_map(|tab| Some((tab.clone(), form_key(&tab.tab.url)?)))
+            .filter(|(_, key)| self.unwatched.contains_key(key))
+            .collect();
+        for (tab, key) in found {
+            let Some((title, address)) = self.unwatched.remove(&key) else {
+                continue;
+            };
+            let Some(system) = System::of(&address) else {
+                continue;
+            };
+            let why = "Maverick restarted while this form was open. Submit it in the tab, and Maverick records it.";
+            let adopted = self.queue.adopt(queue::Run {
+                title: title.clone(),
+                address: address.clone(),
+                step: Step::NeedsYou(why.to_owned()),
+                tab: Some(tab.clone()),
+                report: None,
+            });
+            if adopted {
+                self.log_step(&address, cx);
+                self.watch_for_submit(system, tab, title, address, cx);
+            }
+        }
+    }
+}
+
+/// What a posting's form and any tab on it have in common: the form's own address.
+fn form_key(address: &str) -> Option<String> {
+    let system = System::of(address)?;
+    system.form_address(address).or_else(|| system.posting_address(address))
+}
+
+/// The approved postings with no application recorded, by `form_key`, with the name an
+/// application is recorded under and the posting's address.
+fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
+    let Ok(store) = Store::open(database) else {
+        return HashMap::new();
+    };
+    let (Ok(postings), Ok(decisions), Ok(applications)) = (store.postings(), store.decisions(), store.applications())
+    else {
+        return HashMap::new();
+    };
+    let applied: Vec<String> = applications
+        .iter()
+        .filter_map(|sent| sent.link.as_deref())
+        .map(|link| apply::posting_address(link).unwrap_or_else(|| link.to_owned()))
+        .collect();
+    postings
+        .iter()
+        .filter(|posting| posting.stage != Stage::Applied && decisions.get(&posting.link) == Some(&Decision::Approved))
+        .filter_map(|posting| {
+            let address = address_of(posting);
+            if applied.contains(&address) {
+                return None;
+            }
+            let title = format!("{} at {}", posting.title, posting.company);
+            Some((form_key(&address)?, (title, address)))
+        })
+        .collect()
 }
 
 /// Where the form to fill is.
@@ -1161,5 +1237,181 @@ mod tests {
         assert_eq!(saved[0].link.as_deref(), Some(address));
         assert_eq!(saved[0].role.as_deref(), Some("Backend Engineer at Example Co"));
         assert!(record_applied(None, "x", address).is_err());
+    }
+
+    #[test]
+    fn an_open_form_is_matched_to_its_posting_by_the_form_s_address() {
+        // Ashby's form lives under the posting; a company page's Greenhouse posting fills in the embedded form.
+        let ashby = "https://jobs.ashbyhq.com/example/1a2b3c4d-1111-4222-8333-444455556666";
+        assert_eq!(form_key(ashby), form_key(&format!("{ashby}/application?utm_source=x")));
+        assert_eq!(
+            form_key("https://www.example.com/jobs/search?gh_jid=8411988"),
+            form_key("https://job-boards.greenhouse.io/embed/job_app?for=example&token=8411988")
+        );
+        assert_ne!(
+            form_key(ashby),
+            form_key("https://jobs.ashbyhq.com/example/9f8e7d6c-1111-4222-8333-444455556666")
+        );
+        assert_eq!(form_key("https://www.example.com/careers"), None);
+    }
+
+    #[test]
+    fn only_approved_postings_without_an_application_are_watched_again() {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let ashby = |id: &str| format!("https://jobs.ashbyhq.com/example/{id}-1111-4222-8333-444455556666");
+        let posting = |link: String, title: &str| maverick_core::jobs::Posting {
+            link,
+            found_at: "2026-11-20T12:00:00Z".parse().unwrap(),
+            source: "Simplify".into(),
+            company: "Example Co".into(),
+            title: title.into(),
+            location: None,
+            email_subject: None,
+            stage: Stage::Review,
+            score: None,
+            variant: None,
+            flags: None,
+            notes: None,
+            address: None,
+            sponsorship: None,
+        };
+        let (open, sent, queued) = (ashby("1a2b3c4d"), ashby("9f8e7d6c"), ashby("0a0b0c0d"));
+        let mut store = Store::open(&database).unwrap();
+        store
+            .add_found(&[
+                posting(open.clone(), "Open"),
+                posting(sent.clone(), "Sent"),
+                posting(queued.clone(), "Queued"),
+            ])
+            .unwrap();
+        store.decide(&open, Some(Decision::Approved)).unwrap();
+        store.decide(&sent, Some(Decision::Approved)).unwrap();
+        store.decide(&queued, Some(Decision::Queued)).unwrap();
+        record_applied(Some(&database), "Sent at Example Co", &sent).unwrap();
+
+        let watched = unsubmitted(&database);
+        assert_eq!(
+            watched.into_iter().collect::<Vec<_>>(),
+            [(form_key(&open).unwrap(), ("Open at Example Co".to_owned(), open))]
+        );
+    }
+
+    /// After a restart, an open tab on an approved posting's form is watched again, and a submit there is recorded.
+    #[gpui_kit::test]
+    fn an_open_form_is_watched_again_after_a_restart(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let (socket, database) = (scratch.path().join("bridge.sock"), scratch.path().join("maverick.db"));
+        let posting = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455".to_owned();
+        let mut store = Store::open(&database).unwrap();
+        store
+            .add_found(&[maverick_core::jobs::Posting {
+                link: posting.clone(),
+                found_at: "2026-11-20T12:00:00Z".parse().unwrap(),
+                source: "Simplify".into(),
+                company: "Example Co".into(),
+                title: "Backend Engineer".into(),
+                location: None,
+                email_subject: None,
+                stage: Stage::Review,
+                score: None,
+                variant: None,
+                flags: None,
+                notes: None,
+                address: None,
+                sponsorship: None,
+            }])
+            .unwrap();
+        store.decide(&posting, Some(Decision::Approved)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::new();
+        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+        let mut chrome = UnixStream::connect(&socket).unwrap();
+        let send = |chrome: &mut UnixStream, message: Value| {
+            let body = serde_json::to_vec(&message).unwrap();
+            chrome
+                .write_all(&u32::try_from(body.len()).unwrap().to_ne_bytes())
+                .unwrap();
+            chrome.write_all(&body).unwrap();
+        };
+        send(
+            &mut chrome,
+            json!({ "kind": "tabs", "tabs": [
+            { "id": 21, "windowId": 5, "title": "Apply", "url": format!("{posting}/application"), "active": false },
+        ] }),
+        );
+        // The form shows Ashby's confirmation at the second look.
+        let chrome = std::thread::spawn(move || {
+            chrome.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut looks = 0;
+            loop {
+                let mut length = [0u8; 4];
+                if chrome.read_exact(&mut length).is_err() {
+                    return looks;
+                }
+                let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
+                chrome.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let value = if request["method"] == "ping" {
+                    Value::Null
+                } else {
+                    looks += 1;
+                    json!(looks >= 2)
+                };
+                send(
+                    &mut chrome,
+                    json!({ "kind": "result", "id": request["id"], "value": value }),
+                );
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridge.connections().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the stand-in Chrome connects");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| {
+                Browser::new(
+                    bridge.clone(),
+                    background,
+                    Err("none".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        let step = |cx: &mut gpui_kit::TestAppContext| {
+            browser.read_with(cx, |browser, _| {
+                browser.queue().get(&posting).map(|run| run.step.clone())
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while step(cx) != Some(Step::Applied) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the submit is recorded: {:?}",
+                step(cx)
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let logged: Vec<ActivityKind> = browser.read_with(cx, |browser, _| {
+            browser.activity().iter().rev().map(|entry| entry.kind).collect()
+        });
+        assert_eq!(logged, [ActivityKind::Waits, ActivityKind::Applied]);
+        let applied = Store::open(&database).unwrap().applications().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].role.as_deref(), Some("Backend Engineer at Example Co"));
+        drop(runtime);
+        assert!(chrome.join().unwrap() >= 2);
     }
 }
