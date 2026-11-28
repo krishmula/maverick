@@ -1193,18 +1193,22 @@ mod tests {
             assert!(!maverick_core::auto::is_on(&database));
 
             assert_eq!(
-                window.find("auto-apply-platform-Lever").label(),
-                Some("auto-apply on Lever off")
+                window.find("auto-apply-platform-Oracle Cloud").label(),
+                Some("auto-apply on Oracle Cloud off")
             );
-            window.click("auto-apply-platform-Lever", cx);
+            window.click("auto-apply-platform-Oracle Cloud", cx);
             window.click("auto-apply-platform-Workday", cx);
             window.render_frame(cx);
             assert_eq!(
-                window.find("auto-apply-platform-Lever").label(),
-                Some("auto-apply on Lever on")
+                window.find("auto-apply-platform-Oracle Cloud").label(),
+                Some("auto-apply on Oracle Cloud on")
             );
             let saved = maverick_core::auto::Scope::load(&database);
-            assert!(saved.platforms.contains(&maverick_core::platform::Platform::Lever));
+            assert!(
+                saved
+                    .platforms
+                    .contains(&maverick_core::platform::Platform::OracleCloud)
+            );
             assert!(!saved.platforms.contains(&maverick_core::platform::Platform::Workday));
         })
         .unwrap();

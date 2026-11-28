@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::apply::{self, System};
 use crate::jobs::{self, Posting};
 
-/// Where a posting takes applications. Maverick fills and submits forms on the first three, fills
-/// iCIMS and Amazon Jobs up to the last step, and opens the rest for the user.
+/// Where a posting takes applications. Maverick fills and submits forms on Ashby, Greenhouse,
+/// Lever and Workday, fills iCIMS and Amazon Jobs up to the last step, and opens the rest for the
+/// user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Platform {
     Ashby,
@@ -41,6 +42,7 @@ impl Platform {
             return match system {
                 System::Ashby => Self::Ashby,
                 System::Greenhouse => Self::Greenhouse,
+                System::Lever => Self::Lever,
                 System::Workday => Self::Workday,
                 System::Icims => Self::Icims,
                 System::Amazon => Self::AmazonJobs,
@@ -65,7 +67,7 @@ impl Platform {
 
     /// Whether Maverick fills and submits forms here by itself.
     pub fn fillable(self) -> bool {
-        matches!(self, Self::Ashby | Self::Greenhouse | Self::Workday)
+        matches!(self, Self::Ashby | Self::Greenhouse | Self::Lever | Self::Workday)
     }
 
     pub fn name(self) -> &'static str {

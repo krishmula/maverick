@@ -1146,6 +1146,13 @@ impl Board {
     }
 
     /// Brings the selected posting's tab forward, when the queue opened one.
+    fn finish_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(entry) = self.list.read(cx).delegate().selected_entry().cloned() {
+            self.browser
+                .update(cx, |browser, cx| browser.finish(&entry.address, cx));
+        }
+    }
+
     fn show_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.list.read(cx).delegate().selected_entry().cloned() {
             self.browser
@@ -1351,6 +1358,7 @@ impl Board {
             "q" => self.decide(Decision::Queued, window, cx),
             "s" => self.decide(Decision::Skipped, window, cx),
             "m" => self.mark_submitted(cx),
+            "f" => self.finish_run(cx),
             "o" => self.open_selected(cx),
             "h" => self.hide_company(window, cx),
             _ => return,
@@ -1753,7 +1761,7 @@ impl Board {
             (_, Some(Step::Queued)) => "waits for a free slot.",
             (_, Some(Step::Opening | Step::Filling)) => "filling. maverick submits it if it can.",
             (_, Some(Step::Submitting)) => "submitting.",
-            (_, Some(Step::NeedsYou(_) | Step::Ready)) => "you click submit.",
+            (_, Some(Step::NeedsYou(_) | Step::Ready)) => "your turn, then f hands it back.",
             (_, Some(Step::Applied)) => "applied.",
             (_, Some(Step::Failed(..))) => "nothing was submitted.",
         };
@@ -1857,6 +1865,18 @@ impl Board {
                     .border_t_1()
                     .border_color(palette.line)
                     .children(primary)
+                    .children(reviewable.then(|| {
+                        ui::button(
+                            "finish-run",
+                            "Let Maverick finish",
+                            ui::quiet_face("let maverick finish  f", palette),
+                        )
+                        .tip(
+                            "Do what the form needs from you first. Maverick then fills the rest and presses Submit, \
+                                 and the site decides.",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_run(cx)))
+                    }))
                     .children(queueable.then(|| {
                         let (word, name) = match marked {
                             0 => ("add to queue  q".to_owned(), "Add to queue".to_owned()),

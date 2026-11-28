@@ -860,7 +860,12 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                 .unwrap_or_default();
             page.upload(&element(id), &[file]).await?;
             let row = format!(
-                "(({}))?.closest('.iCIMS_TableRow')?.innerText.includes({})",
+                "(() => {{ \
+                    const el = {}; \
+                    const box = el?.closest('.iCIMS_TableRow, .iCIMS_ResumeSection, .iCIMS_InfoData') ?? el?.parentElement; \
+                    const text = box?.innerText ?? ''; \
+                    return text.includes({}) || /replace/i.test(text); \
+                }})()",
                 element(id).as_script(),
                 quoted(&name)
             );

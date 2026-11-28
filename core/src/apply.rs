@@ -11,6 +11,7 @@ use crate::ashby;
 use crate::greenhouse;
 use crate::icims;
 use crate::jobs::Application;
+use crate::lever;
 use crate::model;
 use crate::page::{Locator, Page, PageError};
 use crate::workday;
@@ -24,6 +25,7 @@ const SETTLE_GAP: Duration = Duration::from_millis(50);
 pub enum System {
     Ashby,
     Greenhouse,
+    Lever,
     Workday,
     Icims,
     Amazon,
@@ -35,6 +37,7 @@ impl System {
         ashby::is_posting(address)
             .then_some(Self::Ashby)
             .or_else(|| greenhouse::is_posting(address).then_some(Self::Greenhouse))
+            .or_else(|| lever::is_posting(address).then_some(Self::Lever))
             .or_else(|| workday::is_posting(address).then_some(Self::Workday))
             .or_else(|| icims::is_posting(address).then_some(Self::Icims))
             .or_else(|| amazon::is_posting(address).then_some(Self::Amazon))
@@ -45,6 +48,7 @@ impl System {
         match self {
             Self::Ashby => ashby::posting_address(address),
             Self::Greenhouse => greenhouse::posting_address(address),
+            Self::Lever => lever::posting_address(address),
             Self::Workday => workday::posting_address(address),
             Self::Icims => icims::posting_address(address),
             Self::Amazon => amazon::posting_address(address),
@@ -56,6 +60,7 @@ impl System {
         match self {
             Self::Ashby => ashby::form_address(address),
             Self::Greenhouse => greenhouse::form_address(address),
+            Self::Lever => lever::form_address(address),
             Self::Workday => workday::form_address(address),
             Self::Icims => icims::form_address(address),
             Self::Amazon => amazon::form_address(address),
@@ -69,6 +74,10 @@ impl System {
         match self {
             Self::Ashby => ashby::read_form(address).await.err() == Some(closed),
             Self::Greenhouse => greenhouse::read_form(address).await.err() == Some(closed),
+            Self::Lever => match self.form_address(address) {
+                Some(form) => matches!(crate::description::get(&form).await, Ok((404 | 410, _))),
+                None => false,
+            },
             // A closed iCIMS posting answers 410 Gone, or 404, and sends the browser to the company's site.
             Self::Icims => match self.posting_address(address) {
                 Some(posting) => matches!(crate::description::get(&posting).await, Ok((404 | 410, _))),
@@ -83,6 +92,7 @@ impl System {
         match self {
             Self::Ashby => ashby::SUBMITTED,
             Self::Greenhouse => greenhouse::SUBMITTED,
+            Self::Lever => lever::SUBMITTED,
             Self::Workday => workday::SUBMITTED,
             Self::Icims => icims::SUBMITTED,
             Self::Amazon => amazon::SUBMITTED,
@@ -93,6 +103,7 @@ impl System {
         match self {
             Self::Ashby => "Ashby",
             Self::Greenhouse => "Greenhouse",
+            Self::Lever => "Lever",
             Self::Workday => "Workday",
             Self::Icims => "iCIMS",
             Self::Amazon => "Amazon",
@@ -107,6 +118,12 @@ impl System {
                 r#"(() => {
                     const button = document.querySelector('[data-automation-id="pageFooterNextButton"]');
                     return button?.textContent.trim().toLowerCase() === "submit" && !button.disabled ? button : null;
+                })()"#
+            }
+            Self::Lever => {
+                r#"(() => {
+                    const button = document.getElementById("btn-submit");
+                    return button && button.getClientRects().length > 0 && !button.disabled ? button : null;
                 })()"#
             }
             Self::Icims | Self::Amazon => "null",
@@ -212,6 +229,7 @@ impl System {
         match self {
             Self::Ashby => ashby::fill(page, answers).await,
             Self::Greenhouse => greenhouse::fill(page, answers).await,
+            Self::Lever => lever::fill(page, answers).await,
             Self::Workday => workday::fill(page, answers).await,
             Self::Icims => icims::fill(page, answers).await,
             Self::Amazon => amazon::fill(page, answers).await,
