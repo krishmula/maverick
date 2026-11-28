@@ -55,10 +55,81 @@ stored_enum! {
 }
 
 stored_enum! {
-    /// What the user decided about a posting on the decision board. The sheet never holds it.
+    /// What the user decided about a posting in the Jobs tab. The sheet never holds it.
+    /// `Queued` sets the posting aside until the user runs the queue.
     Decision {
         Approved => "approved",
         Skipped => "skipped",
+        Queued => "queued",
+    }
+}
+
+stored_enum! {
+    /// Why Maverick could not apply to a posting the user approved. Such a posting sits in the
+    /// Jobs tab's Errors until the user approves it again or decides otherwise. `Closed`: the
+    /// posting is no longer listed. `Unfillable`: it is on a site whose forms Maverick cannot fill.
+    /// `Failed`: the fill stopped on something it did not expect.
+    Failure {
+        Closed => "closed",
+        Unfillable => "unfillable",
+        Failed => "failed",
+    }
+}
+
+impl Failure {
+    /// The name the Errors filter shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Closed => "posting closed",
+            Self::Unfillable => "can't fill site",
+            Self::Failed => "fill failed",
+        }
+    }
+}
+
+stored_enum! {
+    /// What kind of thing an entry in the activity log records.
+    ActivityKind {
+        Decided => "decided",
+        Opened => "opened",
+        Filled => "filled",
+        Submitted => "submitted",
+        Applied => "applied",
+        Waits => "waits",
+        Failed => "failed",
+    }
+}
+
+/// One thing Maverick or the user did with a posting, for the activity log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub at: Timestamp,
+    /// The posting's address, as `platform::address_of` gives it.
+    pub address: String,
+    /// The role and company, such as `Backend Engineer at Example Co`.
+    pub title: String,
+    pub kind: ActivityKind,
+    /// One sentence on what happened.
+    pub what: String,
+    /// More on it, one line per entry, such as each field of a filled form. Often empty.
+    pub detail: String,
+}
+
+impl Activity {
+    pub fn now(address: &str, title: &str, kind: ActivityKind, what: impl Into<String>) -> Self {
+        Self {
+            at: Timestamp::now(),
+            address: address.to_owned(),
+            title: title.to_owned(),
+            kind,
+            what: what.into(),
+            detail: String::new(),
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
     }
 }
 

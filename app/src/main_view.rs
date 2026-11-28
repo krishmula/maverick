@@ -17,6 +17,7 @@ use maverick_core::bridge::{BrowserState, Tab};
 
 use gpui_kit::TestSupportExt as _;
 
+use crate::activity::ActivityView;
 use crate::band::{Band, Mark};
 use crate::board::{Board, Entry};
 use crate::browser::{Browser, Fill, Latency, Subject};
@@ -52,6 +53,8 @@ enum Showing {
     Mav,
     /// Hiring posts found on LinkedIn, and the notes drafted for them.
     Posts,
+    /// What Maverick and the user did with each posting.
+    Activity,
     /// The Google profiles, TickTick, the model and Chrome.
     Connections,
     /// The first-run guide.
@@ -68,6 +71,7 @@ pub struct MainView {
     mav: Entity<Mav>,
     outreach: Entity<OutreachView>,
     connections: Entity<Connections>,
+    activity: Entity<ActivityView>,
     setup: Entity<Setup>,
     /// How many of the applications sent in this run Mav has offered a follow-up for.
     followed_up: usize,
@@ -99,6 +103,7 @@ impl MainView {
         let board = cx.new(|cx| Board::new(browser.clone(), outreach.clone(), board, database.clone(), window, cx));
         let mav = cx.new(|cx| Mav::new(background, database, window, cx));
         let connections = cx.new(|cx| Connections::new(browser.clone(), window, cx));
+        let activity = cx.new(|cx| ActivityView::new(browser.clone(), window, cx));
         let setup = cx.new(|cx| Setup::new(connections.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&setup, window, |this, _, _: &Finished, window, cx| {
@@ -161,6 +166,7 @@ impl MainView {
             mav,
             outreach,
             connections,
+            activity,
             setup,
             followed_up: 0,
             band: Band::new(cells),
@@ -206,6 +212,7 @@ impl MainView {
                 connections.refresh(window, cx);
             }),
             Showing::Setup => self.setup.update(cx, |setup, cx| setup.start(window, cx)),
+            Showing::Activity => self.activity.update(cx, |activity, cx| activity.focus(window, cx)),
         }
         cx.notify();
     }
@@ -302,7 +309,15 @@ impl MainView {
                                 let count = (waiting > 0).then_some(waiting);
                                 let name = count.map_or("Posts".to_owned(), |waiting| format!("Posts · {waiting}"));
                                 tab("show-posts", name, "posts", count, Showing::Posts, cx)
-                            }),
+                            })
+                            .child(tab(
+                                "show-activity",
+                                "Activity".to_owned(),
+                                "activity",
+                                None,
+                                Showing::Activity,
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -836,6 +851,8 @@ impl Render for MainView {
                 div().flex_1().min_h_0().child(self.mav.clone()).into_any_element()
             } else if self.showing == Showing::Posts {
                 div().flex_1().min_h_0().child(self.outreach.clone()).into_any_element()
+            } else if self.showing == Showing::Activity {
+                div().flex_1().min_h_0().child(self.activity.clone()).into_any_element()
             } else if self.showing == Showing::Connections {
                 div()
                     .flex_1()
@@ -1242,6 +1259,7 @@ mod tests {
             assert!(window.try_find("show-approvals").is_none());
             assert!(window.try_find("show-outreach").is_none());
             assert_eq!(window.find("show-posts").label(), Some("Posts"));
+            assert_eq!(window.find("show-activity").label(), Some("Activity"));
             window.click("show-posts", cx);
             window.render_frame(cx);
             assert!(window.try_find("run-outreach").is_some());

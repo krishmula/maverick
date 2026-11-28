@@ -1,15 +1,18 @@
 //! What the window knows about the browser. Views observe this and call its methods.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task};
 use maverick_core::answers::Answers;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
-use maverick_core::jobs::{Application, posting_address};
+use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
 use maverick_core::page::Page;
+use maverick_core::platform::address_of;
 use maverick_core::store::Store;
 use tokio::runtime::Handle;
 
@@ -47,9 +50,12 @@ pub struct Applied {
     pub not_saved: Option<String>,
 }
 
-/// How often a filled form is checked for a submission, and for how long.
+/// How often a filled form is checked for a submission. The watch lasts as long as the tab, and
+/// checks a fifth as often once the tab has waited a while.
 const SUBMIT_CHECK_GAP: Duration = Duration::from_secs(2);
-const SUBMIT_WATCH: Duration = Duration::from_secs(30 * 60);
+const SUBMIT_SLOW_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How many entries of the activity log the window holds.
+const ACTIVITY_SHOWN: usize = 2000;
 
 pub struct Browser {
     bridge: Arc<Bridge>,
@@ -58,6 +64,16 @@ pub struct Browser {
     answers_file: Option<PathBuf>,
     database: Option<PathBuf>,
     applied: Vec<Applied>,
+    /// The activity log, the newest first.
+    activity: Vec<Activity>,
+    /// Whether each started run may still press Submit, by posting address. A decision taken
+    /// back while the form fills turns it off, so the form waits for the user instead.
+    may_submit: HashMap<String, Arc<AtomicBool>>,
+    /// Approved postings with no application recorded, as they stood when Maverick started, by
+    /// the address of their form. An open tab on one of these forms gets watched again.
+    unwatched: HashMap<String, (String, String)>,
+    /// Keeps each entry of the activity log in the local database, in the order they came.
+    keeper: Option<tokio::sync::mpsc::UnboundedSender<Activity>>,
     /// The connections the last latency measurement covered.
     measured: Vec<ConnectionId>,
     measures: u64,
@@ -70,6 +86,9 @@ pub struct Browser {
     state: BrowserState,
     latency: Latency,
     failure: Option<String>,
+    /// Whether a run asks the application system if the posting is still open before it opens a
+    /// tab. Tests turn it off, since the question goes to the system's servers.
+    asks_if_closed: bool,
     _watch: Task<()>,
 }
 
@@ -92,6 +111,27 @@ impl Browser {
             }
         });
         let queue = Queue::new(saved_parallel(database.as_deref()));
+        let activity = database
+            .as_deref()
+            .and_then(|database| Store::open(database).ok()?.activity(ACTIVITY_SHOWN).ok())
+            .unwrap_or_default();
+        let keeper = database.clone().map(|database| {
+            let (keeper, mut kept) = tokio::sync::mpsc::unbounded_channel::<Activity>();
+            background.spawn(async move {
+                while let Some(entry) = kept.recv().await {
+                    let database = database.clone();
+                    let written = tokio::task::spawn_blocking(move || {
+                        Store::open(&database).and_then(|mut store| store.record_activity(&entry))
+                    })
+                    .await;
+                    if let Ok(Err(error)) = written {
+                        eprintln!("maverick: could not keep an activity entry: {error}");
+                    }
+                }
+            });
+            keeper
+        });
+        let unwatched = database.as_deref().map(unsubmitted).unwrap_or_default();
         let mut browser = Self {
             state: bridge.state(),
             bridge,
@@ -100,6 +140,10 @@ impl Browser {
             answers_file,
             database,
             applied: Vec::new(),
+            activity,
+            keeper,
+            unwatched,
+            may_submit: HashMap::new(),
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
@@ -109,6 +153,7 @@ impl Browser {
             filled_tab: None,
             latency: Latency::Measuring,
             failure: None,
+            asks_if_closed: true,
             _watch,
         };
         if browser.is_connected() {
@@ -116,6 +161,7 @@ impl Browser {
             browser.measured = browser.bridge.connections();
             browser.measure(cx);
         }
+        browser.watch_again(cx);
         browser
     }
 
@@ -217,6 +263,33 @@ impl Browser {
         &self.applied
     }
 
+    /// The activity log, the newest first.
+    pub fn activity(&self) -> &[Activity] {
+        &self.activity
+    }
+
+    /// Adds an entry to the activity log and keeps it in the local database.
+    pub fn log(&mut self, entry: Activity, cx: &mut Context<Self>) {
+        if let Some(keeper) = &self.keeper {
+            // The receiver goes away only with the runtime.
+            let _ = keeper.send(entry.clone());
+        }
+        self.activity.insert(0, entry);
+        self.activity.truncate(ACTIVITY_SHOWN);
+        cx.notify();
+    }
+
+    /// Logs where a queued posting's run is now, when the step is worth an entry.
+    fn log_step(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get(address) else {
+            return;
+        };
+        if let Some((kind, what)) = queue::logged(&run.step, run.report.as_ref()) {
+            let entry = Activity::now(address, &run.title, kind, what);
+            self.log(entry, cx);
+        }
+    }
+
     #[cfg(test)]
     pub fn fill(&self) -> &Fill {
         &self.fill
@@ -239,6 +312,10 @@ impl Browser {
         }
         self.fill = Fill::Running { title: title.clone() };
         self.subject = Some(subject);
+        let address_of_tab = match &target {
+            Target::Tab(tab) => tab.tab.url.clone(),
+            Target::Posting { address, .. } => address.clone(),
+        };
         self.filled_tab = None;
         cx.notify();
         let filled = self.background.spawn(fill_form(
@@ -246,7 +323,8 @@ impl Browser {
             title.clone(),
             target,
             self.answers_file.clone(),
-            self.auto_submit(),
+            Arc::new(AtomicBool::new(false)),
+            false,
             |_| {},
         ));
         cx.spawn(async move |this, cx| {
@@ -274,11 +352,19 @@ impl Browser {
                 ),
             };
             this.update(cx, |this, cx| {
+                if let Fill::Failed { title, reason } = &fill {
+                    let entry = Activity::now(&address_of_tab, title, ActivityKind::Failed, reason.clone());
+                    this.log(entry, cx);
+                }
                 this.fill = fill;
                 if let Some(filled) = filled {
                     this.filled_tab = Some(filled.tab.clone());
+                    let (what, detail) = crate::report::logged(&filled.report);
+                    let entry =
+                        Activity::now(&filled.address, &filled.title, ActivityKind::Filled, what).with_detail(detail);
+                    this.log(entry, cx);
                     match filled.sent {
-                        Some(Sent::Confirmed) => this.record_sent(filled.title, filled.address, cx),
+                        Some(Sent::Confirmed) => this.record_submitted(filled.title, filled.address, true, cx),
                         _ => this.watch_for_submit(filled.system, filled.tab, filled.title, filled.address, cx),
                     }
                 }
@@ -300,23 +386,22 @@ impl Browser {
                 tab.tab.id,
                 confirmation,
                 SUBMIT_CHECK_GAP,
-                SUBMIT_WATCH,
+                SUBMIT_SLOW_AFTER,
             )
             .await;
             match watched {
-                Watched::Submitted => Some(Ok(applied(database, title, address).await)),
-                Watched::Gone => Some(Err(address)),
-                Watched::TimedOut => None,
+                Watched::Submitted => Ok(applied(database, title, address).await),
+                Watched::Gone => Err(address),
             }
         });
         cx.spawn(async move |this, cx| match recorded.await {
-            Ok(Some(Ok(applied))) => {
-                this.update(cx, |this, cx| this.note_applied(applied, cx)).ok();
+            Ok(Ok(applied)) => {
+                this.update(cx, |this, cx| this.note_applied(applied, true, cx)).ok();
             }
-            Ok(Some(Err(address))) => {
+            Ok(Err(address)) => {
                 this.update(cx, |this, cx| this.note_closed(&address, cx)).ok();
             }
-            _ => {}
+            Err(_) => {}
         })
         .detach();
     }
@@ -327,28 +412,50 @@ impl Browser {
         if let Some(run) = self.queue.get_mut(address)
             && matches!(run.step, Step::Ready | Step::NeedsYou(_))
         {
-            run.step = Step::Failed("The tab closed before the application went through.".into());
+            run.step = Step::Failed(
+                Failure::Failed,
+                "The tab closed before the application went through.".into(),
+            );
             run.tab = None;
+            self.log_step(address, cx);
         }
         self.pump(cx);
         cx.notify();
     }
 
-    fn note_applied(&mut self, applied: Applied, cx: &mut Context<Self>) {
+    /// `confirmed` says the site showed the application went through. Otherwise the user marked it submitted.
+    fn note_applied(&mut self, applied: Applied, confirmed: bool, cx: &mut Context<Self>) {
         if let Some(run) = self.queue.get_mut(&applied.address) {
             run.step = Step::Applied;
+            run.tab = None;
         }
-        self.applied.push(applied);
+        let what = if confirmed {
+            "The site confirmed the application, and Maverick recorded it."
+        } else {
+            "You marked it submitted."
+        };
+        let entry = Activity::now(&applied.address, &applied.title, ActivityKind::Applied, what);
+        let entry = match &applied.not_saved {
+            Some(why) => entry.with_detail(format!("The local database could not record it: {why}")),
+            None => entry,
+        };
+        self.log(entry, cx);
+        // The user can mark a posting submitted while the tab watch still runs.
+        if !self.applied.iter().any(|before| before.address == applied.address) {
+            self.applied.push(applied);
+        }
         self.pump(cx);
         cx.notify();
     }
 
-    /// Records an application Maverick submitted itself and the system confirmed.
-    fn record_sent(&mut self, title: String, address: String, cx: &mut Context<Self>) {
+    /// Records a submitted application: one the system confirmed, or one the user marks
+    /// submitted, such as on a site Maverick cannot fill.
+    pub fn record_submitted(&mut self, title: String, address: String, confirmed: bool, cx: &mut Context<Self>) {
         let recorded = self.background.spawn(applied(self.database.clone(), title, address));
         cx.spawn(async move |this, cx| {
             if let Ok(applied) = recorded.await {
-                this.update(cx, |this, cx| this.note_applied(applied, cx)).ok();
+                this.update(cx, |this, cx| this.note_applied(applied, confirmed, cx))
+                    .ok();
             }
         })
         .detach();
@@ -359,7 +466,8 @@ impl Browser {
         &self.queue
     }
 
-    /// Queues an approved posting. It fills in a background tab once a slot is free. It never submits.
+    /// Queues an approved posting. It fills in a background tab once a slot is free, and Maverick
+    /// submits it when nothing in the form is left for the user.
     pub fn enqueue(&mut self, title: String, address: String, cx: &mut Context<Self>) {
         self.queue.add(title, address);
         self.pump(cx);
@@ -369,13 +477,10 @@ impl Browser {
     /// Takes a posting out of the queue if it has not started.
     pub fn withdraw(&mut self, address: &str, cx: &mut Context<Self>) {
         self.queue.withdraw(address);
+        if let Some(may_submit) = self.may_submit.remove(address) {
+            may_submit.store(false, Ordering::SeqCst);
+        }
         cx.notify();
-    }
-
-    /// True when Maverick submits a form itself once nothing in it is left for the user: the
-    /// auto-apply switch in Connections is on.
-    pub fn auto_submit(&self) -> bool {
-        self.database.as_deref().is_some_and(maverick_core::auto::is_on)
     }
 
     /// How many forms fill at once. The number is kept next to the database.
@@ -418,12 +523,15 @@ impl Browser {
             address: address.clone(),
             active: false,
         };
+        let may_submit = Arc::new(AtomicBool::new(true));
+        self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
             self.bridge.clone(),
             title.clone(),
             target,
             self.answers_file.clone(),
-            self.auto_submit(),
+            may_submit,
+            self.asks_if_closed,
             move |step| {
                 // The receiver goes away only with the window.
                 let _ = sender.send(step);
@@ -439,6 +547,7 @@ impl Browser {
                             Progress::Filling => run.step = Step::Filling,
                             Progress::Submitting => run.step = Step::Submitting,
                         }
+                        this.log_step(&address, cx);
                     }
                     cx.notify();
                 });
@@ -450,15 +559,24 @@ impl Browser {
             this.update(cx, |this, cx| {
                 let watch = match ended {
                     Ok(Ok(filled)) => {
+                        let (what, detail) = crate::report::logged(&filled.report);
+                        this.log(
+                            Activity::now(&address, &title, ActivityKind::Filled, what).with_detail(detail),
+                            cx,
+                        );
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = queue::after_fill(&filled.report, filled.sent.as_ref());
                             run.report = Some(filled.report);
+                        }
+                        // A confirmed submit is logged once it is recorded.
+                        if filled.sent != Some(Sent::Confirmed) {
+                            this.log_step(&address, cx);
                         }
                         if filled.sent == Some(Sent::Confirmed) {
                             if let Some(run) = this.queue.get_mut(&address) {
                                 run.tab = None;
                             }
-                            this.record_sent(title.clone(), address.clone(), cx);
+                            this.record_submitted(title.clone(), address.clone(), true, cx);
                         }
                         Some((filled.system, filled.tab))
                     }
@@ -469,16 +587,18 @@ impl Browser {
                             run.step = if stopped.needs_you {
                                 Step::NeedsYou(stopped.reason)
                             } else {
-                                Step::Failed(stopped.reason)
+                                Step::Failed(stopped.failure, stopped.reason)
                             };
                         }
+                        this.log_step(&address, cx);
                         // At a sign-in wall the user can still apply in the tab.
                         System::of(&address).zip(tab)
                     }
                     Err(stopped) => {
                         if let Some(run) = this.queue.get_mut(&address) {
-                            run.step = Step::Failed(stopped.to_string());
+                            run.step = Step::Failed(Failure::Failed, stopped.to_string());
                         }
+                        this.log_step(&address, cx);
                         None
                     }
                 };
@@ -528,9 +648,78 @@ impl Browser {
                 self.measure(cx);
             }
         }
+        self.watch_again(cx);
         self.pump(cx);
         cx.notify();
     }
+
+    /// Watches again each open tab on the form of an approved posting that a run before a
+    /// restart left for the user, so a submit there is still recorded.
+    fn watch_again(&mut self, cx: &mut Context<Self>) {
+        let BrowserState::Connected { tabs } = &self.state else {
+            return;
+        };
+        let found: Vec<(Tab, String)> = tabs
+            .iter()
+            .filter_map(|tab| Some((tab.clone(), form_key(&tab.tab.url)?)))
+            .filter(|(_, key)| self.unwatched.contains_key(key))
+            .collect();
+        for (tab, key) in found {
+            let Some((title, address)) = self.unwatched.remove(&key) else {
+                continue;
+            };
+            let Some(system) = System::of(&address) else {
+                continue;
+            };
+            let why = "Maverick restarted while this form was open. Submit it in the tab, and Maverick records it.";
+            let adopted = self.queue.adopt(queue::Run {
+                title: title.clone(),
+                address: address.clone(),
+                step: Step::NeedsYou(why.to_owned()),
+                tab: Some(tab.clone()),
+                report: None,
+            });
+            if adopted {
+                self.log_step(&address, cx);
+                self.watch_for_submit(system, tab, title, address, cx);
+            }
+        }
+    }
+}
+
+/// What a posting's form and any tab on it have in common: the form's own address.
+fn form_key(address: &str) -> Option<String> {
+    let system = System::of(address)?;
+    system.form_address(address).or_else(|| system.posting_address(address))
+}
+
+/// The approved postings with no application recorded, by `form_key`, with the name an
+/// application is recorded under and the posting's address.
+fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
+    let Ok(store) = Store::open(database) else {
+        return HashMap::new();
+    };
+    let (Ok(postings), Ok(decisions), Ok(applications)) = (store.postings(), store.decisions(), store.applications())
+    else {
+        return HashMap::new();
+    };
+    let applied: Vec<String> = applications
+        .iter()
+        .filter_map(|sent| sent.link.as_deref())
+        .map(|link| apply::posting_address(link).unwrap_or_else(|| link.to_owned()))
+        .collect();
+    postings
+        .iter()
+        .filter(|posting| posting.stage != Stage::Applied && decisions.get(&posting.link) == Some(&Decision::Approved))
+        .filter_map(|posting| {
+            let address = address_of(posting);
+            if applied.contains(&address) {
+                return None;
+            }
+            let title = format!("{} at {}", posting.title, posting.company);
+            Some((form_key(&address)?, (title, address)))
+        })
+        .collect()
 }
 
 /// Where the form to fill is.
@@ -560,26 +749,26 @@ enum Watched {
     Submitted,
     /// The tab closed or Chrome went away.
     Gone,
-    TimedOut,
 }
 
 /// Watches the tab until it shows the element at `confirmation`, which an application system
-/// shows after a submission, the tab goes away, or `limit` passes.
+/// shows after a submission, or the tab goes away. After `slow_after`, it checks a fifth as often.
 async fn submitted(
     bridge: &Bridge,
     connection: ConnectionId,
     tab_id: i32,
     confirmation: &str,
     gap: Duration,
-    limit: Duration,
+    slow_after: Duration,
 ) -> Watched {
     let check = Command::HasElement {
         tab_id,
         selector: confirmation.to_owned(),
     };
-    let deadline = tokio::time::Instant::now() + limit;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(gap).await;
+    let slow_from = tokio::time::Instant::now() + slow_after;
+    loop {
+        let slow = tokio::time::Instant::now() >= slow_from;
+        tokio::time::sleep(if slow { gap * 5 } else { gap }).await;
         match bridge.request(connection, &check).await {
             Ok(shown) if shown == true => return Watched::Submitted,
             // A slow answer says nothing about the page.
@@ -587,7 +776,6 @@ async fn submitted(
             Err(_) => return Watched::Gone,
         }
     }
-    Watched::TimedOut
 }
 
 /// The fact that says where the user applied before, read from the database beside the answers.
@@ -627,16 +815,17 @@ fn saved_parallel(database: Option<&Path>) -> usize {
 }
 
 /// Marks the posting applied in the local database and adds the application.
-fn record_applied(database: Option<&Path>, role: &str, address: &str) -> Result<(), String> {
+pub(crate) fn record_applied(database: Option<&Path>, role: &str, address: &str) -> Result<(), String> {
     let database = database.ok_or("This system has no application data directory.")?;
     let said = |error: maverick_core::store::StoreError| error.to_string();
     let mut store = Store::open(database).map_err(said)?;
+    let own = apply::posting_address(address).unwrap_or_else(|| address.to_owned());
     let links: Vec<String> = store
         .postings()
         .map_err(said)?
         .into_iter()
+        .filter(|posting| address_of(posting) == own)
         .map(|posting| posting.link)
-        .filter(|link| apply::posting_address(&posting_address(link)).as_deref() == Some(address))
         .collect();
     store
         .record_application(&links, &Application::submitted_today(role, address))
@@ -660,6 +849,8 @@ struct Stopped {
     reason: String,
     /// The tab waits on the user, as at a sign-in wall. Otherwise the fill failed.
     needs_you: bool,
+    /// Why the fill failed, when it did.
+    failure: Failure,
 }
 
 impl From<String> for Stopped {
@@ -667,6 +858,7 @@ impl From<String> for Stopped {
         Self {
             reason,
             needs_you: false,
+            failure: Failure::Failed,
         }
     }
 }
@@ -677,48 +869,52 @@ impl From<&str> for Stopped {
     }
 }
 
+/// Held by the fill whose tab is forward for its submit.
+static SUBMIT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn fill_form(
     bridge: Arc<Bridge>,
     title: String,
     target: Target,
     answers_file: Option<PathBuf>,
-    auto_submit: bool,
+    may_submit: Arc<AtomicBool>,
+    ask_if_closed: bool,
     progress: impl Fn(Progress),
 ) -> Result<Filled, Stopped> {
     let said = |error: BridgeError| error.to_string();
-    // A posting on a system Maverick cannot fill opens for the user to apply by hand.
-    if let Target::Posting { address, active } = &target
-        && System::of(address).is_none()
-    {
-        let connection = *bridge
-            .connections()
-            .first()
-            .ok_or_else(|| said(BridgeError::NotConnected))?;
-        let open = Command::OpenTab {
-            url: address.clone(),
-            active: *active,
+    // A posting Maverick cannot fill, or one that is gone, opens no tab.
+    if let Target::Posting { address, .. } = &target {
+        let Some(system) = System::of(address) else {
+            return Err(Stopped {
+                reason: format!(
+                    "Maverick cannot fill {} forms yet.",
+                    maverick_core::platform::Platform::of(address).name()
+                ),
+                needs_you: false,
+                failure: Failure::Unfillable,
+            });
         };
-        bridge.request(connection, &open).await.map_err(said)?;
-        return Err(Stopped {
-            reason: format!(
-                "Maverick cannot fill {} forms yet. The posting is open in a tab for you.",
-                maverick_core::platform::Platform::of(address).name()
-            ),
-            needs_you: true,
-        });
+        if ask_if_closed && system.is_closed(address).await {
+            return Err(Stopped {
+                reason: FillError::Closed.to_string(),
+                needs_you: false,
+                failure: Failure::Closed,
+            });
+        }
     }
     let answers_file = answers_file.ok_or("This system has no application data directory.")?;
     // Read on every run, so an edit to the file counts at once.
     let mut answers = Answers::load(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
-    let (tab, form) = match target {
+    let (tab, form, source) = match target {
         Target::Tab(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
                 window_id: tab.tab.window_id,
             };
             bridge.request(tab.connection, &forward).await.map_err(said)?;
-            (tab, None)
+            let source = tab.tab.url.clone();
+            (tab, None, source)
         }
         Target::Posting { address, active } => {
             let form = System::of(&address)
@@ -747,15 +943,22 @@ async fn fill_form(
                 url: String::new(),
                 active,
             };
-            (Tab { connection, tab }, Some(form))
+            (Tab { connection, tab }, Some(form), address)
         }
     };
     progress(Progress::Opened(tab.clone()));
     let on = form.as_deref().unwrap_or(&tab.tab.url);
     let not_fillable = "This tab is not on a posting Maverick can fill.";
     let system = System::of(on).ok_or(not_fillable)?;
-    let address = system.posting_address(on).ok_or(not_fillable)?;
-    let page = Page::attach(bridge, &tab).await.map_err(|error| error.to_string())?;
+    // The posting is named by the address it was found at: a form on another host, as Greenhouse's
+    // embedded one, says nothing of the company page that holds it.
+    let address = System::of(&source)
+        .and_then(|system| system.posting_address(&source))
+        .or_else(|| system.posting_address(on))
+        .ok_or(not_fillable)?;
+    let page = Page::attach(bridge.clone(), &tab)
+        .await
+        .map_err(|error| error.to_string())?;
     answers.facts.extend(applied_before(&answers_file).await);
     let report = match form {
         Some(form) => match page.navigate(&form).await {
@@ -772,13 +975,26 @@ async fn fill_form(
     };
     // Maverick submits only a form in which nothing is left for the user.
     let sent = match &report {
-        Ok(report) if auto_submit && report.held_for_the_user().is_none() => {
-            progress(Progress::Submitting);
-            Some(system.submit(&page).await.unwrap_or_else(|error| {
-                Sent::Unconfirmed(format!(
-                    "{error} Look at the tab before you do anything else: the application may have gone through."
-                ))
-            }))
+        Ok(report) if may_submit.load(Ordering::SeqCst) && report.held_for_the_user().is_none() => {
+            // A form in a background tab can sit on its submit until the tab shows, so the tab
+            // comes forward for the press and the wait. One submit shows at a time.
+            let _turn = SUBMIT_TURN.lock().await;
+            // The user may have taken the approval back while this form waited for its turn.
+            if may_submit.load(Ordering::SeqCst) {
+                progress(Progress::Submitting);
+                let forward = Command::ActivateTab {
+                    tab_id: tab.tab.id,
+                    window_id: tab.tab.window_id,
+                };
+                let _ = bridge.request(tab.connection, &forward).await;
+                Some(system.submit(&page).await.unwrap_or_else(|error| {
+                    Sent::Unconfirmed(format!(
+                        "{error} Look at the tab before you do anything else: the application may have gone through."
+                    ))
+                }))
+            } else {
+                None
+            }
         }
         _ => None,
     };
@@ -790,6 +1006,10 @@ async fn fill_form(
     let detached = page.detach().await;
     let report = report.map_err(|error| Stopped {
         needs_you: matches!(error, FillError::SignInNeeded { .. } | FillError::SignIn(_)),
+        failure: match error {
+            FillError::Closed => Failure::Closed,
+            _ => Failure::Failed,
+        },
         reason: error.to_string(),
     })?;
     // A form that was submitted is done, whatever the detach said.
@@ -951,7 +1171,11 @@ mod tests {
         let background = runtime.handle().clone();
         let browser = cx.update(|cx| {
             use gpui_kit::AppContext as _;
-            cx.new(|cx| Browser::new(bridge.clone(), background, Err("none".into()), Some(answers), None, cx))
+            cx.new(|cx| {
+                let mut browser = Browser::new(bridge.clone(), background, Err("none".into()), Some(answers), None, cx);
+                browser.asks_if_closed = false;
+                browser
+            })
         });
         let ashby = |id: u8| format!("https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb94{id:02}");
         let elsewhere = "https://careers.example.com/jobs/7";
@@ -983,18 +1207,38 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the queue drains: {steps:?}");
             std::thread::sleep(Duration::from_millis(2));
         };
-        let failed = Step::Failed("the page did not load: net::ERR_NAME_NOT_RESOLVED".into());
+        let failed = Step::Failed(
+            Failure::Failed,
+            "the page did not load: net::ERR_NAME_NOT_RESOLVED".into(),
+        );
         assert_eq!(steps[..4], [failed.clone(), failed.clone(), failed.clone(), failed]);
         assert_eq!(
             steps[4],
-            Step::NeedsYou("Maverick cannot fill Company site forms yet. The posting is open in a tab for you.".into())
+            Step::Failed(
+                Failure::Unfillable,
+                "Maverick cannot fill Company site forms yet.".into()
+            )
+        );
+        // Each posting's end is in the activity log, with why it failed.
+        let logged = browser.read_with(cx, |browser, _| browser.activity().to_vec());
+        assert_eq!(logged.len(), 5, "{logged:?}");
+        assert!(
+            logged.iter().all(|entry| entry.kind == ActivityKind::Failed),
+            "{logged:?}"
+        );
+        assert!(
+            logged.iter().any(|entry| entry.address == elsewhere
+                && entry.title == "Engineer 7 at Example Co"
+                && entry.what == "Maverick cannot fill Company site forms yet."),
+            "{logged:?}"
         );
         drop(runtime);
         let (most, opened) = chrome.join().unwrap();
         assert_eq!(most, 2, "two forms at most were open at once");
-        assert_eq!(opened.len(), 5);
+        // A site Maverick cannot fill opens no tab.
+        assert_eq!(opened.len(), 4);
         assert!(opened.iter().all(|request| request["active"] == false), "{opened:?}");
-        assert_eq!(opened[4]["url"], elsewhere);
+        assert!(opened.iter().all(|request| request["url"] != elsewhere), "{opened:?}");
     }
 
     #[test]
@@ -1008,5 +1252,203 @@ mod tests {
         assert_eq!(saved[0].link.as_deref(), Some(address));
         assert_eq!(saved[0].role.as_deref(), Some("Backend Engineer at Example Co"));
         assert!(record_applied(None, "x", address).is_err());
+    }
+
+    #[test]
+    fn an_open_form_is_matched_to_its_posting_by_the_form_s_address() {
+        // Ashby's form lives under the posting; a company page's Greenhouse posting fills in the embedded form.
+        let ashby = "https://jobs.ashbyhq.com/example/1a2b3c4d-1111-4222-8333-444455556666";
+        assert_eq!(form_key(ashby), form_key(&format!("{ashby}/application?utm_source=x")));
+        assert_eq!(
+            form_key("https://www.example.com/jobs/search?gh_jid=8411988"),
+            form_key("https://job-boards.greenhouse.io/embed/job_app?for=example&token=8411988")
+        );
+        assert_ne!(
+            form_key(ashby),
+            form_key("https://jobs.ashbyhq.com/example/9f8e7d6c-1111-4222-8333-444455556666")
+        );
+        assert_eq!(form_key("https://www.example.com/careers"), None);
+    }
+
+    #[test]
+    fn only_approved_postings_without_an_application_are_watched_again() {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let ashby = |id: &str| format!("https://jobs.ashbyhq.com/example/{id}-1111-4222-8333-444455556666");
+        let posting = |link: String, title: &str| maverick_core::jobs::Posting {
+            link,
+            found_at: "2026-11-20T12:00:00Z".parse().unwrap(),
+            source: "Simplify".into(),
+            company: "Example Co".into(),
+            title: title.into(),
+            location: None,
+            email_subject: None,
+            stage: Stage::Review,
+            score: None,
+            variant: None,
+            flags: None,
+            notes: None,
+            address: None,
+            sponsorship: None,
+        };
+        let (open, sent, queued) = (ashby("1a2b3c4d"), ashby("9f8e7d6c"), ashby("0a0b0c0d"));
+        let mut store = Store::open(&database).unwrap();
+        store
+            .add_found(&[
+                posting(open.clone(), "Open"),
+                posting(sent.clone(), "Sent"),
+                posting(queued.clone(), "Queued"),
+            ])
+            .unwrap();
+        store.decide(&open, Some(Decision::Approved)).unwrap();
+        store.decide(&sent, Some(Decision::Approved)).unwrap();
+        store.decide(&queued, Some(Decision::Queued)).unwrap();
+        record_applied(Some(&database), "Sent at Example Co", &sent).unwrap();
+
+        let watched = unsubmitted(&database);
+        assert_eq!(
+            watched.into_iter().collect::<Vec<_>>(),
+            [(form_key(&open).unwrap(), ("Open at Example Co".to_owned(), open))]
+        );
+    }
+
+    /// After a restart, an open tab on an approved posting's form is watched again, and a submit there is recorded.
+    #[gpui_kit::test]
+    fn an_open_form_is_watched_again_after_a_restart(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let (socket, database) = (scratch.path().join("bridge.sock"), scratch.path().join("maverick.db"));
+        let posting = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455".to_owned();
+        let mut store = Store::open(&database).unwrap();
+        store
+            .add_found(&[maverick_core::jobs::Posting {
+                link: posting.clone(),
+                found_at: "2026-11-20T12:00:00Z".parse().unwrap(),
+                source: "Simplify".into(),
+                company: "Example Co".into(),
+                title: "Backend Engineer".into(),
+                location: None,
+                email_subject: None,
+                stage: Stage::Review,
+                score: None,
+                variant: None,
+                flags: None,
+                notes: None,
+                address: None,
+                sponsorship: None,
+            }])
+            .unwrap();
+        store.decide(&posting, Some(Decision::Approved)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::new();
+        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+        let mut chrome = UnixStream::connect(&socket).unwrap();
+        let send = |chrome: &mut UnixStream, message: Value| {
+            let body = serde_json::to_vec(&message).unwrap();
+            chrome
+                .write_all(&u32::try_from(body.len()).unwrap().to_ne_bytes())
+                .unwrap();
+            chrome.write_all(&body).unwrap();
+        };
+        send(
+            &mut chrome,
+            json!({ "kind": "tabs", "tabs": [
+            { "id": 21, "windowId": 5, "title": "Apply", "url": format!("{posting}/application"), "active": false },
+        ] }),
+        );
+        // The form shows Ashby's confirmation at the second look.
+        let chrome = std::thread::spawn(move || {
+            chrome.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut looks = 0;
+            loop {
+                let mut length = [0u8; 4];
+                if chrome.read_exact(&mut length).is_err() {
+                    return looks;
+                }
+                let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
+                chrome.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let value = if request["method"] == "ping" {
+                    Value::Null
+                } else {
+                    looks += 1;
+                    json!(looks >= 2)
+                };
+                send(
+                    &mut chrome,
+                    json!({ "kind": "result", "id": request["id"], "value": value }),
+                );
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridge.connections().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the stand-in Chrome connects");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| {
+                Browser::new(
+                    bridge.clone(),
+                    background,
+                    Err("none".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        let step = |cx: &mut gpui_kit::TestAppContext| {
+            browser.read_with(cx, |browser, _| {
+                browser.queue().get(&posting).map(|run| run.step.clone())
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while step(cx) != Some(Step::Applied) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the submit is recorded: {:?}",
+                step(cx)
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let logged: Vec<ActivityKind> = browser.read_with(cx, |browser, _| {
+            browser.activity().iter().rev().map(|entry| entry.kind).collect()
+        });
+        assert_eq!(logged, [ActivityKind::Waits, ActivityKind::Applied]);
+        let applied = Store::open(&database).unwrap().applications().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].role.as_deref(), Some("Backend Engineer at Example Co"));
+        drop(runtime);
+        assert!(chrome.join().unwrap() >= 2);
+    }
+
+    /// A decision taken back while its form fills keeps Maverick from pressing Submit on it.
+    #[gpui_kit::test]
+    fn taking_an_approval_back_stops_its_submit(cx: &mut gpui_kit::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| Browser::new(Bridge::new(), background, Err("none".into()), None, None, cx))
+        });
+        let address = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455";
+        let may_submit = Arc::new(AtomicBool::new(true));
+        browser.update(cx, |browser, cx| {
+            browser.may_submit.insert(address.to_owned(), may_submit.clone());
+            browser.withdraw(address, cx);
+        });
+        assert!(!may_submit.load(Ordering::SeqCst));
     }
 }

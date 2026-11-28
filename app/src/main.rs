@@ -1,3 +1,4 @@
+mod activity;
 mod band;
 mod board;
 mod browser;

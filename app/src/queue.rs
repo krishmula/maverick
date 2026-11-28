@@ -2,6 +2,7 @@
 
 use maverick_core::apply::{End, Report, Sent};
 use maverick_core::bridge::Tab;
+use maverick_core::jobs::{ActivityKind, Failure};
 
 /// How many forms fill at once unless the user picks another number.
 pub const DEFAULT_PARALLEL: usize = 3;
@@ -28,7 +29,8 @@ pub enum Step {
     Ready,
     /// The application system confirmed a submission.
     Applied,
-    Failed(String),
+    /// Maverick could not apply. The text says why.
+    Failed(Failure, String),
 }
 
 impl Step {
@@ -47,7 +49,7 @@ impl Step {
             Self::NeedsYou(_) => "needs you",
             Self::Ready => "ready to submit",
             Self::Applied => "applied",
-            Self::Failed(_) => "failed",
+            Self::Failed(..) => "failed",
         }
     }
 }
@@ -71,6 +73,30 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
         0 => Step::Ready,
         1 => Step::NeedsYou("1 required field needs your answer.".into()),
         open => Step::NeedsYou(format!("{open} required fields need your answer.")),
+    }
+}
+
+/// What a run reaching `step` adds to the activity log. A step on the way, such as opening
+/// the tab, adds nothing, and a recorded submit is logged where it is recorded.
+pub fn logged(step: &Step, report: Option<&Report>) -> Option<(ActivityKind, String)> {
+    match step {
+        Step::Queued | Step::Opening | Step::Applied => None,
+        Step::Filling => Some((ActivityKind::Opened, "Opened the form in a background tab.".into())),
+        Step::Submitting => Some((
+            ActivityKind::Submitted,
+            "Nothing was left for you, so Maverick pressed Submit.".into(),
+        )),
+        Step::NeedsYou(why) => Some((ActivityKind::Waits, why.clone())),
+        Step::Ready => Some((ActivityKind::Waits, ready(report))),
+        Step::Failed(_, why) => Some((ActivityKind::Failed, why.clone())),
+    }
+}
+
+/// What a form that is ready for the user's Submit still asks of the user.
+pub fn ready(report: Option<&Report>) -> String {
+    match report.and_then(Report::held_for_the_user) {
+        Some(why) => format!("Every required field is answered. {why} Review it and click Submit."),
+        None => "Every required field is answered. Review it and click Submit.".to_owned(),
     }
 }
 
@@ -112,7 +138,7 @@ impl Queue {
     /// unless its last run failed, in which case it waits for another try.
     pub fn add(&mut self, title: String, address: String) {
         match self.runs.iter_mut().find(|run| run.address == address) {
-            Some(run) if matches!(run.step, Step::Failed(_)) => {
+            Some(run) if matches!(run.step, Step::Failed(..)) => {
                 run.step = Step::Queued;
                 run.report = None;
             }
@@ -125,6 +151,16 @@ impl Queue {
                 report: None,
             }),
         }
+    }
+
+    /// Takes in a run that was under way before Maverick restarted, unless the posting is in
+    /// the queue already. Returns whether it was taken in.
+    pub fn adopt(&mut self, run: Run) -> bool {
+        if self.get(&run.address).is_some() {
+            return false;
+        }
+        self.runs.push(run);
+        true
     }
 
     /// Takes a posting out while it still waits. One that started stays, since its tab is open.
@@ -220,7 +256,7 @@ mod tests {
         queue.get_mut("a").unwrap().step = Step::Filling;
         assert!(queue.start_next().is_empty());
 
-        queue.get_mut("b").unwrap().step = Step::Failed("the page did not load".into());
+        queue.get_mut("b").unwrap().step = Step::Failed(Failure::Failed, "the page did not load".into());
         assert_eq!(queue.start_next(), ["c"]);
 
         queue.withdraw("d");
