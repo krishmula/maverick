@@ -9,7 +9,9 @@ use jiff::Timestamp;
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
 
-use crate::jobs::{Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage};
+use crate::jobs::{
+    Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
+};
 use crate::tracker::Tracker;
 
 pub use rusqlite::Error as StoreError;
@@ -215,6 +217,18 @@ const MIGRATIONS: &[&str] = &[
         detail TEXT NOT NULL,
         failed_at TEXT NOT NULL
     ) STRICT;
+",
+    "
+    CREATE TABLE activity (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        address TEXT NOT NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('decided', 'opened', 'filled', 'submitted', 'applied', 'waits', 'failed')),
+        what TEXT NOT NULL,
+        detail TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX activity_by_address ON activity (address);
 ",
 ];
 
@@ -454,6 +468,41 @@ impl Store {
             .collect()
     }
 
+    /// Adds an entry to the activity log.
+    pub fn record_activity(&mut self, entry: &Activity) -> Result<(), StoreError> {
+        self.db.execute(
+            "INSERT INTO activity (at, address, title, kind, what, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.at.to_string(),
+                entry.address,
+                entry.title,
+                entry.kind.as_str(),
+                entry.what,
+                entry.detail
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The latest `limit` entries of the activity log, the newest first.
+    pub fn activity(&self, limit: usize) -> Result<Vec<Activity>, StoreError> {
+        let mut select = self
+            .db
+            .prepare("SELECT at, address, title, kind, what, detail FROM activity ORDER BY id DESC LIMIT ?1")?;
+        select
+            .query_map([limit as i64], |row| {
+                Ok(Activity {
+                    at: stored(row, 0, |text| text.parse().ok())?,
+                    address: row.get(1)?,
+                    title: row.get(2)?,
+                    kind: stored(row, 3, ActivityKind::parse)?,
+                    what: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?
+            .collect()
+    }
+
     /// The user's decisions, by posting link.
     pub fn decisions(&self) -> Result<HashMap<String, Decision>, StoreError> {
         let mut select = self.db.prepare("SELECT link, decision FROM decisions")?;
@@ -583,6 +632,35 @@ mod tests {
         assert_eq!(failures["p/2"], (Failure::Closed, "this posting is closed".to_owned()));
         store.clear_failure("p/1").unwrap();
         assert_eq!(store.failures().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_activity_log_gives_back_its_latest_entries_newest_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let opened = Activity::now(
+            "p/1",
+            "Engineer at Example Co",
+            ActivityKind::Opened,
+            "Opened the form.",
+        );
+        let filled = Activity::now(
+            "p/1",
+            "Engineer at Example Co",
+            ActivityKind::Filled,
+            "Filled 3 fields.",
+        )
+        .with_detail("Email: from your answers");
+        let failed = Activity::now(
+            "p/2",
+            "Designer at Example Co",
+            ActivityKind::Failed,
+            "The posting is closed.",
+        );
+        for entry in [&opened, &filled, &failed] {
+            store.record_activity(entry).unwrap();
+        }
+        assert_eq!(store.activity(2).unwrap(), [failed, filled]);
     }
 
     #[test]

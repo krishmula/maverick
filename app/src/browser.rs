@@ -8,7 +8,7 @@ use gpui_kit::{Context, Task};
 use maverick_core::answers::Answers;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
-use maverick_core::jobs::{Application, Failure};
+use maverick_core::jobs::{Activity, ActivityKind, Application, Failure};
 use maverick_core::page::Page;
 use maverick_core::platform::address_of;
 use maverick_core::store::Store;
@@ -48,9 +48,12 @@ pub struct Applied {
     pub not_saved: Option<String>,
 }
 
-/// How often a filled form is checked for a submission, and for how long.
+/// How often a filled form is checked for a submission. The watch lasts as long as the tab, and
+/// checks a fifth as often once the tab has waited a while.
 const SUBMIT_CHECK_GAP: Duration = Duration::from_secs(2);
-const SUBMIT_WATCH: Duration = Duration::from_secs(30 * 60);
+const SUBMIT_SLOW_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How many entries of the activity log the window holds.
+const ACTIVITY_SHOWN: usize = 2000;
 
 pub struct Browser {
     bridge: Arc<Bridge>,
@@ -59,6 +62,10 @@ pub struct Browser {
     answers_file: Option<PathBuf>,
     database: Option<PathBuf>,
     applied: Vec<Applied>,
+    /// The activity log, the newest first.
+    activity: Vec<Activity>,
+    /// Keeps each entry of the activity log in the local database, in the order they came.
+    keeper: Option<tokio::sync::mpsc::UnboundedSender<Activity>>,
     /// The connections the last latency measurement covered.
     measured: Vec<ConnectionId>,
     measures: u64,
@@ -96,6 +103,26 @@ impl Browser {
             }
         });
         let queue = Queue::new(saved_parallel(database.as_deref()));
+        let activity = database
+            .as_deref()
+            .and_then(|database| Store::open(database).ok()?.activity(ACTIVITY_SHOWN).ok())
+            .unwrap_or_default();
+        let keeper = database.clone().map(|database| {
+            let (keeper, mut kept) = tokio::sync::mpsc::unbounded_channel::<Activity>();
+            background.spawn(async move {
+                while let Some(entry) = kept.recv().await {
+                    let database = database.clone();
+                    let written = tokio::task::spawn_blocking(move || {
+                        Store::open(&database).and_then(|mut store| store.record_activity(&entry))
+                    })
+                    .await;
+                    if let Ok(Err(error)) = written {
+                        eprintln!("maverick: could not keep an activity entry: {error}");
+                    }
+                }
+            });
+            keeper
+        });
         let mut browser = Self {
             state: bridge.state(),
             bridge,
@@ -104,6 +131,8 @@ impl Browser {
             answers_file,
             database,
             applied: Vec::new(),
+            activity,
+            keeper,
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
@@ -222,6 +251,33 @@ impl Browser {
         &self.applied
     }
 
+    /// The activity log, the newest first.
+    pub fn activity(&self) -> &[Activity] {
+        &self.activity
+    }
+
+    /// Adds an entry to the activity log and keeps it in the local database.
+    pub fn log(&mut self, entry: Activity, cx: &mut Context<Self>) {
+        if let Some(keeper) = &self.keeper {
+            // The receiver goes away only with the runtime.
+            let _ = keeper.send(entry.clone());
+        }
+        self.activity.insert(0, entry);
+        self.activity.truncate(ACTIVITY_SHOWN);
+        cx.notify();
+    }
+
+    /// Logs where a queued posting's run is now, when the step is worth an entry.
+    fn log_step(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get(address) else {
+            return;
+        };
+        if let Some((kind, what)) = queue::logged(&run.step, run.report.as_ref()) {
+            let entry = Activity::now(address, &run.title, kind, what);
+            self.log(entry, cx);
+        }
+    }
+
     #[cfg(test)]
     pub fn fill(&self) -> &Fill {
         &self.fill
@@ -244,6 +300,10 @@ impl Browser {
         }
         self.fill = Fill::Running { title: title.clone() };
         self.subject = Some(subject);
+        let address_of_tab = match &target {
+            Target::Tab(tab) => tab.tab.url.clone(),
+            Target::Posting { address, .. } => address.clone(),
+        };
         self.filled_tab = None;
         cx.notify();
         let filled = self.background.spawn(fill_form(
@@ -280,11 +340,19 @@ impl Browser {
                 ),
             };
             this.update(cx, |this, cx| {
+                if let Fill::Failed { title, reason } = &fill {
+                    let entry = Activity::now(&address_of_tab, title, ActivityKind::Failed, reason.clone());
+                    this.log(entry, cx);
+                }
                 this.fill = fill;
                 if let Some(filled) = filled {
                     this.filled_tab = Some(filled.tab.clone());
+                    let (what, detail) = crate::report::logged(&filled.report);
+                    let entry =
+                        Activity::now(&filled.address, &filled.title, ActivityKind::Filled, what).with_detail(detail);
+                    this.log(entry, cx);
                     match filled.sent {
-                        Some(Sent::Confirmed) => this.record_submitted(filled.title, filled.address, cx),
+                        Some(Sent::Confirmed) => this.record_submitted(filled.title, filled.address, true, cx),
                         _ => this.watch_for_submit(filled.system, filled.tab, filled.title, filled.address, cx),
                     }
                 }
@@ -306,23 +374,22 @@ impl Browser {
                 tab.tab.id,
                 confirmation,
                 SUBMIT_CHECK_GAP,
-                SUBMIT_WATCH,
+                SUBMIT_SLOW_AFTER,
             )
             .await;
             match watched {
-                Watched::Submitted => Some(Ok(applied(database, title, address).await)),
-                Watched::Gone => Some(Err(address)),
-                Watched::TimedOut => None,
+                Watched::Submitted => Ok(applied(database, title, address).await),
+                Watched::Gone => Err(address),
             }
         });
         cx.spawn(async move |this, cx| match recorded.await {
-            Ok(Some(Ok(applied))) => {
-                this.update(cx, |this, cx| this.note_applied(applied, cx)).ok();
+            Ok(Ok(applied)) => {
+                this.update(cx, |this, cx| this.note_applied(applied, true, cx)).ok();
             }
-            Ok(Some(Err(address))) => {
+            Ok(Err(address)) => {
                 this.update(cx, |this, cx| this.note_closed(&address, cx)).ok();
             }
-            _ => {}
+            Err(_) => {}
         })
         .detach();
     }
@@ -338,16 +405,29 @@ impl Browser {
                 "The tab closed before the application went through.".into(),
             );
             run.tab = None;
+            self.log_step(address, cx);
         }
         self.pump(cx);
         cx.notify();
     }
 
-    fn note_applied(&mut self, applied: Applied, cx: &mut Context<Self>) {
+    /// `confirmed` says the site showed the application went through. Otherwise the user marked it submitted.
+    fn note_applied(&mut self, applied: Applied, confirmed: bool, cx: &mut Context<Self>) {
         if let Some(run) = self.queue.get_mut(&applied.address) {
             run.step = Step::Applied;
             run.tab = None;
         }
+        let what = if confirmed {
+            "The site confirmed the application, and Maverick recorded it."
+        } else {
+            "You marked it submitted."
+        };
+        let entry = Activity::now(&applied.address, &applied.title, ActivityKind::Applied, what);
+        let entry = match &applied.not_saved {
+            Some(why) => entry.with_detail(format!("The local database could not record it: {why}")),
+            None => entry,
+        };
+        self.log(entry, cx);
         // The user can mark a posting submitted while the tab watch still runs.
         if !self.applied.iter().any(|before| before.address == applied.address) {
             self.applied.push(applied);
@@ -358,11 +438,12 @@ impl Browser {
 
     /// Records a submitted application: one the system confirmed, or one the user marks
     /// submitted, such as on a site Maverick cannot fill.
-    pub fn record_submitted(&mut self, title: String, address: String, cx: &mut Context<Self>) {
+    pub fn record_submitted(&mut self, title: String, address: String, confirmed: bool, cx: &mut Context<Self>) {
         let recorded = self.background.spawn(applied(self.database.clone(), title, address));
         cx.spawn(async move |this, cx| {
             if let Ok(applied) = recorded.await {
-                this.update(cx, |this, cx| this.note_applied(applied, cx)).ok();
+                this.update(cx, |this, cx| this.note_applied(applied, confirmed, cx))
+                    .ok();
             }
         })
         .detach();
@@ -449,6 +530,7 @@ impl Browser {
                             Progress::Filling => run.step = Step::Filling,
                             Progress::Submitting => run.step = Step::Submitting,
                         }
+                        this.log_step(&address, cx);
                     }
                     cx.notify();
                 });
@@ -460,15 +542,24 @@ impl Browser {
             this.update(cx, |this, cx| {
                 let watch = match ended {
                     Ok(Ok(filled)) => {
+                        let (what, detail) = crate::report::logged(&filled.report);
+                        this.log(
+                            Activity::now(&address, &title, ActivityKind::Filled, what).with_detail(detail),
+                            cx,
+                        );
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = queue::after_fill(&filled.report, filled.sent.as_ref());
                             run.report = Some(filled.report);
+                        }
+                        // A confirmed submit is logged once it is recorded.
+                        if filled.sent != Some(Sent::Confirmed) {
+                            this.log_step(&address, cx);
                         }
                         if filled.sent == Some(Sent::Confirmed) {
                             if let Some(run) = this.queue.get_mut(&address) {
                                 run.tab = None;
                             }
-                            this.record_submitted(title.clone(), address.clone(), cx);
+                            this.record_submitted(title.clone(), address.clone(), true, cx);
                         }
                         Some((filled.system, filled.tab))
                     }
@@ -482,6 +573,7 @@ impl Browser {
                                 Step::Failed(stopped.failure, stopped.reason)
                             };
                         }
+                        this.log_step(&address, cx);
                         // At a sign-in wall the user can still apply in the tab.
                         System::of(&address).zip(tab)
                     }
@@ -489,6 +581,7 @@ impl Browser {
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = Step::Failed(Failure::Failed, stopped.to_string());
                         }
+                        this.log_step(&address, cx);
                         None
                     }
                 };
@@ -570,26 +663,26 @@ enum Watched {
     Submitted,
     /// The tab closed or Chrome went away.
     Gone,
-    TimedOut,
 }
 
 /// Watches the tab until it shows the element at `confirmation`, which an application system
-/// shows after a submission, the tab goes away, or `limit` passes.
+/// shows after a submission, or the tab goes away. After `slow_after`, it checks a fifth as often.
 async fn submitted(
     bridge: &Bridge,
     connection: ConnectionId,
     tab_id: i32,
     confirmation: &str,
     gap: Duration,
-    limit: Duration,
+    slow_after: Duration,
 ) -> Watched {
     let check = Command::HasElement {
         tab_id,
         selector: confirmation.to_owned(),
     };
-    let deadline = tokio::time::Instant::now() + limit;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(gap).await;
+    let slow_from = tokio::time::Instant::now() + slow_after;
+    loop {
+        let slow = tokio::time::Instant::now() >= slow_from;
+        tokio::time::sleep(if slow { gap * 5 } else { gap }).await;
         match bridge.request(connection, &check).await {
             Ok(shown) if shown == true => return Watched::Submitted,
             // A slow answer says nothing about the page.
@@ -597,7 +690,6 @@ async fn submitted(
             Err(_) => return Watched::Gone,
         }
     }
-    Watched::TimedOut
 }
 
 /// The fact that says where the user applied before, read from the database beside the answers.
@@ -1035,6 +1127,19 @@ mod tests {
                 Failure::Unfillable,
                 "Maverick cannot fill Company site forms yet.".into()
             )
+        );
+        // Each posting's end is in the activity log, with why it failed.
+        let logged = browser.read_with(cx, |browser, _| browser.activity().to_vec());
+        assert_eq!(logged.len(), 5, "{logged:?}");
+        assert!(
+            logged.iter().all(|entry| entry.kind == ActivityKind::Failed),
+            "{logged:?}"
+        );
+        assert!(
+            logged.iter().any(|entry| entry.address == elsewhere
+                && entry.title == "Engineer 7 at Example Co"
+                && entry.what == "Maverick cannot fill Company site forms yet."),
+            "{logged:?}"
         );
         drop(runtime);
         let (most, opened) = chrome.join().unwrap();

@@ -26,7 +26,9 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 use maverick_core::apply::{self, System};
-use maverick_core::jobs::{Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage};
+use maverick_core::jobs::{
+    Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
+};
 use maverick_core::outreach::Check;
 use maverick_core::platform::{Platform, address_of};
 use maverick_core::score::APPLY_READY;
@@ -921,7 +923,7 @@ impl Board {
             return;
         }
         self.browser.update(cx, |browser, cx| {
-            browser.record_submitted(entry.role(), entry.address, cx)
+            browser.record_submitted(entry.role(), entry.address, false, cx)
         });
     }
 
@@ -944,7 +946,14 @@ impl Board {
         if !decided.is_empty() {
             let saves = decided.iter().map(|(link, _)| (link.clone(), Some(decision))).collect();
             self.save(saves, cx);
-            for (link, _) in &decided {
+            for (link, before) in &decided {
+                let what = match (before, decision) {
+                    (Some(Decision::Queued), Decision::Approved) => "You ran the queue, which approved it.",
+                    (_, Decision::Approved) => "You approved it.",
+                    (_, Decision::Queued) => "You added it to the queue.",
+                    (_, Decision::Skipped) => "You skipped it.",
+                };
+                self.log_decision(link, what, cx);
                 // A new decision, another try included, sets the last failure aside.
                 self.set_failure(link, None, cx);
                 self.sync_queue(link, Some(decision), cx);
@@ -1093,12 +1102,45 @@ impl Board {
         if decision == Some(Decision::Approved) && !fillable {
             let platform = Platform::of(&address).name();
             let said = format!("Maverick cannot fill {platform} forms yet. Apply on the site, then mark it submitted.");
-            self.set_failure(link, Some((Failure::Unfillable, said)), cx);
+            self.set_failure(link, Some((Failure::Unfillable, said.clone())), cx);
+            let entry = Activity::now(&address, &role, ActivityKind::Failed, said);
+            self.browser.update(cx, |browser, cx| browser.log(entry, cx));
         }
         self.browser.update(cx, |browser, cx| match decision {
             Some(Decision::Approved) if fillable => browser.enqueue(role, address, cx),
             _ => browser.withdraw(&address, cx),
         });
+    }
+
+    /// Everything the activity log holds for the posting at `address`, the oldest first, or
+    /// nothing when it holds none.
+    fn activity_section(&self, address: &str, palette: &Palette, cx: &App) -> Option<AnyElement> {
+        let entries: Vec<&Activity> = self
+            .browser
+            .read(cx)
+            .activity()
+            .iter()
+            .rev()
+            .filter(|entry| entry.address == address)
+            .collect();
+        (!entries.is_empty()).then(|| {
+            v_flex()
+                .id("posting-activity")
+                .test_support()
+                .pb(px(14.))
+                .child(ui::caps("activity").pb(px(8.)).text_color(palette.faint))
+                .child(crate::activity::timeline(entries, None, palette))
+                .into_any_element()
+        })
+    }
+
+    /// Adds what the user did with the posting at `link` to the activity log.
+    fn log_decision(&mut self, link: &str, what: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.list.read(cx).delegate().all().find(|entry| entry.link == link) else {
+            return;
+        };
+        let entry = Activity::now(&entry.address, &entry.role(), ActivityKind::Decided, what);
+        self.browser.update(cx, |browser, cx| browser.log(entry, cx));
     }
 
     /// Brings the selected posting's tab forward, when the queue opened one.
@@ -1150,6 +1192,13 @@ impl Board {
         });
         self.save(batch.clone(), cx);
         for (link, before) in &batch {
+            let what = match before {
+                None => "You pressed undo, so it is back in Pending.",
+                Some(Decision::Approved) => "You pressed undo, so it is approved again.",
+                Some(Decision::Queued) => "You pressed undo, so it is back in the queue.",
+                Some(Decision::Skipped) => "You pressed undo, so it is skipped again.",
+            };
+            self.log_decision(link, what, cx);
             self.set_failure(link, None, cx);
             self.sync_queue(link, *before, cx);
         }
@@ -1653,11 +1702,18 @@ impl Board {
             ];
             let role = sent.role.clone().unwrap_or_else(|| "(no company in the sheet)".into());
             let link = sent.link.clone();
+            let activity = link.as_deref().and_then(|link| {
+                self.activity_section(
+                    &apply::posting_address(link).unwrap_or_else(|| link.to_owned()),
+                    palette,
+                    cx,
+                )
+            });
             return v_flex()
                 .size_full()
                 .child(header("submitted", &role, None, palette))
                 .children(link.map(|link| self.link_bar(&link, palette, cx)))
-                .child(div().px_4().py_3().child(ui::facts(&facts, palette)));
+                .child(div().px_4().py_3().children(activity).child(ui::facts(&facts, palette)));
         }
         let Some(entry) = rows.selected_entry().cloned() else {
             return v_flex();
@@ -1785,6 +1841,7 @@ impl Board {
                     })
                     .children(scorer)
                     .child(outreach)
+                    .children(self.activity_section(&entry.address, palette, cx))
                     .child(ui::caps("details").pb(px(8.)).text_color(palette.faint))
                     .child(ui::facts(&facts, palette)),
             )
@@ -1986,13 +2043,7 @@ fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
         ),
         Step::NeedsYou(why) => (Some(Signal::Yours), why.clone()),
         // The report says why Maverick would not submit this form itself, such as a draft to read.
-        Step::Ready => (
-            Some(Signal::Yours),
-            match run.report.as_ref().and_then(|report| report.held_for_the_user()) {
-                Some(why) => format!("Every required field is answered. {why} Review it and click Submit."),
-                None => "Every required field is answered. Review it and click Submit.".to_owned(),
-            },
-        ),
+        Step::Ready => (Some(Signal::Yours), crate::queue::ready(run.report.as_ref())),
         Step::Applied => (Some(Signal::Done), "Submitted and recorded.".to_owned()),
         Step::Failed(_, why) => (Some(Signal::Failed), why.clone()),
     };
@@ -2602,6 +2653,42 @@ mod tests {
             assert_eq!(window.find("board-submitted").label(), Some("Submitted · 1"));
         })
         .unwrap();
+
+        // The activity log kept what the user did and what Maverick could not do, by posting.
+        let said = |address: &str| -> Vec<String> {
+            let mut said: Vec<String> = Store::open(&database)
+                .unwrap()
+                .activity(100)
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.address == address)
+                .map(|entry| entry.what)
+                .collect();
+            said.reverse();
+            said
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while said("https://simplify.jobs/p/1").len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the log is kept: {:?}",
+                said("https://simplify.jobs/p/1")
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            said("https://simplify.jobs/p/1"),
+            [
+                "You approved it.",
+                "Maverick cannot fill Simplify forms yet. Apply on the site, then mark it submitted.",
+                "You marked it submitted.",
+            ]
+        );
+        assert_eq!(
+            said(READY_ASHBY)[..2],
+            ["You added it to the queue.", "You ran the queue, which approved it."]
+        );
     }
 
     #[gpui_kit::test]

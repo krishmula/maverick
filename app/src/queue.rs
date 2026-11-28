@@ -2,7 +2,7 @@
 
 use maverick_core::apply::{End, Report, Sent};
 use maverick_core::bridge::Tab;
-use maverick_core::jobs::Failure;
+use maverick_core::jobs::{ActivityKind, Failure};
 
 /// How many forms fill at once unless the user picks another number.
 pub const DEFAULT_PARALLEL: usize = 3;
@@ -73,6 +73,30 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
         0 => Step::Ready,
         1 => Step::NeedsYou("1 required field needs your answer.".into()),
         open => Step::NeedsYou(format!("{open} required fields need your answer.")),
+    }
+}
+
+/// What a run reaching `step` adds to the activity log. A step on the way, such as opening
+/// the tab, adds nothing, and a recorded submit is logged where it is recorded.
+pub fn logged(step: &Step, report: Option<&Report>) -> Option<(ActivityKind, String)> {
+    match step {
+        Step::Queued | Step::Opening | Step::Applied => None,
+        Step::Filling => Some((ActivityKind::Opened, "Opened the form in a background tab.".into())),
+        Step::Submitting => Some((
+            ActivityKind::Submitted,
+            "Nothing was left for you, so Maverick pressed Submit.".into(),
+        )),
+        Step::NeedsYou(why) => Some((ActivityKind::Waits, why.clone())),
+        Step::Ready => Some((ActivityKind::Waits, ready(report))),
+        Step::Failed(_, why) => Some((ActivityKind::Failed, why.clone())),
+    }
+}
+
+/// What a form that is ready for the user's Submit still asks of the user.
+pub fn ready(report: Option<&Report>) -> String {
+    match report.and_then(Report::held_for_the_user) {
+        Some(why) => format!("Every required field is answered. {why} Review it and click Submit."),
+        None => "Every required field is answered. Review it and click Submit.".to_owned(),
     }
 }
 

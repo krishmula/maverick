@@ -25,6 +25,10 @@ _Avoid_: batch
 The Jobs tab list of approved postings Maverick could not apply to, such as a closed posting or a site it cannot fill. Approving one again tries again.
 _Avoid_: failed list, problems
 
+**Activity log**:
+The record of what Maverick and the user did with each posting, such as an approval, a filled form, a Submit press or a failure. It has its own tab and shows in each posting's pane.
+_Avoid_: history, audit log
+
 **Posts tab**:
 The view for hiring posts found on LinkedIn and the notes drafted to their posters. It has four sections: Found, Drafted, Sent and Rejected.
 _Avoid_: outreach tab

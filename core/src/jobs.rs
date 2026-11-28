@@ -88,6 +88,52 @@ impl Failure {
 }
 
 stored_enum! {
+    /// What kind of thing an entry in the activity log records.
+    ActivityKind {
+        Decided => "decided",
+        Opened => "opened",
+        Filled => "filled",
+        Submitted => "submitted",
+        Applied => "applied",
+        Waits => "waits",
+        Failed => "failed",
+    }
+}
+
+/// One thing Maverick or the user did with a posting, for the activity log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub at: Timestamp,
+    /// The posting's address, as `platform::address_of` gives it.
+    pub address: String,
+    /// The role and company, such as `Backend Engineer at Example Co`.
+    pub title: String,
+    pub kind: ActivityKind,
+    /// One sentence on what happened.
+    pub what: String,
+    /// More on it, one line per entry, such as each field of a filled form. Often empty.
+    pub detail: String,
+}
+
+impl Activity {
+    pub fn now(address: &str, title: &str, kind: ActivityKind, what: impl Into<String>) -> Self {
+        Self {
+            at: Timestamp::now(),
+            address: address.to_owned(),
+            title: title.to_owned(),
+            kind,
+            what: what.into(),
+            detail: String::new(),
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+}
+
+stored_enum! {
     ApplicationStatus {
         Pending => "pending",
         Rejected => "rejected",
