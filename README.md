@@ -364,7 +364,7 @@ To see which required questions your answers do not cover yet, run `maverick gap
 
 ### The apply queue
 
-Approving a posting puts it in the apply queue. Maverick fills queued forms several at once, each in its own background tab in Chrome, three at a time unless you change it with **-** and **+** in the board's toolbar. It submits a form only with auto-submit on. Each row shows where its posting is:
+Approving a posting puts it in the apply queue. Maverick fills queued forms several at once, each in its own background tab in Chrome, three at a time unless you change it with **-** and **+** in the board's toolbar. The application tabs Maverick opens share a **Maverick** tab group in each Chrome window. You can move a tab out of the group and still return to it from the Jobs tab. It submits a form only with auto-submit on. Each row shows where its posting is:
 
 - **queued**: waiting for a free slot. The queue waits while Chrome is not connected.
 - **opening** and **filling**: the form is loading, then the answers go in.

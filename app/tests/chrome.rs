@@ -380,7 +380,7 @@ async fn several_background_tabs_are_driven_at_the_same_time() {
     for number in 0..4 {
         let (bridge, form) = (bridge.clone(), form.clone());
         runs.push(tokio::spawn(async move {
-            let blank = Command::OpenTab {
+            let blank = Command::OpenApplicationTab {
                 url: "about:blank".into(),
                 active: false,
             };
