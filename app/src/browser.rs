@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task};
@@ -65,6 +66,9 @@ pub struct Browser {
     applied: Vec<Applied>,
     /// The activity log, the newest first.
     activity: Vec<Activity>,
+    /// Whether each started run may still press Submit, by posting address. A decision taken
+    /// back while the form fills turns it off, so the form waits for the user instead.
+    may_submit: HashMap<String, Arc<AtomicBool>>,
     /// Approved postings with no application recorded, as they stood when Maverick started, by
     /// the address of their form. An open tab on one of these forms gets watched again.
     unwatched: HashMap<String, (String, String)>,
@@ -139,6 +143,7 @@ impl Browser {
             activity,
             keeper,
             unwatched,
+            may_submit: HashMap::new(),
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
@@ -318,7 +323,7 @@ impl Browser {
             title.clone(),
             target,
             self.answers_file.clone(),
-            false,
+            Arc::new(AtomicBool::new(false)),
             false,
             |_| {},
         ));
@@ -472,6 +477,9 @@ impl Browser {
     /// Takes a posting out of the queue if it has not started.
     pub fn withdraw(&mut self, address: &str, cx: &mut Context<Self>) {
         self.queue.withdraw(address);
+        if let Some(may_submit) = self.may_submit.remove(address) {
+            may_submit.store(false, Ordering::SeqCst);
+        }
         cx.notify();
     }
 
@@ -515,12 +523,14 @@ impl Browser {
             address: address.clone(),
             active: false,
         };
+        let may_submit = Arc::new(AtomicBool::new(true));
+        self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
             self.bridge.clone(),
             title.clone(),
             target,
             self.answers_file.clone(),
-            true,
+            may_submit,
             self.asks_if_closed,
             move |step| {
                 // The receiver goes away only with the window.
@@ -867,7 +877,7 @@ async fn fill_form(
     title: String,
     target: Target,
     answers_file: Option<PathBuf>,
-    auto_submit: bool,
+    may_submit: Arc<AtomicBool>,
     ask_if_closed: bool,
     progress: impl Fn(Progress),
 ) -> Result<Filled, Stopped> {
@@ -965,21 +975,26 @@ async fn fill_form(
     };
     // Maverick submits only a form in which nothing is left for the user.
     let sent = match &report {
-        Ok(report) if auto_submit && report.held_for_the_user().is_none() => {
-            progress(Progress::Submitting);
+        Ok(report) if may_submit.load(Ordering::SeqCst) && report.held_for_the_user().is_none() => {
             // A form in a background tab can sit on its submit until the tab shows, so the tab
             // comes forward for the press and the wait. One submit shows at a time.
             let _turn = SUBMIT_TURN.lock().await;
-            let forward = Command::ActivateTab {
-                tab_id: tab.tab.id,
-                window_id: tab.tab.window_id,
-            };
-            let _ = bridge.request(tab.connection, &forward).await;
-            Some(system.submit(&page).await.unwrap_or_else(|error| {
-                Sent::Unconfirmed(format!(
-                    "{error} Look at the tab before you do anything else: the application may have gone through."
-                ))
-            }))
+            // The user may have taken the approval back while this form waited for its turn.
+            if may_submit.load(Ordering::SeqCst) {
+                progress(Progress::Submitting);
+                let forward = Command::ActivateTab {
+                    tab_id: tab.tab.id,
+                    window_id: tab.tab.window_id,
+                };
+                let _ = bridge.request(tab.connection, &forward).await;
+                Some(system.submit(&page).await.unwrap_or_else(|error| {
+                    Sent::Unconfirmed(format!(
+                        "{error} Look at the tab before you do anything else: the application may have gone through."
+                    ))
+                }))
+            } else {
+                None
+            }
         }
         _ => None,
     };
@@ -1413,5 +1428,27 @@ mod tests {
         assert_eq!(applied[0].role.as_deref(), Some("Backend Engineer at Example Co"));
         drop(runtime);
         assert!(chrome.join().unwrap() >= 2);
+    }
+
+    /// A decision taken back while its form fills keeps Maverick from pressing Submit on it.
+    #[gpui_kit::test]
+    fn taking_an_approval_back_stops_its_submit(cx: &mut gpui_kit::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| Browser::new(Bridge::new(), background, Err("none".into()), None, None, cx))
+        });
+        let address = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455";
+        let may_submit = Arc::new(AtomicBool::new(true));
+        browser.update(cx, |browser, cx| {
+            browser.may_submit.insert(address.to_owned(), may_submit.clone());
+            browser.withdraw(address, cx);
+        });
+        assert!(!may_submit.load(Ordering::SeqCst));
     }
 }

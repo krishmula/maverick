@@ -629,7 +629,7 @@ pub struct Board {
     search: Entity<InputState>,
     /// Where the hidden companies are saved.
     filter_file: Option<PathBuf>,
-    /// Each batch of decisions made in this run, newest last, with the decision each replaced.
+    /// Each set of decisions made in this run, newest last, with the decision each replaced.
     made: Vec<Vec<(String, Option<Decision>)>>,
     /// Why the last decision could not be saved.
     problem: Option<String>,
@@ -895,7 +895,7 @@ impl Board {
         self.decide_links(&links, decision, window, cx);
     }
 
-    /// Approves every posting in the queue, as one batch that undo takes back together.
+    /// Approves every posting in the queue, as one set of decisions that undo takes back together.
     fn run_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let links: Vec<String> = self
             .list
@@ -922,7 +922,9 @@ impl Board {
         if !can_mark_submitted(run.as_ref()) {
             return;
         }
+        // The posting leaves the queue first, so it cannot start, or submit, while the record is saved.
         self.browser.update(cx, |browser, cx| {
+            browser.withdraw(&entry.address, cx);
             browser.record_submitted(entry.role(), entry.address, false, cx)
         });
     }
@@ -1177,7 +1179,7 @@ impl Board {
         cx.notify();
     }
 
-    /// Takes back the last batch of decisions and selects its first posting again.
+    /// Takes back the last set of decisions and selects its first posting again.
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(batch) = self.made.pop() else {
             return;
@@ -2592,7 +2594,7 @@ mod tests {
         assert!(decisions().values().all(|decision| *decision == Decision::Queued));
         assert!(runs(cx).is_empty());
 
-        // Run queue starts both, as one batch.
+        // Run queue starts both, as one set of decisions.
         cx.update_window(window, |_, window, cx| {
             assert_eq!(window.find("run-queue").label(), Some("Run queue · 2"));
             window.click("run-queue", cx);
@@ -2750,7 +2752,7 @@ mod tests {
         assert!(decisions().values().all(|decision| *decision == Decision::Approved));
         assert_eq!(queued(cx), 2);
 
-        // Undo takes back the whole batch.
+        // Undo takes back the whole set.
         cx.update_window(window, |_, window, cx| {
             window.press("cmd-z", cx);
         })
