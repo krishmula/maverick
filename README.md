@@ -370,7 +370,7 @@ Approving a posting puts it in the apply queue. Maverick fills queued forms seve
 - **opening** and **filling**: the form is loading, then the answers go in.
 - **ready to submit**: every required field is answered. With auto-submit on, the pane says why Maverick left the Submit to you.
 - **submitting**: nothing was left for you, and Maverick pressed Submit.
-- **needs you**: required fields are left, there is a sign-in wall or an email to verify, or the posting is on a system Maverick cannot fill yet (Amazon, Oracle, Lever, company sites, unresolved Simplify links). Those open in a tab for you.
+- **needs you**: required fields are left, there is a sign-in wall or an email to verify, or the posting is on a system Maverick cannot fill yet (Oracle, company sites, unresolved Simplify links). Those open in a tab for you.
 - **applied**: the application system confirmed your submission, and the posting moves to Submitted.
 - **failed**: the reason shows in the pane. Approve it again to try again.
 

@@ -507,10 +507,12 @@ mod tests {
                 .collect()
         };
         let mut scope = Scope::default();
-        assert_eq!(covered(&scope), ["ashby", "greenhouse"]);
+        assert_eq!(covered(&scope), ["ashby", "lever", "greenhouse"]);
 
         scope.toggle_platform(Platform::Lever);
         scope.toggle_company("big corp ");
+        assert_eq!(covered(&scope), ["ashby"]);
+        scope.toggle_platform(Platform::Lever);
         assert_eq!(covered(&scope), ["ashby", "lever"]);
         // Big Corp is left out but still listed once, under the posting's own name; a company
         // left out with nothing waiting is listed with none.

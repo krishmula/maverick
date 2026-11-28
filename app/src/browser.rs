@@ -66,6 +66,8 @@ pub struct Browser {
     applied: Vec<Applied>,
     /// The activity log, the newest first.
     activity: Vec<Activity>,
+    /// The tabs a watch for a submission follows now, so one tab never gets two.
+    watching: std::collections::HashSet<(ConnectionId, i32)>,
     /// Whether each started run may still press Submit, by posting address. A decision taken
     /// back while the form fills turns it off, so the form waits for the user instead.
     may_submit: HashMap<String, Arc<AtomicBool>>,
@@ -144,6 +146,7 @@ impl Browser {
             keeper,
             unwatched,
             may_submit: HashMap::new(),
+            watching: std::collections::HashSet::new(),
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
@@ -377,6 +380,10 @@ impl Browser {
 
     /// Waits for the user to submit the form in `tab`, then records the application.
     fn watch_for_submit(&mut self, system: System, tab: Tab, title: String, address: String, cx: &mut Context<Self>) {
+        let watched_tab = (tab.connection, tab.tab.id);
+        if !self.watching.insert(watched_tab) {
+            return;
+        }
         let (bridge, database) = (self.bridge.clone(), self.database.clone());
         let recorded = self.background.spawn(async move {
             let confirmation = system.submitted();
@@ -394,14 +401,17 @@ impl Browser {
                 Watched::Gone => Err(address),
             }
         });
-        cx.spawn(async move |this, cx| match recorded.await {
-            Ok(Ok(applied)) => {
-                this.update(cx, |this, cx| this.note_applied(applied, true, cx)).ok();
-            }
-            Ok(Err(address)) => {
-                this.update(cx, |this, cx| this.note_closed(&address, cx)).ok();
-            }
-            Err(_) => {}
+        cx.spawn(async move |this, cx| {
+            let watched = recorded.await;
+            this.update(cx, |this, cx| {
+                this.watching.remove(&watched_tab);
+                match watched {
+                    Ok(Ok(applied)) => this.note_applied(applied, true, cx),
+                    Ok(Err(address)) => this.note_closed(&address, cx),
+                    Err(_) => {}
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -425,6 +435,16 @@ impl Browser {
 
     /// `confirmed` says the site showed the application went through. Otherwise the user marked it submitted.
     fn note_applied(&mut self, applied: Applied, confirmed: bool, cx: &mut Context<Self>) {
+        // The tab's watch and Maverick's own Submit can both see one application go through.
+        let seen = self.applied.iter().any(|before| before.address == applied.address);
+        if seen
+            && self
+                .queue
+                .get(&applied.address)
+                .is_some_and(|run| run.step == Step::Applied)
+        {
+            return;
+        }
         if let Some(run) = self.queue.get_mut(&applied.address) {
             run.step = Step::Applied;
             run.tab = None;
@@ -518,11 +538,87 @@ impl Browser {
             .get(&address)
             .map(|run| run.title.clone())
             .unwrap_or_default();
-        let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
         let target = Target::Posting {
             address: address.clone(),
             active: false,
         };
+        let ask_if_closed = self.asks_if_closed;
+        self.run_fill(address, title, target, ask_if_closed, false, cx);
+    }
+
+    /// Hands a form that waits on the user back to Maverick, once the user did what it needed.
+    /// A form Maverick filled gets its Submit pressed, and the site decides. A form Maverick
+    /// stopped short of, as at a sign-in wall, is filled from where the tab is, and submitted
+    /// when nothing in it is left for the user.
+    pub fn finish(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get(address) else {
+            return;
+        };
+        let (Some(tab), true) = (run.tab.clone(), matches!(run.step, Step::Ready | Step::NeedsYou(_))) else {
+            return;
+        };
+        let Some(system) = System::of(address) else {
+            return;
+        };
+        let filled = run
+            .report
+            .as_ref()
+            .is_some_and(|report| !matches!(report.end, apply::End::Stopped(_)));
+        let title = run.title.clone();
+        let entry = Activity::now(
+            address,
+            &title,
+            ActivityKind::Decided,
+            "You handed the form back to Maverick.",
+        );
+        self.log(entry, cx);
+        if !filled {
+            self.run_fill(address.to_owned(), title, Target::Tab(tab), false, true, cx);
+            return;
+        }
+        if let Some(run) = self.queue.get_mut(address) {
+            run.step = Step::Submitting;
+        }
+        self.log_step(address, cx);
+        cx.notify();
+        let pressed = self.background.spawn(submit_in_tab(self.bridge.clone(), system, tab));
+        let address = address.to_owned();
+        cx.spawn(async move |this, cx| {
+            let sent = pressed.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
+            this.update(cx, |this, cx| {
+                match sent {
+                    Ok(Sent::Confirmed) => {
+                        if let Some(run) = this.queue.get_mut(&address) {
+                            run.tab = None;
+                        }
+                        this.record_submitted(title, address, true, cx);
+                    }
+                    Ok(Sent::Unconfirmed(why)) | Err(why) => {
+                        if let Some(run) = this.queue.get_mut(&address) {
+                            run.step = Step::NeedsYou(why);
+                        }
+                        this.log_step(&address, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fills the form at `target` for the queued posting at `address`, and follows the run to its end.
+    /// A form the user `handed_back` stays with the user when the fill fails, since its tab is open.
+    fn run_fill(
+        &mut self,
+        address: String,
+        title: String,
+        target: Target,
+        ask_if_closed: bool,
+        handed_back: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
         let may_submit = Arc::new(AtomicBool::new(true));
         self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
@@ -531,7 +627,7 @@ impl Browser {
             target,
             self.answers_file.clone(),
             may_submit,
-            self.asks_if_closed,
+            ask_if_closed,
             move |step| {
                 // The receiver goes away only with the window.
                 let _ = sender.send(step);
@@ -584,7 +680,7 @@ impl Browser {
                         let run = this.queue.get_mut(&address);
                         let tab = run.as_ref().and_then(|run| run.tab.clone());
                         if let Some(run) = run {
-                            run.step = if stopped.needs_you {
+                            run.step = if stopped.needs_you || handed_back {
                                 Step::NeedsYou(stopped.reason)
                             } else {
                                 Step::Failed(stopped.failure, stopped.reason)
@@ -595,11 +691,16 @@ impl Browser {
                         System::of(&address).zip(tab)
                     }
                     Err(stopped) => {
-                        if let Some(run) = this.queue.get_mut(&address) {
-                            run.step = Step::Failed(Failure::Failed, stopped.to_string());
+                        let run = this.queue.get_mut(&address);
+                        let tab = run.as_ref().and_then(|run| run.tab.clone()).filter(|_| handed_back);
+                        if let Some(run) = run {
+                            run.step = match handed_back {
+                                true => Step::NeedsYou(stopped.to_string()),
+                                false => Step::Failed(Failure::Failed, stopped.to_string()),
+                            };
                         }
                         this.log_step(&address, cx);
-                        None
+                        System::of(&address).zip(tab)
                     }
                 };
                 if let Some(notice) = this
@@ -871,6 +972,32 @@ impl From<&str> for Stopped {
 
 /// Held by the fill whose tab is forward for its submit.
 static SUBMIT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Presses Submit on the form in `tab`, with the tab forward, and says what the page showed.
+async fn submit_in_tab(bridge: Arc<Bridge>, system: System, tab: Tab) -> Result<Sent, String> {
+    let _turn = SUBMIT_TURN.lock().await;
+    let forward = Command::ActivateTab {
+        tab_id: tab.tab.id,
+        window_id: tab.tab.window_id,
+    };
+    bridge
+        .request(tab.connection, &forward)
+        .await
+        .map_err(|error| error.to_string())?;
+    let page = Page::attach(bridge.clone(), &tab)
+        .await
+        .map_err(|error| error.to_string())?;
+    let sent = system.submit(&page).await.unwrap_or_else(|error| {
+        Sent::Unconfirmed(format!(
+            "{error} Look at the tab before you do anything else: the application may have gone through."
+        ))
+    });
+    if sent == Sent::Confirmed {
+        let _ = page.send("Page.close", serde_json::json!({})).await;
+    }
+    let _ = page.detach().await;
+    Ok(sent)
+}
 
 async fn fill_form(
     bridge: Arc<Bridge>,
@@ -1450,5 +1577,108 @@ mod tests {
             browser.withdraw(address, cx);
         });
         assert!(!may_submit.load(Ordering::SeqCst));
+    }
+
+    fn waiting_browser(
+        cx: &mut gpui_kit::TestAppContext,
+        report: Option<Report>,
+    ) -> (gpui_kit::Entity<Browser>, String, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let background = runtime.handle().clone();
+        let address = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455".to_owned();
+        let browser = cx.update(|cx| {
+            use gpui_kit::AppContext as _;
+            cx.new(|cx| Browser::new(Bridge::new(), background, Err("none".into()), None, None, cx))
+        });
+        let tab = Tab {
+            connection: 1,
+            tab: BrowserTab {
+                id: 21,
+                window_id: 5,
+                title: "Apply".into(),
+                url: format!("{address}/application"),
+                active: false,
+            },
+        };
+        browser.update(cx, |browser, _| {
+            browser.queue.adopt(queue::Run {
+                title: "Backend Engineer at Example Co".into(),
+                address: address.clone(),
+                step: Step::NeedsYou("1 required field needs your answer.".into()),
+                tab: Some(tab),
+                report,
+            });
+        });
+        (browser, address, runtime)
+    }
+
+    fn settled(
+        cx: &mut gpui_kit::TestAppContext,
+        browser: &gpui_kit::Entity<Browser>,
+        address: &str,
+    ) -> (Step, Vec<(ActivityKind, String)>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let (step, logged) = browser.read_with(cx, |browser, _| {
+                (
+                    browser.queue().get(address).unwrap().step.clone(),
+                    browser
+                        .activity()
+                        .iter()
+                        .rev()
+                        .map(|entry| (entry.kind, entry.what.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            if !step.is_running() {
+                return (step, logged);
+            }
+            assert!(std::time::Instant::now() < deadline, "the hand-back ends: {step:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A form Maverick filled, handed back, gets its Submit pressed. When the press cannot happen,
+    /// the form stays with the user and says why.
+    #[gpui_kit::test]
+    fn a_filled_form_handed_back_has_its_submit_pressed(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let filled = Report {
+            outcomes: Vec::new(),
+            model_problem: None,
+            note: None,
+            end: apply::End::Page,
+        };
+        let (browser, address, _runtime) = waiting_browser(cx, Some(filled));
+        browser.update(cx, |browser, cx| browser.finish(&address, cx));
+        let (step, logged) = settled(cx, &browser, &address);
+        assert!(matches!(step, Step::NeedsYou(_)), "{step:?}");
+        let kinds: Vec<ActivityKind> = logged.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            [ActivityKind::Decided, ActivityKind::Submitted, ActivityKind::Waits]
+        );
+        assert_eq!(logged[0].1, "You handed the form back to Maverick.");
+    }
+
+    /// A form Maverick stopped short of, handed back, is filled from the tab. A fill that fails
+    /// leaves it with the user, not in Errors, since its tab is still open.
+    #[gpui_kit::test]
+    fn a_form_maverick_stopped_short_of_is_filled_again_when_handed_back(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let (browser, address, _runtime) = waiting_browser(cx, None);
+        browser.update(cx, |browser, cx| browser.finish(&address, cx));
+        let (step, logged) = settled(cx, &browser, &address);
+        assert!(matches!(step, Step::NeedsYou(_)), "{step:?}");
+        assert_eq!(logged.first().map(|(kind, _)| *kind), Some(ActivityKind::Decided));
+        assert!(
+            !logged.iter().any(|(kind, _)| *kind == ActivityKind::Submitted),
+            "{logged:?}"
+        );
     }
 }
