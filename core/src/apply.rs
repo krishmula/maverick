@@ -206,7 +206,7 @@ impl System {
             }
         }
         let headline = page
-            .evaluate(r#"(document.querySelector("h1, h2")?.textContent ?? document.title).replace(/\s+/g, " ").trim().slice(0, 120)"#)
+            .evaluate(r#"(document.querySelector("h1, h2")?.textContent ?? document.title.replace(/^[\u2800-\u28ff] /, "")).replace(/\s+/g, " ").trim().slice(0, 120)"#)
             .await
             .ok()
             .and_then(|text| text.as_str().map(str::to_owned))

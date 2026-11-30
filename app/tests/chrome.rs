@@ -239,7 +239,7 @@ async fn a_background_tab_takes_typing_clicks_and_a_file_as_real_input() {
 
     let page = Page::attach(bridge.clone(), &background).await.unwrap();
     page.navigate(&form).await.unwrap();
-    assert_eq!(page.evaluate("document.title").await.unwrap(), "Form");
+    assert_eq!(page.evaluate("document.title.slice(-4)").await.unwrap(), "Form");
 
     page.fill(&Locator::css("#name"), "Ada before the drop").await.unwrap();
     page.fill(&Locator::css("#why"), "Line one\nLine two").await.unwrap();
@@ -312,6 +312,64 @@ async fn a_background_tab_takes_typing_clicks_and_a_file_as_real_input() {
         Page::attach(bridge, &background).await.unwrap().detach().await,
         Ok(())
     ));
+}
+
+/// Keeps every title the page has had, so a test can see what Maverick did to it.
+const TITLES: &str = r#"<!doctype html><title>Form</title>
+<script>
+  window.titles = [document.title];
+  new MutationObserver(() => titles.push(document.title))
+    .observe(document.querySelector("title"), { childList: true, characterData: true, subtree: true });
+</script>"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary"]
+async fn a_tab_maverick_drives_shows_a_spinner_in_its_title_until_it_lets_go() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch(TWO_TABS);
+    let tabs = wait_for(&mut states, "both tabs listed", |tabs| {
+        titled(tabs, "First").is_some() && titled(tabs, "Second").is_some()
+    })
+    .await;
+    let background = titled(&tabs, "First").unwrap();
+    let page = Page::attach(bridge.clone(), &background).await.unwrap();
+    page.navigate(&serve(TITLES).await).await.unwrap();
+    // The page names itself again mid-work, as a single-page site does.
+    page.evaluate(r#"document.title = "Renamed""#).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let spinning = page.evaluate("document.title").await.unwrap();
+    let spinning = spinning.as_str().unwrap();
+    assert!(
+        spinning.ends_with(" Renamed") && ('\u{2800}'..='\u{28ff}').contains(&spinning.chars().next().unwrap()),
+        "{spinning:?}"
+    );
+    let frames = page
+        .evaluate(r#"new Set(titles.filter((title) => title.endsWith(" Renamed"))).size"#)
+        .await
+        .unwrap();
+    assert!(frames.as_u64().unwrap() > 1, "the spinner turns: {frames}");
+    // The app lists the tab by its own title.
+    wait_for(&mut states, "the tab listed without the spinner", |tabs| {
+        titled(tabs, "Renamed").is_some()
+    })
+    .await;
+
+    page.detach().await.unwrap();
+    let page = Page::attach(bridge, &background).await.unwrap();
+    let cleared = page
+        .evaluate(
+            r#"titles.findLastIndex((title) => title === "Renamed")
+                > titles.findIndex((title) => title.endsWith(" Renamed"))"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared, json!(true), "the title lost its spinner when Maverick let go");
+    page.detach().await.unwrap();
 }
 
 /// A form inside a frame of the same site, placed away from the page's corner, as iCIMS draws its forms.
@@ -488,7 +546,7 @@ async fn form_beside_a_menu_extension(keeps_the_setter: bool) -> (Running, Page)
 async fn a_tab_that_another_extension_draws_in_says_so() {
     let (_running, page) = form_beside_a_menu_extension(true).await;
     // No field has taken the focus yet, so the other extension has drawn nothing.
-    assert_eq!(page.evaluate("document.title").await.unwrap(), "Form");
+    assert_eq!(page.evaluate("document.title.slice(-4)").await.unwrap(), "Form");
 
     // Typing gives a field the focus. Chrome takes the debugger away once the menu's frame
     // starts to load, which is a moment later, so the typing itself may still go through.

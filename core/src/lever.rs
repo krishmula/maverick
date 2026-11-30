@@ -230,7 +230,7 @@ const READ: &str = r#"(() => {
     const placeholder = (s) => !s || /^(select\s*\.{0,3}|please select.*|if you are unable to find.*|--.*)$/i.test(s);
     const shown = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
 
-    const title = text(document.querySelector(".posting-headline h1, .posting-headline h2")) || document.title;
+    const title = text(document.querySelector(".posting-headline h1, .posting-headline h2")) || document.title.replace(/^[\u2800-\u28ff] /, "");
     const place = text(document.querySelector(".posting-categories .location"));
     const job = place ? `${title}, ${place}` : title;
 

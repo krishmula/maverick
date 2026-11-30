@@ -8,10 +8,76 @@ const DEVTOOLS_PROTOCOL = "1.3";
 let port = null;
 let lastAttempt = 0;
 let tabsTimer = null;
+// The title of each tab as the app last got it, without the spinner.
+let sentTitles = new Map();
 // Applications can open concurrently. Finish setting up the group before the next tab joins it.
 let grouping = Promise.resolve();
 // Tabs this extension holds a debugger on. Chrome shows its debugging bar while any are held.
 const debugged = new Set();
+
+// While Maverick drives a tab, its title starts with a spinner, the way Claude Code marks a
+// terminal tab it is working in. The worker turns it, because a page in a background tab runs
+// its own timers too rarely for an animation.
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_GAP_MS = 120;
+let spinnerFrame = 0;
+let spinnerTimer = null;
+
+// Sets the page's title to `mark` and the title without any spinner. An empty mark takes it off.
+function titleScript(mark) {
+  const frames = JSON.stringify(SPINNER.join(""));
+  return `(() => {
+    const bare = document.title.replace(new RegExp("^[" + ${frames} + "] "), "");
+    const wanted = ${JSON.stringify(mark)} ? ${JSON.stringify(mark)} + " " + bare : bare;
+    if (document.title !== wanted) document.title = wanted;
+  })()`;
+}
+
+function withoutSpinner(title) {
+  return SPINNER.some((frame) => title.startsWith(`${frame} `)) ? title.slice(2) : title;
+}
+
+function markTitle(tabId, mark) {
+  return chrome.debugger
+    .sendCommand({ tabId }, "Runtime.evaluate", { expression: titleScript(mark), silent: true })
+    .catch(() => {});
+}
+
+function turnSpinner() {
+  if (debugged.size === 0) {
+    clearInterval(spinnerTimer);
+    spinnerTimer = null;
+    return;
+  }
+  spinnerFrame = (spinnerFrame + 1) % SPINNER.length;
+  // A page that sets its own title, or a new page in the tab, gets the spinner back next turn.
+  for (const tabId of debugged) void markTitle(tabId, SPINNER[spinnerFrame]);
+}
+
+function startSpinner() {
+  spinnerTimer ??= setInterval(turnSpinner, SPINNER_GAP_MS);
+}
+
+// Takes the spinner off a tab whose debugger is about to go, so the title does not keep a
+// frozen frame.
+async function stopDriving(tabId) {
+  if (!debugged.delete(tabId)) return false;
+  await markTitle(tabId, "");
+  return true;
+}
+
+// Chrome already took the debugger, so the title can be fixed only on sites the extension may read.
+function clearTitleWithoutDebugger(tabId) {
+  chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: (frames) => {
+        document.title = document.title.replace(new RegExp(`^[${frames}] `), "");
+      },
+      args: [SPINNER.join("")],
+    })
+    .catch(() => {});
+}
 
 // Chrome takes the debugger off a tab the moment a frame in it starts to load another
 // extension's page, such as the menu a password manager shows next to a field. This runs in
@@ -43,8 +109,9 @@ function connect() {
     void chrome.runtime.lastError;
     if (port === opened) port = null;
     // Nothing can drive the tabs now, so the debugging bar should not stay up.
-    for (const tabId of debugged) chrome.debugger.detach({ tabId }).catch(() => {});
-    debugged.clear();
+    for (const tabId of [...debugged]) {
+      void stopDriving(tabId).then(() => chrome.debugger.detach({ tabId }).catch(() => {}));
+    }
   });
   // The app compares this with the version it ships and asks for a reload when they differ.
   post(opened, { kind: "hello", version: chrome.runtime.getManifest().version });
@@ -62,18 +129,17 @@ function post(to, message) {
 async function sendTabs() {
   const tabs = await chrome.tabs.query({});
   if (!port) return;
-  post(port, {
-    kind: "tabs",
-    tabs: tabs
-      .filter((tab) => tab.id !== undefined && tab.id !== chrome.tabs.TAB_ID_NONE)
-      .map((tab) => ({
-        id: tab.id,
-        windowId: tab.windowId,
-        title: tab.title ?? "",
-        url: tab.url ?? "",
-        active: tab.active,
-      })),
-  });
+  const listed = tabs
+    .filter((tab) => tab.id !== undefined && tab.id !== chrome.tabs.TAB_ID_NONE)
+    .map((tab) => ({
+      id: tab.id,
+      windowId: tab.windowId,
+      title: withoutSpinner(tab.title ?? ""),
+      url: tab.url ?? "",
+      active: tab.active,
+    }));
+  sentTitles = new Map(listed.map((tab) => [tab.id, tab.title]));
+  post(port, { kind: "tabs", tabs: listed });
 }
 
 function tabsChanged() {
@@ -143,11 +209,12 @@ async function run(request) {
         debugged.add(request.tabId);
         // Chrome now reports each place scripts run in this tab. See keepFramesOut.
         await chrome.debugger.sendCommand({ tabId: request.tabId }, "Runtime.enable");
+        startSpinner();
       }
       return null;
     case "debugger.detach":
       // Chrome sends no detach event for a detach the extension asked for.
-      if (debugged.delete(request.tabId)) await chrome.debugger.detach({ tabId: request.tabId });
+      if (await stopDriving(request.tabId)) await chrome.debugger.detach({ tabId: request.tabId });
       return null;
     case "debugger.send":
       return (await chrome.debugger.sendCommand({ tabId: request.tabId }, request.command, request.params)) ?? null;
@@ -167,7 +234,6 @@ async function answer(to, request) {
 for (const event of [
   chrome.tabs.onCreated,
   chrome.tabs.onRemoved,
-  chrome.tabs.onUpdated,
   chrome.tabs.onActivated,
   chrome.tabs.onMoved,
   chrome.tabs.onAttached,
@@ -176,6 +242,14 @@ for (const event of [
 ]) {
   event.addListener(tabsChanged);
 }
+// The spinner changes the title of a driven tab many times a second. The app sees titles
+// without it, so those changes are no news to it.
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  const keys = Object.keys(change);
+  const onlyTitle = keys.length === 1 && keys[0] === "title";
+  if (onlyTitle && withoutSpinner(change.title) === sentTitles.get(tabId)) return;
+  tabsChanged();
+});
 
 // Another extension's scripts run in a place of their own in the page. The app cannot answer
 // in time, because the scripts start the moment that place exists.
@@ -195,7 +269,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (port) post(port, { kind: "event", tabId: source.tabId, method, params: params ?? null });
 });
 // Fires when the tab closes or the user dismisses the debugging bar.
-chrome.debugger.onDetach.addListener((source) => debugged.delete(source.tabId));
+chrome.debugger.onDetach.addListener((source) => {
+  if (debugged.delete(source.tabId)) clearTitleWithoutDebugger(source.tabId);
+});
 
 // An open port keeps this service worker alive. While the app is closed the
 // worker sleeps, and this alarm wakes it to try again.
