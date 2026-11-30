@@ -23,6 +23,7 @@ use tokio::runtime::Handle;
 use crate::browser::Browser;
 use crate::models::Models;
 use crate::pane_widths::Pane;
+use crate::telegram::Remote;
 use crate::ui::{self, Palette, Signal};
 
 const DETAIL_WIDTH: Pixels = px(400.);
@@ -75,6 +76,8 @@ pub struct Connections {
     client_secret: Entity<InputState>,
     /// Shows one section alone, for the first-run guide. `None` shows them all.
     only: Option<Section>,
+    /// The Telegram bot's section, which the window adds.
+    telegram: Option<Entity<Remote>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -120,8 +123,13 @@ impl Connections {
             client_id,
             client_secret,
             only: None,
+            telegram: None,
             _subscriptions,
         }
+    }
+
+    pub fn set_telegram(&mut self, telegram: Entity<Remote>) {
+        self.telegram = Some(telegram);
     }
 
     /// Shows one section alone, or all of them with `None`.
@@ -618,6 +626,10 @@ impl Connections {
                     }
                     all.push(section(part, self, cx));
                 }
+                if let Some(telegram) = &self.telegram {
+                    all.push(rule(palette).into_any_element());
+                    all.push(telegram.clone().into_any_element());
+                }
                 all.push(rule(palette).into_any_element());
                 all.push(self.auto_apply(palette, cx).into_any_element());
                 all
@@ -1041,7 +1053,7 @@ fn rule(palette: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(palette.line)
 }
 
-fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+pub(crate) fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
     div()
         .id(id)
         .test_support()
@@ -1050,7 +1062,7 @@ fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
         .child(ui::caps(text).text_color(color))
 }
 
-fn status_line(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
+pub(crate) fn status_line(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
     div()
         .id(id)
         .test_support()

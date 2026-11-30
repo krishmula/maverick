@@ -230,6 +230,23 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX activity_by_address ON activity (address);
 ",
+    "
+    CREATE TABLE telegram_chat (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        chat_id INTEGER NOT NULL,
+        last_update INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE TABLE telegram_messages (
+        kind TEXT NOT NULL CHECK (kind IN ('posting', 'post')),
+        about TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        shown TEXT NOT NULL,
+        sent_at TEXT NOT NULL,
+        PRIMARY KEY (kind, about)
+    ) STRICT;
+",
 ];
 
 pub struct Store {
