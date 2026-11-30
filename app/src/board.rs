@@ -135,7 +135,7 @@ impl BoardData {
 pub enum Order {
     /// The most recently found first.
     Latest,
-    /// Apply-ready first, then the best score.
+    /// Apply-ready first, then the best score once age is taken off.
     TopScore,
     /// Postings with someone to reach first, then as by top score.
     Outreach,
@@ -169,13 +169,23 @@ pub enum SubmittedOrder {
     Company,
 }
 
-/// Puts the entries in `order`. `reachable` holds the links of postings with someone to reach.
+/// Days a posting keeps its full score before it starts to drop in the top score order.
+const FRESH_DAYS: i64 = 3;
+
+/// The score a posting ranks by in the top score order: one point less for each day past
+/// `FRESH_DAYS` since Maverick found it, so a slightly better old posting falls below a newer one.
+fn ranked_score(entry: &Entry, now: Timestamp) -> Option<i64> {
+    let days = now.duration_since(entry.found_at).as_hours() / 24;
+    entry.score.map(|score| i64::from(score) - (days - FRESH_DAYS).max(0))
+}
+
+/// Puts the entries in `order` as of `now`. `reachable` holds the links of postings with someone to reach.
 /// Decided entries always come after the pending ones.
-pub fn sort(entries: &mut [Entry], order: Order, reachable: &HashSet<String>) {
+pub fn sort(entries: &mut [Entry], order: Order, reachable: &HashSet<String>, now: Timestamp) {
     let top_score = |a: &Entry, b: &Entry| {
         b.apply_ready
             .cmp(&a.apply_ready)
-            .then(b.score.cmp(&a.score))
+            .then(ranked_score(b, now).cmp(&ranked_score(a, now)))
             .then(b.found_at.cmp(&a.found_at))
     };
     entries.sort_by(|a, b| {
@@ -752,7 +762,7 @@ impl Board {
             rows.submitted = data.applications;
             rows.submitted_out.clear();
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
@@ -795,7 +805,7 @@ impl Board {
             let rows = list.delegate_mut();
             rows.section = section;
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             select_row(list, 0, window, cx);
         });
         self.focus(window, cx);
@@ -813,7 +823,7 @@ impl Board {
         self.order = order;
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
-            sort(&mut list.delegate_mut().entries, order, &reachable);
+            sort(&mut list.delegate_mut().entries, order, &reachable, Timestamp::now());
             select_row(list, 0, window, cx);
         });
         cx.notify();
@@ -844,7 +854,7 @@ impl Board {
         self.list.update(cx, |list, cx| {
             let rows = list.delegate_mut();
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             select_row(list, row, window, cx);
         });
         cx.notify();
@@ -858,7 +868,7 @@ impl Board {
             let rows = list.delegate_mut();
             rows.search = search;
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
@@ -954,7 +964,7 @@ impl Board {
                     made.push((entry.link.clone(), entry.decision.replace(decision)));
                 }
             }
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             select_row(list, row, window, cx);
             made
         });
@@ -1027,7 +1037,7 @@ impl Board {
             let row = list.selected_index().map_or(0, |ix| ix.row);
             let rows = list.delegate_mut();
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             select_row(list, row, window, cx);
         });
         cx.notify();
@@ -1239,7 +1249,7 @@ impl Board {
                 rows.section = section;
             }
             rows.refilter(&filter);
-            sort(&mut rows.entries, order, &reachable);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
             let row = rows
                 .entries
                 .iter()
@@ -2277,7 +2287,8 @@ mod tests {
         let mut entries = BoardData::new(&postings, applications, &decisions).entries;
 
         let none = HashSet::new();
-        sort(&mut entries, Order::TopScore, &none);
+        let now = "2026-11-12T12:00:00Z".parse().unwrap();
+        sort(&mut entries, Order::TopScore, &none, now);
         assert_eq!(
             titles(&entries),
             [
@@ -2293,7 +2304,7 @@ mod tests {
         assert_eq!(entries[0].system(), "Ashby");
         assert_eq!(entries[1].system(), "Simplify");
 
-        sort(&mut entries, Order::Latest, &none);
+        sort(&mut entries, Order::Latest, &none, now);
         assert_eq!(
             titles(&entries),
             [
@@ -2310,7 +2321,7 @@ mod tests {
             "https://simplify.jobs/p/1".to_owned(),
             "https://simplify.jobs/p/4".to_owned(),
         ]);
-        sort(&mut entries, Order::Outreach, &reachable);
+        sort(&mut entries, Order::Outreach, &reachable, now);
         assert_eq!(
             titles(&entries),
             [
@@ -2320,6 +2331,25 @@ mod tests {
                 "High but not ready",
                 "Skipped but decided"
             ]
+        );
+    }
+
+    #[test]
+    fn top_score_lets_a_newer_posting_pass_a_slightly_better_old_one() {
+        let postings = vec![
+            posting("https://simplify.jobs/p/1", "Old 88", Stage::Review, Some(88), "19"),
+            posting("https://simplify.jobs/p/2", "Recent 85", Stage::Review, Some(85), "27"),
+            posting("https://simplify.jobs/p/3", "Two days 90", Stage::Review, Some(90), "28"),
+            posting("https://simplify.jobs/p/4", "Today 87", Stage::Review, Some(87), "30"),
+            posting("https://simplify.jobs/p/5", "Unscored", Stage::Found, None, "30"),
+        ];
+        let mut entries = BoardData::new(&postings, Vec::new(), &HashMap::new()).entries;
+
+        let now = "2026-11-30T12:00:00Z".parse().unwrap();
+        sort(&mut entries, Order::TopScore, &HashSet::new(), now);
+        assert_eq!(
+            titles(&entries),
+            ["Two days 90", "Today 87", "Recent 85", "Old 88", "Unscored"]
         );
     }
 
