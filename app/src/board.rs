@@ -2339,7 +2339,13 @@ mod tests {
         let postings = vec![
             posting("https://simplify.jobs/p/1", "Old 88", Stage::Review, Some(88), "19"),
             posting("https://simplify.jobs/p/2", "Recent 85", Stage::Review, Some(85), "27"),
-            posting("https://simplify.jobs/p/3", "Two days 90", Stage::Review, Some(90), "28"),
+            posting(
+                "https://simplify.jobs/p/3",
+                "Two days 90",
+                Stage::Review,
+                Some(90),
+                "28",
+            ),
             posting("https://simplify.jobs/p/4", "Today 87", Stage::Review, Some(87), "30"),
             posting("https://simplify.jobs/p/5", "Unscored", Stage::Found, None, "30"),
         ];
