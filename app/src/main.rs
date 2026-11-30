@@ -16,6 +16,7 @@ mod report;
 mod schedule;
 mod setup;
 mod tabs;
+mod telegram;
 mod ui;
 mod verdict;
 
@@ -192,6 +193,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(funnel) = funnel {
                         view.run_funnel(funnel, window, cx);
                         view.run_outreach(window, cx);
+                        view.run_telegram(window, cx);
                     }
                     view
                 })

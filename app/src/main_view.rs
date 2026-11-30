@@ -31,6 +31,7 @@ use crate::report;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
 use crate::setup::{Finished, Setup};
 use crate::tabs::{TabList, host_of};
+use crate::telegram::{self, Remote};
 use crate::ui::{self, Palette, Signal};
 use maverick_core::platform::Platform;
 
@@ -71,6 +72,7 @@ pub struct MainView {
     mav: Entity<Mav>,
     outreach: Entity<OutreachView>,
     connections: Entity<Connections>,
+    telegram: Entity<Remote>,
     activity: Entity<ActivityView>,
     setup: Entity<Setup>,
     /// How many of the applications sent in this run Mav has offered a follow-up for.
@@ -103,6 +105,8 @@ impl MainView {
         let board = cx.new(|cx| Board::new(browser.clone(), outreach.clone(), board, database.clone(), window, cx));
         let mav = cx.new(|cx| Mav::new(background, database, window, cx));
         let connections = cx.new(|cx| Connections::new(browser.clone(), window, cx));
+        let telegram = cx.new(|cx| Remote::new(board.clone(), browser.clone(), window, cx));
+        connections.update(cx, |connections, _| connections.set_telegram(telegram.clone()));
         let activity = cx.new(|cx| ActivityView::new(browser.clone(), window, cx));
         let setup = cx.new(|cx| Setup::new(connections.clone(), cx));
         let _subscriptions = vec![
@@ -166,6 +170,7 @@ impl MainView {
             mav,
             outreach,
             connections,
+            telegram,
             activity,
             setup,
             followed_up: 0,
@@ -374,12 +379,20 @@ impl MainView {
             .update(cx, |outreach, cx| outreach.start_schedule(window, cx));
     }
 
+    /// Connects the Telegram bot when a token is stored.
+    pub fn run_telegram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.telegram.update(cx, |telegram, cx| telegram.start(window, cx));
+    }
+
     /// Shows the lists and the status a funnel pass left.
     fn refresh(&mut self, refreshed: Refreshed, window: &mut Window, cx: &mut Context<Self>) {
         self.funnel_status = Some(refreshed.status);
         if let Some(Lists { cells, board }) = refreshed.lists {
             self.band.replace(cells);
             self.board.update(cx, |shown, cx| shown.replace(board, window, cx));
+            // Postings this pass found reach the phone too.
+            self.telegram
+                .update(cx, |telegram, cx| telegram.send_new(telegram::PER_SEND, cx));
         }
         cx.notify();
     }

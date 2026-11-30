@@ -775,6 +775,24 @@ impl Board {
         rows.all().filter(|entry| entry.decision.is_none()).count()
     }
 
+    /// The posting at `link`, wherever the board lists it.
+    pub fn entry<'a>(&self, link: &str, cx: &'a App) -> Option<&'a Entry> {
+        self.list.read(cx).delegate().all().find(|entry| entry.link == link)
+    }
+
+    /// Why Maverick could not apply to the posting at `link`, when it could not.
+    pub fn failure<'a>(&self, link: &str, cx: &'a App) -> Option<&'a (Failure, String)> {
+        self.list.read(cx).delegate().failures.get(link)
+    }
+
+    /// How many postings wait in the queue for run queue.
+    pub fn queued(&self, cx: &App) -> usize {
+        let rows = self.list.read(cx).delegate();
+        rows.all()
+            .filter(|entry| entry.decision == Some(Decision::Queued))
+            .count()
+    }
+
     /// The selected posting, when the pending list shows.
     pub fn selected_entry<'a>(&self, cx: &'a App) -> Option<&'a Entry> {
         self.list.read(cx).delegate().selected_entry()
@@ -919,7 +937,7 @@ impl Board {
     }
 
     /// Approves every posting in the queue, as one set of decisions that undo takes back together.
-    fn run_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let links: Vec<String> = self
             .list
             .read(cx)
@@ -952,7 +970,7 @@ impl Board {
         });
     }
 
-    fn decide_links(&mut self, links: &[String], decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn decide_links(&mut self, links: &[String], decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.order;
         let reachable = self.outreach.read(cx).reachable();
         let decided = self.list.update(cx, |list, cx| {
@@ -2185,7 +2203,7 @@ impl Render for Board {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use gpui_kit::test::TestWindowExt as _;
@@ -2195,7 +2213,7 @@ mod tests {
     use super::*;
 
     const ASHBY: &str = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9401";
-    const READY_ASHBY: &str = "https://jobs.ashbyhq.com/example-co/1a2b3c4d-1111-4222-8333-444455556666";
+    pub(crate) const READY_ASHBY: &str = "https://jobs.ashbyhq.com/example-co/1a2b3c4d-1111-4222-8333-444455556666";
     const HIGH_ASHBY: &str = "https://jobs.ashbyhq.com/example-co/9f8e7d6c-1111-4222-8333-444455556666";
 
     fn posting(link: &str, title: &str, stage: Stage, score: Option<u8>, found: &str) -> Posting {
@@ -2221,7 +2239,7 @@ mod tests {
         entries.iter().map(|entry| entry.title.as_str()).collect()
     }
 
-    fn sample() -> (Vec<Posting>, Vec<Application>) {
+    pub(crate) fn sample() -> (Vec<Posting>, Vec<Application>) {
         let postings = vec![
             posting("https://simplify.jobs/p/1", "Middling", Stage::Review, Some(68), "10"),
             Posting {
