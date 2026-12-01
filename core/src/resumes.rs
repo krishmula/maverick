@@ -96,21 +96,22 @@ pub fn file_for(database: &Path, address: &str, fallback: PathBuf) -> Result<Pat
 }
 
 /// The resume a message to a person attaches: the library's default, else the answers file's resume.
-/// `answers` is the answers file; the database sits beside it.
-pub fn default_file(answers: &Path) -> Option<PathBuf> {
-    let kept = Store::open(&answers.with_file_name("maverick.db"))
+/// `answers` is the answers file; the database sits beside it. A default whose file is gone is an
+/// error, so a message never attaches another resume in its place.
+pub fn default_file(answers: &Path) -> Result<Option<PathBuf>, String> {
+    let resumes = Store::open(&answers.with_file_name("maverick.db"))
         .and_then(|store| store.resumes())
-        .ok()
-        .and_then(|resumes| {
-            resumes
-                .into_iter()
-                .find(|resume| resume.is_default && !resume.is_missing())
-        });
-    match kept {
-        Some(resume) => Some(resume.path),
-        None => crate::answers::Answers::load(answers)
+        .map_err(|error| format!("Could not read your resumes: {error}"))?;
+    match resumes.into_iter().find(|resume| resume.is_default) {
+        Some(resume) if resume.is_missing() => Err(format!(
+            "Your default resume {} is no longer at {}. Add it again in Settings, under resumes.",
+            resume.name,
+            resume.path.display()
+        )),
+        Some(resume) => Ok(Some(resume.path)),
+        None => Ok(crate::answers::Answers::load(answers)
             .ok()
-            .map(|answers| answers.resume),
+            .map(|answers| answers.resume)),
     }
 }
 
@@ -323,6 +324,31 @@ mod tests {
         // A removed resume takes its picks with it.
         store.remove_resume(agents).unwrap();
         assert_eq!(store.picked_resume("https://jobs.example/1").unwrap(), None);
+    }
+
+    #[test]
+    fn a_message_never_swaps_a_missing_default_for_the_answers_resume() {
+        let scratch = tempfile::tempdir().unwrap();
+        let answers = scratch.path().join("answers.json");
+        std::fs::write(
+            &answers,
+            r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/r/answers.pdf" }"#,
+        )
+        .unwrap();
+        let store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        assert_eq!(default_file(&answers), Ok(Some(PathBuf::from("/r/answers.pdf"))));
+
+        let kept = scratch.path().join("Kept.pdf");
+        std::fs::write(&kept, b"%PDF").unwrap();
+        store.add_resume(&kept).unwrap();
+        assert_eq!(default_file(&answers), Ok(Some(kept.clone())));
+
+        std::fs::remove_file(&kept).unwrap();
+        let stopped = default_file(&answers).unwrap_err();
+        assert!(
+            stopped.starts_with("Your default resume Kept is no longer at"),
+            "{stopped}"
+        );
     }
 
     #[test]

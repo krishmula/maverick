@@ -1238,7 +1238,11 @@ impl Board {
                     "Send this resume with the application."
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.resumes.update(cx, |library, cx| library.pick(&address, pick, cx));
+                    if let Err(problem) = this.resumes.update(cx, |library, cx| library.pick(&address, pick, cx)) {
+                        this.problem = Some(problem);
+                        cx.notify();
+                        return;
+                    }
                     let what = match pick {
                         Some(_) => format!("Picked the resume {resume_name}"),
                         None => "Let Maverick choose the resume".to_owned(),

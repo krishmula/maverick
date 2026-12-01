@@ -91,8 +91,18 @@ impl Library {
     }
 
     /// Picks the resume an application to the posting at `address` sends. `None` lets Maverick choose.
-    pub fn pick(&mut self, address: &str, id: Option<i64>, cx: &mut Context<Self>) {
-        self.change(|store| store.pick_resume(address, id), cx);
+    /// The error says why the pick was not saved.
+    pub fn pick(&mut self, address: &str, id: Option<i64>, cx: &mut Context<Self>) -> Result<(), String> {
+        let database = self
+            .database
+            .as_ref()
+            .ok_or("This system has no application data directory.")?;
+        let saved = Store::open(database)
+            .and_then(|store| store.pick_resume(address, id))
+            .map_err(|error| format!("The resume pick was not saved: {error}"));
+        self.reload();
+        cx.notify();
+        saved
     }
 
     /// Asks the user for resume files and adds them.
