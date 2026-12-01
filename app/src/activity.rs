@@ -72,7 +72,7 @@ pub fn timeline<'a>(
         let tone = if selected == Some(entry) {
             palette.ink
         } else {
-            palette.muted
+            palette.ink.opacity(0.85)
         };
         h_flex()
             .items_start()
@@ -80,11 +80,11 @@ pub fn timeline<'a>(
             .child(
                 ui::caps(when(entry.at))
                     .flex_none()
-                    .w(px(118.))
+                    .w(px(130.))
                     .pt(px(2.))
                     .text_color(palette.faint),
             )
-            .child(div().flex_none().w(px(104.)).child(kind_chip(entry.kind, palette)))
+            .child(div().flex_none().w(px(114.)).child(kind_chip(entry.kind, palette)))
             .child(ui::serif(entry.what.clone()).flex_1().min_w_0().text_color(tone))
     }))
 }
@@ -133,13 +133,17 @@ impl ListDelegate for ActivityList {
         let entry = self.matches.get(ix.row)?;
         let palette = Palette::of(cx);
         let selected = self.selected == Some(ix);
-        let tone = if selected { palette.ink } else { palette.muted };
+        let tone = if selected {
+            palette.ink
+        } else {
+            palette.ink.opacity(0.88)
+        };
         let row = h_flex()
             .gap_3()
             .child(
                 ui::caps(when(entry.at))
                     .flex_none()
-                    .w(px(118.))
+                    .w(px(130.))
                     .text_color(palette.faint),
             )
             .child(
@@ -147,7 +151,7 @@ impl ListDelegate for ActivityList {
                     .flex_1()
                     .min_w_0()
                     .child(ui::serif(entry.title.clone()).truncate().text_color(tone))
-                    .child(ui::caps(entry.what.clone()).truncate().text_color(palette.faint)),
+                    .child(ui::caps(entry.what.clone()).truncate().text_color(palette.muted)),
             )
             .child(kind_chip(entry.kind, &palette).flex_none());
         Some(ui::row(
@@ -260,10 +264,19 @@ impl ActivityView {
             .children((!entry.detail.is_empty()).then(|| {
                 v_flex()
                     .gap(px(4.))
-                    .child(ui::caps("in full").text_color(palette.faint))
+                    .child(
+                        ui::caps("in full")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.muted),
+                    )
                     .child(ui::selectable("activity-detail", &entry.detail))
             }))
-            .child(ui::caps("this posting").pt_2().text_color(palette.faint))
+            .child(
+                ui::caps("this posting")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .pt_2()
+                    .text_color(palette.muted),
+            )
             .child(timeline(posting, Some(entry), palette))
             .into_any_element()
     }

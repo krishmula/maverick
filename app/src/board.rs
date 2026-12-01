@@ -506,9 +506,9 @@ impl ListDelegate for Rows {
                 let run = self.browser.read(cx).queue().get(&entry.address).cloned();
                 let tone = match (entry.decision, entry.score) {
                     _ if selected => palette.ink,
-                    (Some(_), _) => palette.faint,
-                    (None, Some(score)) if score < 60 => palette.faint,
-                    _ => palette.muted,
+                    (Some(_), _) => palette.muted,
+                    (None, Some(score)) if score < 60 => palette.muted,
+                    _ => palette.ink.opacity(0.9),
                 };
                 let company_tone = if selected { palette.ink } else { palette.muted };
                 let mut more = vec![entry.found_at.strftime("%b %-d").to_string()];
@@ -576,13 +576,17 @@ impl ListDelegate for Rows {
             }
             Section::Submitted => {
                 let sent = self.submitted.get(ix.row)?;
-                let tone = if selected { palette.ink } else { palette.muted };
+                let tone = if selected {
+                    palette.ink
+                } else {
+                    palette.ink.opacity(0.9)
+                };
                 h_flex()
                     .gap_3()
                     .child(
                         ui::caps(sent.applied_on.strftime("%b %-d").to_string())
-                            .w(px(52.))
-                            .text_color(palette.faint),
+                            .w(px(58.))
+                            .text_color(palette.muted),
                     )
                     .child(
                         v_flex()
@@ -1153,7 +1157,12 @@ impl Board {
                 .id("posting-activity")
                 .test_support()
                 .pb(px(14.))
-                .child(ui::caps("activity").pb(px(8.)).text_color(palette.faint))
+                .child(
+                    ui::caps("activity")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .pb(px(8.))
+                        .text_color(palette.muted),
+                )
                 .child(crate::activity::timeline(entries, None, palette))
                 .into_any_element()
         })
@@ -1351,9 +1360,9 @@ impl Board {
                         .flex_1()
                         .min_w_0()
                         .font_family(ui::MONO)
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .truncate()
-                        .text_color(palette.faint)
+                        .text_color(palette.muted)
                         .hover(move |face| face.text_color(ink))
                         .child(SharedString::from(shown)),
                 )
@@ -1411,11 +1420,22 @@ impl Board {
             .map(|&failure| (failure, failures_of(failure)))
             .filter(|(_, count)| *count > 0)
             .collect();
+        let tab = |id: &'static str, name: String, word: String, chosen: bool| {
+            ui::button(id, name, ui::tab_face(word, chosen, palette))
+        };
         let choice = |id: &'static str, name: String, word: String, chosen: bool| {
             let ink = palette.ink;
             let face = ui::caps(word)
-                .text_color(if chosen { palette.ink } else { palette.faint })
+                .px(px(5.))
+                .py(px(2.))
+                .rounded(px(2.))
+                .text_color(if chosen { palette.ink } else { palette.muted })
                 .hover(move |face| face.text_color(ink));
+            let face = if chosen {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                face
+            };
             ui::button(id, name, face)
         };
         let orders: Vec<AnyElement> = match section {
@@ -1467,13 +1487,15 @@ impl Board {
         };
         h_flex()
             .flex_none()
-            .gap_4()
+            .gap_2()
+            .items_center()
             .px(px(14.))
-            .py(px(8.))
+            .py(px(7.))
+            .bg(palette.surface)
             .border_b_1()
             .border_color(palette.line)
             .child(
-                choice(
+                tab(
                     "board-pending",
                     format!("Pending · {pending}"),
                     format!("pending {pending}"),
@@ -1482,7 +1504,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Pending, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-queue",
                     format!("Queue · {queued}"),
                     format!("queue {queued}"),
@@ -1491,7 +1513,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Queue, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-errors",
                     format!("Errors · {errors}"),
                     format!("errors {errors}"),
@@ -1500,7 +1522,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Errors, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-submitted",
                     format!("Submitted · {sent}"),
                     format!("submitted {sent}"),
@@ -1510,6 +1532,7 @@ impl Board {
             )
             .child(div().flex_1())
             .children(self.queue_controls(palette, cx))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(palette.line))
             .child(ui::caps("sort").text_color(palette.faint))
             .children(orders)
             .children((!self.made.is_empty()).then(|| {
@@ -1531,6 +1554,7 @@ impl Board {
                 .gap_3()
                 .px(px(14.))
                 .py(px(6.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::square(palette.signal(Signal::Yours)))
@@ -1623,6 +1647,7 @@ impl Board {
                 .gap_2()
                 .px(px(14.))
                 .py(px(6.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::caps(label).text_color(palette.faint))
@@ -1875,7 +1900,12 @@ impl Board {
                     .children(scorer)
                     .child(outreach)
                     .children(self.activity_section(&entry.address, palette, cx))
-                    .child(ui::caps("details").pb(px(8.)).text_color(palette.faint))
+                    .child(
+                        ui::caps("details")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .pb(px(8.))
+                            .text_color(palette.muted),
+                    )
                     .child(ui::facts(&facts, palette)),
             )
             .child(
@@ -1885,6 +1915,7 @@ impl Board {
                     .px_4()
                     .py(px(10.))
                     .min_h(px(46.))
+                    .bg(palette.surface)
                     .border_t_1()
                     .border_color(palette.line)
                     .children(primary)
@@ -1938,8 +1969,16 @@ impl Board {
 fn choice_owned(id: String, name: String, word: String, chosen: bool, palette: &Palette) -> ui::Button {
     let ink = palette.ink;
     let face = ui::caps(word)
-        .text_color(if chosen { palette.ink } else { palette.faint })
+        .px(px(5.))
+        .py(px(2.))
+        .rounded(px(2.))
+        .text_color(if chosen { palette.ink } else { palette.muted })
         .hover(move |face| face.text_color(ink));
+    let face = if chosen {
+        face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+    } else {
+        face
+    };
     ui::button(SharedString::from(id), name, face)
 }
 
@@ -2007,7 +2046,11 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
         (!items.is_empty()).then(|| {
             v_flex()
                 .gap(px(5.))
-                .child(ui::caps(label).text_color(palette.faint))
+                .child(
+                    ui::caps(label)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .children(items.iter().enumerate().map(|(ix, item)| {
                     h_flex()
                         .items_start()
@@ -2015,7 +2058,7 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
                         .child(ui::square(mark).mt(px(7.)))
                         .child(
                             reading(13.5, 19.)
-                                .text_color(palette.muted)
+                                .text_color(palette.ink.opacity(0.9))
                                 .child(ui::selectable(format!("{id}-{ix}"), item)),
                         )
                 }))
@@ -2031,9 +2074,13 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
         .child(
             h_flex()
                 .gap(px(8.))
-                .child(ui::caps("verdict").text_color(palette.faint))
+                .child(
+                    ui::caps("verdict")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .child(status)
-                .children(entry.variant.clone().map(|variant| ui::boxed(variant, palette.faint))),
+                .children(entry.variant.clone().map(|variant| ui::boxed(variant, palette.muted))),
         )
         .children((!verdict.reason.is_empty()).then(|| {
             reading(15., 22.)

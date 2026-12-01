@@ -332,13 +332,19 @@ impl Connections {
 
     /// The platforms and companies auto-apply covers, each a chip to switch on or off.
     fn auto_apply_scope(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        let color = |on: bool| if on { palette.ink } else { palette.faint };
         let platforms = Platform::ALL.into_iter().map(|platform| {
             let on = self.scope.platforms.contains(&platform);
+            let face = if on {
+                ui::boxed(platform.name(), palette.ink)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(palette.accent)
+            } else {
+                ui::boxed(platform.name(), palette.faint)
+            };
             ui::button(
                 SharedString::from(format!("auto-apply-platform-{}", platform.name())),
                 format!("auto-apply on {} {}", platform.name(), if on { "on" } else { "off" }),
-                ui::boxed(platform.name(), color(on)),
+                face,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.change_scope(|scope| scope.toggle_platform(platform), cx)))
         });
@@ -760,15 +766,29 @@ impl Connections {
         let panels = Panel::ALL.map(|shows| {
             let on = self.panel == shows;
             let ink = palette.ink;
-            let face = h_flex()
-                .gap(px(7.))
+            let accent = palette.accent;
+            let base = h_flex()
+                .gap(px(8.))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded(px(2.))
+                .border_1()
                 .child(ui::square(if on {
                     palette.signal(Signal::Done)
                 } else {
                     gpui_kit::transparent_black()
                 }))
-                .child(ui::caps(shows.name()).text_color(if on { palette.ink } else { palette.faint }))
-                .hover(move |face| face.text_color(ink));
+                .child(
+                    ui::caps(shows.name())
+                        .text_color(if on { palette.ink } else { palette.muted })
+                        .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
+                );
+            let face = if on {
+                base.border_color(palette.line).bg(accent)
+            } else {
+                base.border_color(gpui_kit::transparent_black())
+                    .hover(move |face| face.text_color(ink).bg(accent.opacity(0.6)))
+            };
             ui::button(
                 SharedString::from(format!("settings-{}", shows.id())),
                 format!("Show {}", shows.name()),
@@ -778,11 +798,12 @@ impl Connections {
         });
         v_flex()
             .flex_none()
-            .w(px(150.))
+            .w(px(168.))
             .h_full()
-            .px(px(20.))
-            .py(px(24.))
-            .gap(px(14.))
+            .bg(palette.surface)
+            .px(px(14.))
+            .py(px(20.))
+            .gap(px(4.))
             .border_r_1()
             .border_color(palette.line)
             .children(panels)
@@ -889,9 +910,10 @@ impl Connections {
             .gap(px(14.))
             .px(px(14.))
             .py(px(12.))
+            .rounded(px(2.))
             .border_1()
             .border_color(palette.line)
-            .bg(palette.background.opacity(0.85))
+            .bg(palette.surface)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 // A second click on the open profile closes its pane.
@@ -1324,8 +1346,12 @@ fn stat_column(
         .into_iter()
         .map(|(group, counts)| {
             v_flex()
-                .gap(px(3.))
-                .child(ui::caps(group).text_color(palette.faint))
+                .gap(px(4.))
+                .child(
+                    ui::caps(group)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .children(counts.into_iter().map(|(label, count)| {
                     div()
                         .id(SharedString::from(format!("{id}-{label}")))
@@ -1335,7 +1361,7 @@ fn stat_column(
                             h_flex()
                                 .justify_between()
                                 .gap(px(16.))
-                                .child(ui::serif(label).text_color(palette.muted))
+                                .child(ui::serif(label).text_color(palette.ink.opacity(0.9)))
                                 .child(ui::caps(count.to_string()).text_color(if count == 0 {
                                     palette.faint
                                 } else {
@@ -1346,8 +1372,13 @@ fn stat_column(
         })
         .collect();
     v_flex()
-        .w(px(240.))
-        .gap(px(10.))
+        .w(px(268.))
+        .p(px(16.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(palette.line)
+        .bg(palette.surface)
+        .gap(px(12.))
         .child(
             div()
                 .id(id)

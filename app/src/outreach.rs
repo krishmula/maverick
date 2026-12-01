@@ -838,7 +838,7 @@ impl OutreachView {
             (Some(_), _) => None,
             (None, Some(Some(why))) => Some(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(palette.signal(Signal::Failed))
                     .child(SharedString::from(format!(
                         "Could not read the people in this note: {why}"
@@ -846,7 +846,7 @@ impl OutreachView {
             ),
             (None, _) => Some(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(palette.signal(Signal::Model))
                     .child("reading the people in this note…"),
             ),
@@ -859,13 +859,17 @@ impl OutreachView {
                 .mb(px(12.))
                 .border_b_1()
                 .border_color(palette.line)
-                .child(ui::caps("scorer's outreach note").text_color(palette.muted))
+                .child(
+                    ui::caps("scorer's outreach note")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .children(people)
                 .children(note.iter().enumerate().map(|(ix, item)| {
                     div()
                         .text_size(px(12.))
                         .line_height(px(17.))
-                        .text_color(palette.faint)
+                        .text_color(palette.muted)
                         .child(ui::selectable(format!("scorer-outreach-{ix}"), item))
                 }))
                 .children(state)
@@ -1096,7 +1100,11 @@ impl OutreachView {
             .mb(px(12.))
             .border_b_1()
             .border_color(palette.line)
-            .child(ui::caps("outreach").text_color(palette.muted));
+            .child(
+                ui::caps("outreach")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.muted),
+            );
         let Some(check) = self.check(link) else {
             return section
                 .child(
@@ -1176,7 +1184,7 @@ impl OutreachView {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(palette.muted)
+                .text_color(palette.ink.opacity(0.9))
                 .child(SharedString::from(person_line(person))),
         );
         let profile = person.profile_url.clone();
@@ -1341,10 +1349,7 @@ impl OutreachView {
         )
         .on_click(cx.listener(|this, _, window, cx| this.run_now(true, window, cx)));
         let switches = PostsSection::ALL.into_iter().zip(counts).map(|(shows, n)| {
-            let ink = palette.ink;
-            let face = ui::caps(format!("{} {n}", shows.name()))
-                .text_color(if section == shows { palette.ink } else { palette.faint })
-                .hover(move |face| face.text_color(ink));
+            let face = ui::tab_face(format!("{} {n}", shows.name()), section == shows, palette);
             let mut name = shows.name().to_owned();
             name[..1].make_ascii_uppercase();
             ui::button(
@@ -1386,7 +1391,11 @@ impl OutreachView {
             .gap(px(12.))
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap_2()
+                    .items_center()
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(palette.line)
                     .children(switches)
                     .child(div().flex_1())
                     .children(self.working.is_none().then_some(run_now)),
@@ -1531,11 +1540,12 @@ impl OutreachView {
             .test_support()
             .role(gpui_kit::Role::Group)
             .aria_label(format!("{} · {about} · {state}", post.poster))
-            .gap(px(5.))
-            .p(px(12.))
+            .gap(px(6.))
+            .p(px(13.))
+            .rounded(px(2.))
             .border_1()
             .border_color(palette.line)
-            .bg(palette.background)
+            .bg(palette.surface)
             .child(
                 h_flex()
                     .gap(px(10.))
@@ -1549,7 +1559,7 @@ impl OutreachView {
                                 h_flex()
                                     .gap(px(6.))
                                     .child(ui::chip(signal, state, palette))
-                                    .child(ui::boxed(post.found_at.strftime("%b %-d").to_string(), palette.faint)),
+                                    .child(ui::boxed(post.found_at.strftime("%b %-d").to_string(), palette.muted)),
                             )
                             .child(ui::serif(post.poster.clone()).text_color(palette.ink))
                             .child(
@@ -1557,8 +1567,12 @@ impl OutreachView {
                                     .id(SharedString::from(format!("post-{at}-works-at")))
                                     .test_support()
                                     .aria_label(works_at.clone())
-                                    .text_size(px(11.))
-                                    .text_color(if works_there { palette.muted } else { palette.faint })
+                                    .text_size(px(12.))
+                                    .text_color(if works_there {
+                                        palette.ink.opacity(0.9)
+                                    } else {
+                                        palette.muted
+                                    })
                                     .truncate()
                                     .child(SharedString::from(works_at)),
                             )
@@ -1567,7 +1581,7 @@ impl OutreachView {
                                     .id(SharedString::from(format!("post-{at}-hiring-for")))
                                     .test_support()
                                     .aria_label(format!("hiring for {about}"))
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .text_color(palette.muted)
                                     .truncate()
                                     .child(SharedString::from(format!("hiring for {about}"))),
@@ -1577,8 +1591,8 @@ impl OutreachView {
             )
             .children(post.notes.clone().map(|notes| {
                 div()
-                    .text_size(px(11.))
-                    .text_color(palette.faint)
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
                     .child(SharedString::from(notes))
             }))
             .child(
@@ -1755,15 +1769,16 @@ impl OutreachView {
             .role(gpui_kit::Role::Group)
             .aria_label(format!("{} · {} · {}", draft.person, row.about, state))
             .relative()
-            .gap(px(7.))
-            .p(px(12.))
+            .gap(px(8.))
+            .p(px(13.))
+            .rounded(px(2.))
             .border_1()
             .border_color(if outlined {
                 palette.signal(Signal::Model)
             } else {
                 palette.line
             })
-            .bg(palette.background)
+            .bg(palette.surface)
             .children(
                 (draft.status == Outreach::Drafted)
                     .then(|| ui::brackets(palette.signal(Signal::Model)))
@@ -1783,12 +1798,12 @@ impl OutreachView {
                                 h_flex()
                                     .gap(px(6.))
                                     .child(ui::chip(signal, state, palette))
-                                    .child(ui::boxed(slot, palette.faint)),
+                                    .child(ui::boxed(slot, palette.muted)),
                             )
                             .child(ui::serif(draft.person.clone()).text_color(palette.ink))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .text_color(palette.muted)
                                     .truncate()
                                     .child(SharedString::from(row.about.clone())),

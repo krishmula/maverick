@@ -69,6 +69,10 @@ pub fn install(cx: &mut App) {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub background: Hsla,
+    /// Slightly lifted surface for cards, toolbars, and side rails.
+    pub surface: Hsla,
+    /// Highlighted surface for active tabs, selected items, and hover fills.
+    pub accent: Hsla,
     /// The faint grid behind everything.
     pub grid: Hsla,
     pub line: Hsla,
@@ -89,11 +93,13 @@ impl Palette {
         let dark = theme.mode.is_dark();
         Self {
             background: theme.background,
-            grid: theme.foreground.opacity(if dark { 0.035 } else { 0.04 }),
+            surface: theme.muted,
+            accent: theme.accent,
+            grid: theme.foreground.opacity(if dark { 0.03 } else { 0.035 }),
             line: theme.border,
             ink: theme.foreground,
             muted: theme.muted_foreground,
-            faint: rgb(if dark { 0x575551 } else { 0xA9A7A2 }).into(),
+            faint: rgb(if dark { 0x84817A } else { 0x6F6D68 }).into(),
             yours: theme.warning,
             on_yours: theme.warning_foreground,
             model: theme.info,
@@ -137,8 +143,9 @@ pub fn pacific_time(at: jiff::Timestamp) -> String {
 pub fn caps(text: impl AsRef<str>) -> Div {
     div()
         .font_family(MONO)
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(11.))
+        .line_height(px(15.))
         .child(SharedString::from(text.as_ref().to_uppercase()))
 }
 
@@ -146,15 +153,18 @@ pub fn caps(text: impl AsRef<str>) -> Div {
 pub fn boxed(text: impl AsRef<str>, color: Hsla) -> Div {
     caps(text)
         .flex_none()
-        .px(px(5.))
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(2.))
         .border_1()
-        .border_color(color.opacity(0.55))
+        .border_color(color.opacity(0.65))
         .text_color(color)
 }
 
-/// A boxed label in a signal's color.
+/// A boxed label in a signal's color, with a subtle tint so it reads clearly at a glance.
 pub fn chip(signal: Signal, text: impl AsRef<str>, palette: &Palette) -> Div {
-    boxed(text, palette.signal(signal))
+    let color = palette.signal(signal);
+    boxed(text, color).bg(color.opacity(0.09))
 }
 
 /// The square that marks one thing: a form field, a connection, a list entry.
@@ -186,7 +196,7 @@ pub fn score(score: Option<u8>, size: f32) -> Div {
 
 /// Labelled values, one per line. A value that is empty is left out. Values can be selected and copied.
 pub fn facts(facts: &[(&str, String)], palette: &Palette) -> Div {
-    v_flex().gap(px(7.)).children(
+    v_flex().gap(px(8.)).children(
         facts
             .iter()
             .filter(|(_, value)| !value.is_empty())
@@ -194,12 +204,12 @@ pub fn facts(facts: &[(&str, String)], palette: &Palette) -> Div {
                 h_flex()
                     .items_start()
                     .gap_3()
-                    .child(caps(label).w(px(72.)).pt(px(1.)).text_color(palette.faint))
+                    .child(caps(label).w(px(78.)).pt(px(1.)).text_color(palette.muted))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_color(palette.muted)
+                            .text_color(palette.ink)
                             .child(selectable(format!("fact-{label}"), value)),
                     )
             }),
@@ -282,7 +292,7 @@ pub fn primary_face(text: impl AsRef<str>, key: Option<&str>, palette: &Palette)
         .flex_none()
         .items_center()
         .gap_2()
-        .px(px(10.))
+        .px(px(11.))
         .py(px(5.))
         .rounded(px(2.))
         .bg(yours)
@@ -293,28 +303,60 @@ pub fn primary_face(text: impl AsRef<str>, key: Option<&str>, palette: &Palette)
             caps(key)
                 .px(px(4.))
                 .border_1()
-                .border_color(palette.on_yours.opacity(0.4))
+                .border_color(palette.on_yours.opacity(0.45))
         }))
 }
 
-/// The face of a quiet button: a boxed label that brightens under the pointer.
+/// The face of a quiet button: a boxed label on a subtle surface that brightens under the pointer.
 pub fn quiet_face(text: impl AsRef<str>, palette: &Palette) -> Div {
     let ink = palette.ink;
-    boxed(text, palette.muted)
-        .py(px(1.))
-        .hover(move |face| face.text_color(ink).border_color(ink.opacity(0.55)))
+    let accent = palette.accent;
+    caps(text)
+        .flex_none()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(palette.line)
+        .bg(palette.surface)
+        .text_color(palette.muted)
+        .hover(move |face| face.text_color(ink).border_color(ink.opacity(0.65)).bg(accent))
 }
 
-/// A list row. The selected row is framed by corner marks, not filled.
+/// The face of a section tab: boxed and filled when active, quiet and hoverable when not.
+pub fn tab_face(text: impl AsRef<str>, active: bool, palette: &Palette) -> Div {
+    let ink = palette.ink;
+    let accent = palette.accent;
+    let face = caps(text).flex_none().px(px(9.)).py(px(4.)).rounded(px(2.)).border_1();
+    if active {
+        face.font_weight(FontWeight::SEMIBOLD)
+            .border_color(palette.line)
+            .bg(accent)
+            .text_color(ink)
+    } else {
+        face.border_color(gpui_kit::transparent_black())
+            .text_color(palette.muted)
+            .hover(move |face| face.text_color(ink).bg(accent.opacity(0.6)))
+    }
+}
+
+/// A list row. Rows are separated by hairlines; the selected row lifts onto a surface framed by corner marks.
 pub fn row(id: impl Into<ElementId>, selected: bool, content: Div, palette: &Palette) -> ListItem {
-    ListItem::new(id).p(px(2.)).selected(selected).child(
-        div()
-            .relative()
-            .px(px(12.))
-            .py(px(5.))
-            .child(content)
-            .children(selected.then(|| brackets(palette.ink)).into_iter().flatten()),
-    )
+    let mut inner = div()
+        .relative()
+        .px(px(12.))
+        .py(px(7.))
+        .border_b_1()
+        .border_color(if selected {
+            gpui_kit::transparent_black()
+        } else {
+            palette.line.opacity(0.65)
+        })
+        .child(content);
+    if selected {
+        inner = inner.bg(palette.surface).children(brackets(palette.ink));
+    }
+    ListItem::new(id).px(px(2.)).py(px(1.)).selected(selected).child(inner)
 }
 
 /// Four corner marks that frame the selected row. The parent must be `relative`.
@@ -361,7 +403,7 @@ pub fn pane_divider<T: 'static>(
     };
     let direction = if trailing { -1. } else { 1. };
     let line = palette.line;
-    let ink = palette.muted;
+    let ink = palette.ink;
     div()
         .id(id)
         .test_support()
