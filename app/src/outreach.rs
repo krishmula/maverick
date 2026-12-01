@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use maverick_core::answers::Answers;
 use maverick_core::bridge::{Bridge, BrowserState};
 use maverick_core::jobs::{HiringPost, Outreach, Posting};
-use maverick_core::linkedin::{Person, Slot};
+use maverick_core::linkedin::{self, Person, PosterCheck, Slot};
 use maverick_core::outreach::{self, About, Added, Check, Draft, ScorerPeople, Verdict};
 use maverick_core::score::Profile;
 use maverick_core::store::Store;
@@ -106,6 +106,20 @@ pub fn post_state(status: Outreach) -> (Signal, &'static str) {
         Outreach::Replied => (Signal::Done, "replied"),
         Outreach::Skipped => (Signal::Failed, "rejected"),
     }
+}
+
+/// Where a hiring post's author works, read from their headline, and whether that is the hiring company.
+fn works_at(headline: Option<&String>, company: &str) -> (String, bool) {
+    let Some(headline) = headline.filter(|headline| !headline.trim().is_empty()) else {
+        return ("works at: not read yet".into(), false);
+    };
+    let employers = linkedin::headline_employers(headline);
+    if employers.is_empty() {
+        // No employer named, so the headline itself is the best clue, such as "Technical Recruiter".
+        return (format!("works at: none named · {headline}"), false);
+    }
+    let there = linkedin::poster_check(headline, company) == PosterCheck::WorksThere;
+    (format!("works at {}", employers.join(", ")), there)
 }
 
 /// Which hiring posts the Posts tab lists. A post with a draft in Maverick is where its draft is.
@@ -269,6 +283,8 @@ pub struct OutreachView {
     drafts: Vec<DraftRow>,
     /// The hiring posts that have no draft, newest first.
     found: Vec<HiringPost>,
+    /// The poster's headline on each hiring post Maverick has read, by post link.
+    headlines: HashMap<String, String>,
     section: PostsSection,
     /// The search box over every section, and what it asks for.
     search: Entity<InputState>,
@@ -335,6 +351,7 @@ impl OutreachView {
             scorer_reads: HashMap::new(),
             drafts: Vec::new(),
             found: Vec::new(),
+            headlines: HashMap::new(),
             section: PostsSection::Found,
             search,
             query: Search::default(),
@@ -414,6 +431,7 @@ impl OutreachView {
             .and_then(|path| Store::open(path).ok());
         if let Some(store) = store {
             (self.checks, self.drafts, self.found) = rows(&store);
+            self.headlines = store.poster_headlines().unwrap_or_default();
             self.scorer = store
                 .scorer_people()
                 .unwrap_or_default()
@@ -1273,7 +1291,10 @@ impl OutreachView {
         let found: Vec<&HiringPost> = self
             .found
             .iter()
-            .filter(|post| query.finds(&format!("{} {} {}", post.company, post.role, post.poster)))
+            .filter(|post| {
+                let works_at = self.headlines.get(&post.post_link).map_or("", String::as_str);
+                query.finds(&format!("{} {} {} {works_at}", post.company, post.role, post.poster))
+            })
             .collect();
         let count = |shows: PostsSection| {
             drafts
@@ -1436,6 +1457,7 @@ impl OutreachView {
     ) -> impl IntoElement + use<> {
         let (signal, state) = post_state(post.outreach);
         let about = format!("{} at {}", post.role, post.company);
+        let (works_at, works_there) = works_at(self.headlines.get(&post.post_link), &post.company);
         let link = post.post_link.clone();
         let key = RowKey::Post(link.clone());
         let draft = match self.row_states.get(&key) {
@@ -1532,10 +1554,23 @@ impl OutreachView {
                             .child(ui::serif(post.poster.clone()).text_color(palette.ink))
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("post-{at}-works-at")))
+                                    .test_support()
+                                    .aria_label(works_at.clone())
+                                    .text_size(px(11.))
+                                    .text_color(if works_there { palette.muted } else { palette.faint })
+                                    .truncate()
+                                    .child(SharedString::from(works_at)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("post-{at}-hiring-for")))
+                                    .test_support()
+                                    .aria_label(format!("hiring for {about}"))
                                     .text_size(px(11.))
                                     .text_color(palette.muted)
                                     .truncate()
-                                    .child(SharedString::from(about)),
+                                    .child(SharedString::from(format!("hiring for {about}"))),
                             ),
                     )
                     .child(ui::score(Some(post.score), 22.).text_color(palette.muted)),
@@ -2411,7 +2446,7 @@ mod tests {
                 "Fay Newer",
                 "2026-11-23T19:00:00Z",
                 Outreach::NotStarted,
-                "Poster check unclear",
+                "Added by you",
             ),
             post(
                 &format!("{update}:4/"),
@@ -2433,6 +2468,15 @@ mod tests {
         ] {
             assert!(store.add_hiring_post(&found).unwrap());
         }
+        let fay = maverick_core::linkedin::Post {
+            poster: "Fay Newer".into(),
+            poster_url: Some("https://www.linkedin.com/in/fay-newer/".into()),
+            headline: "Engineering Manager at Example Co | Hiring".into(),
+            degree: Some("2nd".into()),
+            text: "My team is hiring a backend engineer.".into(),
+            complete: true,
+        };
+        store.save_post_reading(&format!("{update}:3/"), &fay, at).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let background = runtime.handle().clone();
         let browser = cx.update(|cx| {
@@ -2499,10 +2543,17 @@ mod tests {
                 Some("Fay Newer · Backend Engineer at Example Co · no draft")
             );
             assert!(window.try_find("draft-post-0").is_some());
+            // The card names where the poster works apart from the company that is hiring.
+            assert_eq!(window.find("post-0-works-at").label(), Some("works at Example Co"));
+            assert_eq!(
+                window.find("post-0-hiring-for").label(),
+                Some("hiring for Backend Engineer at Example Co")
+            );
             assert_eq!(
                 window.find("post-1").label(),
                 Some("Hal Searched · Backend Engineer at Zeta Labs · no draft")
             );
+            assert_eq!(window.find("post-1-works-at").label(), Some("works at: not read yet"));
             assert!(window.try_find("draft-post-1").is_none());
             assert!(window.try_find("post-2").is_none());
 

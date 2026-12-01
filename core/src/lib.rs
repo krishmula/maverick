@@ -31,6 +31,7 @@ pub mod relay;
 pub mod rules;
 pub mod score;
 pub mod sheet;
+pub mod stats;
 pub mod store;
 pub mod text;
 pub mod ticktick;

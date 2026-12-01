@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::credentials::Password;
 use crate::google::{self, Client};
 use crate::jobs::{Posting, Stage};
-use crate::tracker::{self, APPLICATIONS, HIRING_POSTS, POSTINGS, Tracker};
+use crate::tracker::{self, APPLICATIONS, POSTINGS, Tracker};
 use crate::xlsx::{Cell, Row, Sheet};
 
 const SHEETS_API: &str = "https://sheets.googleapis.com/v4/spreadsheets";
@@ -113,9 +113,9 @@ impl Session {
         format!("{SHEETS_API}/{}{rest}", self.sheet.spreadsheet_id)
     }
 
-    /// Reads the three tabs.
+    /// Reads the applications and postings tabs.
     pub async fn read(&self) -> Result<Snapshot, String> {
-        let ranges: Vec<String> = [APPLICATIONS, POSTINGS, HIRING_POSTS]
+        let ranges: Vec<String> = [APPLICATIONS, POSTINGS]
             .iter()
             .map(|tab| format!("ranges={}", encoded(tab)))
             .collect();

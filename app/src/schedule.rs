@@ -1,6 +1,8 @@
 //! Runs the funnel every hour while the app is open: intake, then scoring.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -64,6 +66,26 @@ pub fn stored_lists(database: Option<&Path>) -> Lists {
     Lists { cells, board }
 }
 
+/// The quiet spells already told about, by source and newest posting, so each is told once a run.
+static TOLD: Mutex<BTreeSet<(String, Timestamp)>> = Mutex::new(BTreeSet::new());
+
+/// Posts a notice for each source that just went quiet.
+fn tell_quiet_sources(database: &Path) {
+    let quiet = Store::open(database).and_then(|store| store.quiet_sources(Timestamp::now()));
+    let Ok(quiet) = quiet else {
+        return;
+    };
+    let mut told = TOLD.lock().expect("no one panics while holding the told list");
+    for source in quiet {
+        if told.insert((source.source.clone(), source.last)) {
+            crate::notify::post(crate::notify::quiet_source(
+                &source.source,
+                &crate::ui::pacific_time(source.last),
+            ));
+        }
+    }
+}
+
 impl Funnel {
     /// One pass, on the tokio runtime, if it is daytime in Pacific time. `None` outside those hours.
     pub async fn pass(&self) -> Option<Refreshed> {
@@ -81,6 +103,7 @@ impl Funnel {
                 if let Some(notice) = crate::notify::apply_ready(pass.apply_ready()) {
                     crate::notify::post(notice);
                 }
+                tell_quiet_sources(&database);
                 let summary = pass.summary();
                 let lists = tokio::task::spawn_blocking(move || stored_lists(Some(&database)))
                     .await

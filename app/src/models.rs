@@ -22,6 +22,8 @@ pub struct Models {
     choices: Choices,
     model_inputs: HashMap<Job, Entity<InputState>>,
     problem: Option<String>,
+    /// Whether the providers that are not set up show, so the user can add a key.
+    adding: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,6 +66,7 @@ impl Models {
             choices: Choices::default(),
             model_inputs,
             problem: None,
+            adding: false,
             _subscriptions,
         }
     }
@@ -236,8 +239,28 @@ impl Render for Models {
                 )
                 .child(ui::caps("keys stay in the keychain").text_color(palette.faint)),
         );
-        for provider in Provider::ALL {
+        // Before any provider is ready, every one shows so the user can set one up.
+        let all = self.adding || ready == 0;
+        for provider in Provider::ALL
+            .into_iter()
+            .filter(|provider| all || self.usable(*provider))
+        {
             section = section.child(self.provider_row(provider, &palette, cx));
+        }
+        if !all {
+            section = section.child(
+                h_flex().justify_end().child(
+                    ui::button(
+                        "add-provider",
+                        "Add an API key",
+                        ui::quiet_face("+ add an API key", &palette),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.adding = true;
+                        cx.notify();
+                    })),
+                ),
+            );
         }
         section = section.child(div().h(px(8.)));
         for job in Job::ALL {
@@ -252,6 +275,11 @@ impl Render for Models {
 }
 
 impl Models {
+    /// Installed, keyed, or not looked at yet.
+    fn usable(&self, provider: Provider) -> bool {
+        !matches!(self.statuses.get(&provider), Some(Status::Missing(_)))
+    }
+
     fn provider_row(&self, provider: Provider, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let status = self.statuses.get(&provider);
         let (text, signal) = status_of(status);
@@ -344,9 +372,14 @@ impl Models {
 
     fn job_row(&self, job: Job, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let chosen = self.choices.for_job(job);
-        let chips = Provider::ALL.into_iter().enumerate().map(|(index, provider)| {
+        // A provider that is not set up is left out, unless the job still uses it.
+        let chips = Provider::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(_, provider)| chosen.provider == *provider || self.usable(*provider));
+        let chips = chips.map(|(index, provider)| {
             let on = chosen.provider == provider;
-            let usable = !matches!(self.statuses.get(&provider), Some(Status::Missing(_)));
+            let usable = self.usable(provider);
             let color = if on {
                 palette.ink
             } else if usable {
@@ -370,13 +403,14 @@ impl Models {
             .test_support()
             .role(gpui_kit::Role::Label)
             .aria_label(format!("{} uses {}", job.name(), chosen.label()))
-            .gap(px(6.))
             .py(px(6.))
+            .border_b_1()
+            .border_color(palette.line)
             .child(
                 h_flex()
                     .gap(px(10.))
-                    .child(ui::caps(job.name()).flex_1().text_color(palette.muted))
-                    .child(ui::caps("model").flex_none().text_color(palette.faint))
+                    .child(ui::caps(job.name()).w(px(110.)).flex_none().text_color(palette.muted))
+                    .child(h_flex().flex_1().min_w_0().gap(px(4.)).flex_wrap().children(chips))
                     .child(
                         div()
                             .w(px(180.))
@@ -384,7 +418,6 @@ impl Models {
                             .child(Input::new(&self.model_inputs[&job]).aria_label(format!("{} model", job.name()))),
                     ),
             )
-            .child(h_flex().w_full().gap(px(4.)).flex_wrap().children(chips))
     }
 }
 
@@ -451,8 +484,12 @@ mod tests {
                 window.find("job-Scoring").label(),
                 Some("Scoring uses Codex · gpt-5-codex")
             );
-            assert!(window.try_find("save-key-Anthropic").is_some());
             assert!(window.try_find("test-OpenAI").is_some());
+            // A provider that is not set up waits behind one button.
+            assert!(window.try_find("provider-Anthropic").is_none());
+            window.click("add-provider", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("save-key-Anthropic").is_some());
         })
         .unwrap();
     }

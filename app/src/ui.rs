@@ -125,6 +125,14 @@ pub enum Signal {
     Failed,
 }
 
+/// A time as the user reads it, in Pacific time, such as "Nov 29, 10:10 AM".
+pub fn pacific_time(at: jiff::Timestamp) -> String {
+    at.in_tz("America/Los_Angeles")
+        .expect("the time zone database has Pacific time")
+        .strftime("%b %-d, %-I:%M %p")
+        .to_string()
+}
+
 /// Small uppercase mono text, for labels and counts.
 pub fn caps(text: impl AsRef<str>) -> Div {
     div()

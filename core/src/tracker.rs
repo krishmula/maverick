@@ -1,7 +1,7 @@
 //! Reads the job tracker spreadsheet into funnel records.
 //!
-//! The tracker is a Google Sheet exported as `.xlsx`. It has three tabs:
-//! `Sheet1` (applications), `Found` (postings), and `Hiring Posts`.
+//! The tracker is a Google Sheet exported as `.xlsx`. Maverick reads two of its tabs:
+//! `Sheet1` (applications) and `Found` (postings). Hiring posts come from Maverick's own sweep.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,7 +10,7 @@ use std::io::{Read, Seek};
 use jiff::civil::{Date, DateTime, date};
 use jiff::{Timestamp, ToSpan as _};
 
-use crate::jobs::{Application, ApplicationStatus, HiringPost, Outreach, Posting, Stage};
+use crate::jobs::{Application, ApplicationStatus, Posting, Stage};
 use crate::xlsx::{self, Row, Sheet, XlsxError};
 
 /// The sheet writes times with no zone. They are Pacific time.
@@ -18,13 +18,11 @@ const SHEET_ZONE: &str = "America/Los_Angeles";
 
 pub const APPLICATIONS: &str = "Sheet1";
 pub const POSTINGS: &str = "Found";
-pub const HIRING_POSTS: &str = "Hiring Posts";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Tracker {
     pub postings: Vec<Posting>,
     pub applications: Vec<Application>,
-    pub hiring_posts: Vec<HiringPost>,
     /// Rows the import could not read. They are left out of the records above.
     pub unreadable: Vec<RowProblem>,
 }
@@ -83,26 +81,9 @@ pub fn read_sheets(sheets: &[Sheet]) -> Result<Tracker, TrackerError> {
         ],
     )?
     .records(&mut unreadable, posting);
-    let hiring_posts = Table::open(
-        sheets,
-        HIRING_POSTS,
-        &[
-            "Found at",
-            "Post link",
-            "Poster",
-            "Company",
-            "Role",
-            "Score",
-            "Variant",
-            "Outreach Status",
-            "Notes",
-        ],
-    )?
-    .records(&mut unreadable, hiring_post);
     Ok(Tracker {
         postings,
         applications,
-        hiring_posts,
         unreadable,
     })
 }
@@ -215,30 +196,6 @@ fn posting(record: &Record<'_>) -> Result<Posting, String> {
     })
 }
 
-fn hiring_post(record: &Record<'_>) -> Result<HiringPost, String> {
-    // The status can carry a detail after a dash, as in "Replied — referral in progress".
-    let (status, detail) = match record.required("Outreach Status")?.split_once(" — ") {
-        Some((status, detail)) => (status, Some(detail)),
-        None => (record.required("Outreach Status")?, None),
-    };
-    let notes = match (detail, record.text("Notes")) {
-        (Some(detail), Some(notes)) => Some(format!("[{detail}] {notes}")),
-        (Some(detail), None) => Some(format!("[{detail}]")),
-        (None, notes) => notes.map(str::to_owned),
-    };
-    Ok(HiringPost {
-        post_link: web_link(record.required("Post link")?)?,
-        role: record.required("Role")?.to_owned(),
-        found_at: pacific_time(record.required("Found at")?)?,
-        poster: record.required("Poster")?.to_owned(),
-        company: record.required("Company")?.to_owned(),
-        score: score(record.required("Score")?)?,
-        variant: record.required("Variant")?.to_owned(),
-        outreach: labeled(status, Outreach::parse)?,
-        notes,
-    })
-}
-
 /// Matches a label such as "Not started" against stored names such as `not_started`.
 fn labeled<T>(label: &str, parse: fn(&str) -> Option<T>) -> Result<T, String> {
     parse(&label.trim().to_lowercase().replace(' ', "_"))
@@ -286,16 +243,6 @@ fn in_sheet_zone(time: DateTime) -> Result<Timestamp, String> {
 
 fn serial_time(text: &str) -> Result<Timestamp, String> {
     in_sheet_zone(serial(text)?)
-}
-
-/// A time written as `2026-11-17 00:52 PT`.
-fn pacific_time(text: &str) -> Result<Timestamp, String> {
-    let written = text
-        .strip_suffix(" PT")
-        .ok_or_else(|| format!("{text:?} does not end in PT"))?;
-    let time =
-        DateTime::strptime("%Y-%m-%d %H:%M", written).map_err(|error| format!("{text:?} is not a time: {error}"))?;
-    in_sheet_zone(time)
 }
 
 /// The sheet holds most dates as numbers and a few as `MM/DD/YYYY` text.
