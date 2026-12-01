@@ -18,7 +18,6 @@ use gpui_kit::{
     px,
 };
 use jiff::Timestamp;
-use maverick_core::answers::Answers;
 use maverick_core::bridge::{Bridge, BrowserState};
 use maverick_core::jobs::{HiringPost, Outreach, Posting};
 use maverick_core::linkedin::{self, Person, PosterCheck, Slot};
@@ -621,11 +620,7 @@ impl OutreachView {
         };
         let typing = self.typing.clone();
         // The resume goes into a message or an InMail. Without it the draft is still typed.
-        let resume = self
-            .answers
-            .as_deref()
-            .and_then(|file| Answers::load(file).ok())
-            .map(|answers| answers.resume);
+        let resume = self.answers.as_deref().and_then(maverick_core::resumes::default_file);
         self.run_row(
             key,
             "typing in chrome…",
@@ -1033,11 +1028,7 @@ impl OutreachView {
         let profile = self.profile();
         let auto_apply = maverick_core::auto::is_on(&database);
         let typing = self.typing.clone();
-        let resume = self
-            .answers
-            .as_deref()
-            .and_then(|file| Answers::load(file).ok())
-            .map(|answers| answers.resume);
+        let resume = self.answers.as_deref().and_then(maverick_core::resumes::default_file);
         let doing = if sweep {
             "checking postings and sweeping hiring posts"
         } else {

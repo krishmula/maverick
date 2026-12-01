@@ -900,6 +900,19 @@ async fn applied_before(answers_file: &Path) -> Option<String> {
     tokio::task::spawn_blocking(read).await.ok().flatten()
 }
 
+/// The resume an application to `address` sends: the one the user picked, else the one for the
+/// posting's variant, else the default. `fallback` is the answers file's resume.
+async fn resume_for(answers_file: &Path, address: &str, fallback: PathBuf) -> Result<PathBuf, String> {
+    let database = answers_file.with_file_name("maverick.db");
+    if !database.is_file() {
+        return Ok(fallback);
+    }
+    let address = address.to_owned();
+    tokio::task::spawn_blocking(move || maverick_core::resumes::file_for(&database, &address, fallback))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 /// Records an application the system confirmed.
 async fn applied(database: Option<PathBuf>, title: String, address: String) -> Applied {
     let (role, link) = (title.clone(), address.clone());
@@ -1097,6 +1110,7 @@ async fn fill_form(
         .and_then(|system| system.posting_address(&source))
         .or_else(|| system.posting_address(on))
         .ok_or(not_fillable)?;
+    answers.resume = resume_for(&answers_file, &address, answers.resume).await?;
     let page = Page::attach(bridge.clone(), &tab)
         .await
         .map_err(|error| error.to_string())?;

@@ -13,6 +13,7 @@ mod outreach;
 mod pane_widths;
 mod queue;
 mod report;
+mod resumes;
 mod schedule;
 mod setup;
 mod tabs;
