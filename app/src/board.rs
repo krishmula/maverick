@@ -13,6 +13,7 @@ use crate::main_view::header;
 use crate::outreach::{OutreachView, draft_state, person_line, verdict_signal};
 use crate::queue::{Run, Step};
 use crate::report;
+use crate::resumes::Library;
 use crate::tabs::host_of;
 use crate::ui::{self, Palette, Signal};
 use crate::verdict::Verdict;
@@ -32,6 +33,7 @@ use maverick_core::jobs::{
 use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
 use maverick_core::platform::{Platform, address_of};
+use maverick_core::resumes::{self, Reason};
 use maverick_core::score::APPLY_READY;
 use maverick_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -665,6 +667,7 @@ pub struct Board {
     moved: usize,
     /// The address last copied, so its button can say so.
     copied: Option<String>,
+    resumes: Entity<Library>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -693,6 +696,7 @@ impl Board {
             failure_filter: None,
         };
         let list = cx.new(|cx| ListState::new(rows, window, cx));
+        let resumes = Library::shared(database.clone(), cx);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search: amazon, apple")
@@ -723,6 +727,7 @@ impl Board {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
             }),
+            cx.observe(&resumes, |_, _, cx| cx.notify()),
             // A check or a draft changes what the cards say about outreach.
             cx.observe(&outreach, |this, _, cx| {
                 this.list.update(cx, |_, cx| cx.notify());
@@ -733,6 +738,7 @@ impl Board {
             .as_ref()
             .and_then(|database| Some(database.parent()?.join("company-filter.json")));
         let mut board = Self {
+            resumes,
             filter: CompanyFilter::load(filter_file.as_deref()),
             search,
             filter_file,
@@ -1166,6 +1172,93 @@ impl Board {
                 .child(crate::activity::timeline(entries, None, palette))
                 .into_any_element()
         })
+    }
+
+    /// The resumes to pick from for the posting, with the one its application sends marked.
+    fn resume_section(&self, entry: &Entry, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let library = self.resumes.read(cx);
+        let resumes = library.resumes().to_vec();
+        let heading = ui::caps("resume")
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(palette.muted);
+        let section = v_flex()
+            .id("posting-resume")
+            .test_support()
+            .gap(px(8.))
+            .pb(px(14.))
+            .mb(px(14.))
+            .border_b_1()
+            .border_color(palette.line);
+        let Some(chosen) = resumes::pick(&resumes, library.picked(&entry.address), entry.variant.as_deref()) else {
+            let sent = library
+                .answers_resume()
+                .and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
+            let words = match sent {
+                Some(name) => format!("Sends {name}, from your answers file. Add more resumes in Settings."),
+                None => "Add your resumes in Settings to pick one here.".to_owned(),
+            };
+            return section
+                .child(heading)
+                .child(ui::serif(words).text_size(px(13.5)).text_color(palette.muted))
+                .into_any_element();
+        };
+        let (sent_id, reason) = (chosen.resume.id, chosen.reason);
+        let why = match reason {
+            Reason::Picked => "picked by you".to_owned(),
+            Reason::Variant => format!("for {}", entry.variant.clone().unwrap_or_default()),
+            Reason::Default => "default".to_owned(),
+        };
+        let chips = resumes.iter().enumerate().map(|(index, resume)| {
+            let sent = resume.id == sent_id;
+            let color = if resume.is_missing() {
+                palette.signal(Signal::Failed)
+            } else if sent {
+                palette.ink
+            } else {
+                palette.muted
+            };
+            let face = ui::boxed(&resume.name, color).py(px(3.));
+            let face = if sent {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                let accent = palette.accent;
+                face.hover(move |face| face.bg(accent))
+            };
+            // The picked resume, clicked again, goes back to the one Maverick would choose.
+            let (pick, name) = if sent && reason == Reason::Picked {
+                (None, format!("Stop picking {}", resume.name))
+            } else {
+                (Some(resume.id), format!("Send {}", resume.name))
+            };
+            let (address, link, resume_name) = (entry.address.clone(), entry.link.clone(), resume.name.clone());
+            ui::button(("resume-pick", index), name, face)
+                .tip(if pick.is_none() {
+                    "Let Maverick choose the resume again."
+                } else {
+                    "Send this resume with the application."
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(problem) = this.resumes.update(cx, |library, cx| library.pick(&address, pick, cx)) {
+                        this.problem = Some(problem);
+                        cx.notify();
+                        return;
+                    }
+                    let what = match pick {
+                        Some(_) => format!("Picked the resume {resume_name}"),
+                        None => "Let Maverick choose the resume".to_owned(),
+                    };
+                    this.log_decision(&link, &what, cx);
+                }))
+        });
+        section
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(heading)
+                    .child(ui::caps(why).text_color(palette.faint)),
+            )
+            .child(h_flex().gap(px(4.)).flex_wrap().children(chips))
+            .into_any_element()
     }
 
     /// Adds what the user did with the posting at `link` to the activity log.
@@ -1897,6 +1990,7 @@ impl Board {
                         Some(report) => report::sections(report, palette),
                         None => verdict_view(&entry, palette),
                     })
+                    .child(self.resume_section(&entry, palette, cx))
                     .children(scorer)
                     .child(outreach)
                     .children(self.activity_section(&entry.address, palette, cx))
@@ -2484,6 +2578,91 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_resume_picked_on_the_posting_is_the_one_its_application_sends(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let (postings, _) = sample();
+        let mut store = Store::open(&database).unwrap();
+        store.add_found(&postings).unwrap();
+        let file = |name: &str| {
+            let path = scratch.path().join(format!("{name}.pdf"));
+            std::fs::write(&path, b"%PDF").unwrap();
+            path
+        };
+        let (general, infra, agents) = (file("General"), file("Infra"), file("Agents"));
+        for path in [&general, &infra, &agents] {
+            store.add_resume(path).unwrap();
+        }
+        let infra_id = store.resumes().unwrap()[2].id;
+        store.toggle_resume_variant(infra_id, "Backend/Infra").unwrap();
+        drop(store);
+        let sent = || maverick_core::resumes::file_for(&database, READY_ASHBY, "/fallback.pdf".into()).unwrap();
+        // Ready is a Backend/Infra posting, so the resume marked for that goes with no pick.
+        assert_eq!(sent(), infra);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Err("none".into()),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        });
+        let (window, _board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(900.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let label = |cx: &mut TestAppContext, index: usize| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("resume-pick", index)).label().map(str::to_owned)
+            })
+            .unwrap()
+        };
+        // The default comes first, then the rest by name: General, Agents, Infra.
+        assert_eq!(label(cx, 1).as_deref(), Some("Send Agents"));
+        cx.update_window(window, |_, window, cx| window.click(("resume-pick", 1usize), cx))
+            .unwrap();
+        assert_eq!(sent(), agents);
+        assert_eq!(label(cx, 1).as_deref(), Some("Stop picking Agents"));
+
+        // Clicking the picked resume again lets Maverick choose.
+        cx.update_window(window, |_, window, cx| window.click(("resume-pick", 1usize), cx))
+            .unwrap();
+        assert_eq!(sent(), infra);
+
+        // A resume whose file is gone stops the application instead of sending another.
+        std::fs::remove_file(&infra).unwrap();
+        let stopped = maverick_core::resumes::file_for(&database, READY_ASHBY, "/fallback.pdf".into()).unwrap_err();
+        assert!(stopped.starts_with("The resume Infra is no longer at"), "{stopped}");
     }
 
     #[gpui_kit::test]

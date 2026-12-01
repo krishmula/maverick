@@ -7,7 +7,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use crate::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
@@ -243,6 +243,22 @@ const MIGRATIONS: &[&str] = &[
     WHERE outreach = 'not_started'
         AND NOT EXISTS (SELECT 1 FROM post_readings WHERE post_readings.post_link = hiring_posts.post_link);
 ",
+    "
+    CREATE TABLE resumes (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE,
+        variants TEXT NOT NULL,
+        is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
+        added_at TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX one_default_resume ON resumes (is_default) WHERE is_default = 1;
+
+    CREATE TABLE resume_picks (
+        address TEXT PRIMARY KEY,
+        resume_id INTEGER NOT NULL REFERENCES resumes (id) ON DELETE CASCADE
+    ) STRICT;
+",
 ];
 
 pub struct Store {
@@ -264,15 +280,26 @@ impl Store {
         let mut db = Connection::open(path)?;
         // The app and a funnel pass each open the store. A short wait lets one finish its write.
         db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        // The switch to WAL takes the database alone and skips the busy wait, so a new database
+        // that another opener holds is tried again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(error) = db.pragma_update(None, "journal_mode", "WAL") {
+            let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+            if !busy || std::time::Instant::now() > deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         db.pragma_update(None, "foreign_keys", true)?;
-        let applied: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // Two openers can race on a new schema version, so each one takes the write lock before
+        // it reads the version it has to bring up to date.
+        let step = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let applied: u32 = step.pragma_query_value(None, "user_version", |row| row.get(0))?;
         for (version, migration) in (1u32..).zip(MIGRATIONS).skip(applied as usize) {
-            let step = db.transaction()?;
             step.execute_batch(migration)?;
             step.pragma_update(None, "user_version", version)?;
-            step.commit()?;
         }
+        step.commit()?;
         Ok(Self { db })
     }
 
@@ -602,6 +629,21 @@ pub(crate) fn stored<T>(row: &Row<'_>, column: usize, parse: impl Fn(&str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openers_racing_on_a_new_database_each_get_the_whole_schema() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("maverick.db");
+        let openers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || Store::open(&path).map(|_| ()).map_err(|error| error.to_string()))
+            })
+            .collect();
+        for opener in openers {
+            assert_eq!(opener.join().unwrap(), Ok(()));
+        }
+    }
 
     #[test]
     fn a_failure_is_kept_until_it_is_cleared_and_a_new_one_replaces_it() {

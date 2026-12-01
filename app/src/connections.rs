@@ -1,5 +1,5 @@
-//! The Settings tab. Its Connections panel holds the user's Google profiles, TickTick, the models,
-//! Chrome and auto-apply; its Stats panel counts what happened today.
+//! The Settings tab. Its Connections panel holds the user's Google profiles, TickTick and Chrome;
+//! other panels hold the models, the resumes and auto-apply, and Stats counts what happened today.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,6 +25,7 @@ use tokio::runtime::Handle;
 use crate::browser::Browser;
 use crate::models::Models;
 use crate::pane_widths::Pane;
+use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
 
 const DETAIL_WIDTH: Pixels = px(400.);
@@ -44,17 +45,25 @@ pub enum Panel {
     /// Google, TickTick and Chrome.
     Connections,
     Models,
+    Resumes,
     AutoApply,
     Stats,
 }
 
 impl Panel {
-    const ALL: [Self; 4] = [Self::Connections, Self::Models, Self::AutoApply, Self::Stats];
+    const ALL: [Self; 5] = [
+        Self::Connections,
+        Self::Models,
+        Self::Resumes,
+        Self::AutoApply,
+        Self::Stats,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Connections => "connections",
             Self::Models => "models",
+            Self::Resumes => "resumes",
             Self::AutoApply => "auto-apply",
             Self::Stats => "stats",
         }
@@ -725,6 +734,9 @@ impl Render for Connections {
             Panel::Models => content("models-page")
                 .child(status)
                 .child(self.section(Section::Models, &palette, cx)),
+            Panel::Resumes => content("resumes-page")
+                .child(status)
+                .child(Library::shared(self.browser.read(cx).database(), cx)),
             Panel::AutoApply => content("auto-apply-page")
                 .child(status)
                 .child(self.auto_apply(&palette, cx)),

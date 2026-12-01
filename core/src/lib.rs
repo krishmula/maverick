@@ -28,6 +28,7 @@ pub mod page;
 pub mod platform;
 pub mod providers;
 pub mod relay;
+pub mod resumes;
 pub mod rules;
 pub mod score;
 pub mod sheet;
