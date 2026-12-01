@@ -55,8 +55,8 @@ enum Showing {
     Posts,
     /// What Maverick and the user did with each posting.
     Activity,
-    /// The Google profiles, TickTick, the model and Chrome.
-    Connections,
+    /// Connections to Google, TickTick, the models and Chrome, auto-apply, and today's stats.
+    Settings,
     /// The first-run guide.
     Setup,
 }
@@ -107,7 +107,7 @@ impl MainView {
         let setup = cx.new(|cx| Setup::new(connections.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&setup, window, |this, _, _: &Finished, window, cx| {
-                this.show(Showing::Connections, window, cx);
+                this.show(Showing::Settings, window, cx);
             }),
             cx.subscribe_in(&connections, window, |this, _, _: &OpenSetup, window, cx| {
                 this.show(Showing::Setup, window, cx);
@@ -207,7 +207,7 @@ impl MainView {
                 outreach.reload();
                 cx.notify();
             }),
-            Showing::Connections => self.connections.update(cx, |connections, cx| {
+            Showing::Settings => self.connections.update(cx, |connections, cx| {
                 connections.show_only(None, cx);
                 connections.refresh(window, cx);
             }),
@@ -342,11 +342,11 @@ impl MainView {
                     }))
                     .child(self.link(palette, cx))
                     .child(tab(
-                        "show-connections",
-                        "Connections".to_owned(),
-                        "connections",
+                        "show-settings",
+                        "Settings".to_owned(),
+                        "settings",
                         None,
-                        Showing::Connections,
+                        Showing::Settings,
                         cx,
                     )),
             )
@@ -853,7 +853,7 @@ impl Render for MainView {
                 div().flex_1().min_h_0().child(self.outreach.clone()).into_any_element()
             } else if self.showing == Showing::Activity {
                 div().flex_1().min_h_0().child(self.activity.clone()).into_any_element()
-            } else if self.showing == Showing::Connections {
+            } else if self.showing == Showing::Settings {
                 div()
                     .flex_1()
                     .min_h_0()

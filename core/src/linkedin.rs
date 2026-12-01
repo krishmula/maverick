@@ -197,15 +197,14 @@ pub enum PosterCheck {
     Unclear,
 }
 
-/// Reads the employers a headline names, as in "Engineer at Example" or "Recruiter @ Agency | ex-Other".
-pub fn poster_check(headline: &str, company: &str) -> PosterCheck {
-    let lowered = headline.to_lowercase();
-    let mut employers = Vec::new();
+/// The employers a headline names, as written, as in "Engineer at Example" or "Recruiter @ Agency | ex-Other".
+pub fn headline_employers(headline: &str) -> Vec<String> {
+    // ASCII lower case keeps every byte where it was, so a match indexes the headline as written.
+    let lowered = headline.to_ascii_lowercase();
+    let mut employers: Vec<String> = Vec::new();
     for marker in [" at ", "@"] {
-        let mut rest = lowered.as_str();
-        while let Some(at) = rest.find(marker) {
-            rest = &rest[at + marker.len()..];
-            let employer = rest
+        for (at, _) in lowered.match_indices(marker) {
+            let employer = headline[at + marker.len()..]
                 .split(['|', ',', '•', '·', '/', '(', ')', ';'])
                 .next()
                 .unwrap_or("")
@@ -213,11 +212,17 @@ pub fn poster_check(headline: &str, company: &str) -> PosterCheck {
                 .next()
                 .unwrap_or("")
                 .trim();
-            if !employer.is_empty() {
+            if !employer.is_empty() && !employers.iter().any(|seen| seen == employer) {
                 employers.push(employer.to_owned());
             }
         }
     }
+    employers
+}
+
+/// Whether the employers a headline names include `company`.
+pub fn poster_check(headline: &str, company: &str) -> PosterCheck {
+    let employers = headline_employers(headline);
     if employers.is_empty() {
         PosterCheck::Unclear
     } else if employers.iter().any(|employer| same_company(employer, company)) {
@@ -1617,6 +1622,11 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
             poster_check("Helping engineers find jobs", "Example"),
             PosterCheck::Unclear
         );
+        assert_eq!(
+            headline_employers("VP of Growth At ExergyIQ | Founder @ DevCuration · Recruiting @ DevCuration"),
+            ["ExergyIQ", "DevCuration"]
+        );
+        assert!(headline_employers("Social Media Manager").is_empty());
     }
 
     /// Made up, shaped like the real page on 2026-11-23: hashed classes, cards as list items,

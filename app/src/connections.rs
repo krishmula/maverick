@@ -1,4 +1,5 @@
-//! The Connections view: the user's Google profiles, TickTick, the model and Chrome, in one place.
+//! The Settings tab. Its Connections panel holds the user's Google profiles, TickTick, the models,
+//! Chrome and auto-apply; its Stats panel counts what happened today.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use maverick_core::calendar::{self, Calendar};
 use maverick_core::credentials::Password;
 use maverick_core::google::{self, Account, Client, MOST_ACCOUNTS};
 use maverick_core::platform::Platform;
+use maverick_core::stats::DayStats;
 use maverick_core::store::Store;
 use maverick_core::ticktick::{self, Project, Settings};
 use tokio::runtime::Handle;
@@ -34,6 +36,24 @@ pub enum Section {
     TickTick,
     Google,
     Chrome,
+}
+
+/// Which panel of Settings shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Panel {
+    Connections,
+    Stats,
+}
+
+impl Panel {
+    const ALL: [Self; 2] = [Self::Connections, Self::Stats];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connections => "connections",
+            Self::Stats => "stats",
+        }
+    }
 }
 
 /// Asks the window to open the first-run guide.
@@ -68,6 +88,8 @@ pub struct Connections {
     scope: Scope,
     /// The companies with postings scored 75 or more waiting, and how many each.
     scope_companies: Vec<(String, usize)>,
+    /// What happened today, or why it could not be read. `None` until read.
+    stats: Option<Result<DayStats, String>>,
     models: Entity<Models>,
     label: Entity<InputState>,
     token: Entity<InputState>,
@@ -75,6 +97,7 @@ pub struct Connections {
     client_secret: Entity<InputState>,
     /// Shows one section alone, for the first-run guide. `None` shows them all.
     only: Option<Section>,
+    panel: Panel,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,12 +137,14 @@ impl Connections {
             settings: Settings::current(),
             scope: Scope::default(),
             scope_companies: Vec::new(),
+            stats: None,
             models,
             label,
             token,
             client_id,
             client_secret,
             only: None,
+            panel: Panel::Connections,
             _subscriptions,
         }
     }
@@ -176,6 +201,7 @@ impl Connections {
         self.reload_accounts(window, cx);
         self.settings = Settings::current();
         self.reload_scope(cx);
+        self.reload_stats(cx);
         self.models.update(cx, |models, cx| models.refresh(window, cx));
         let client = self.background.spawn(Client::stored());
         let lists = self.background.spawn(async {
@@ -204,6 +230,35 @@ impl Connections {
     }
 
     /// Reads the auto-apply scope and the companies it can cover.
+    fn show_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.panel = panel;
+        if panel == Panel::Stats {
+            self.reload_stats(cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_stats(&mut self, cx: &mut Context<Self>) {
+        let Some(database) = self.browser.read(cx).database() else {
+            return;
+        };
+        let read = self.background.spawn(async move {
+            let today = maverick_core::outreach::pacific_day(jiff::Timestamp::now());
+            Store::open(&database)
+                .and_then(|store| store.day_stats(today))
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.map_err(|error| error.to_string()).and_then(|read| read);
+            this.update(cx, |this, cx| {
+                this.stats = Some(read);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn reload_scope(&mut self, cx: &mut Context<Self>) {
         let Some(database) = self.browser.read(cx).database() else {
             return;
@@ -540,6 +595,38 @@ impl Render for Connections {
         let palette = Palette::of(cx);
         let available = window.viewport_size().width - ui::DIVIDER_WIDTH;
         let detail_max = (available * 0.62).clamp(px(280.), px(700.));
+        // The first-run guide shows one section of Connections, so it never shows Stats or the switch.
+        let panel = if self.only.is_some() {
+            Panel::Connections
+        } else {
+            self.panel
+        };
+        let switch = self.only.is_none().then(|| {
+            h_flex().gap(px(14.)).children(Panel::ALL.map(|shows| {
+                let ink = palette.ink;
+                let face = ui::caps(shows.name())
+                    .text_color(if panel == shows { palette.ink } else { palette.faint })
+                    .hover(move |face| face.text_color(ink));
+                ui::button(
+                    SharedString::from(format!("settings-{}", shows.name())),
+                    format!("Show {}", shows.name()),
+                    face,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.show_panel(shows, cx)))
+            }))
+        });
+        if panel == Panel::Stats {
+            return v_flex()
+                .id("settings-stats")
+                .size_full()
+                .overflow_y_scroll()
+                .px(px(28.))
+                .py(px(20.))
+                .gap(px(22.))
+                .children(switch)
+                .child(self.stats_panel(&palette))
+                .into_any_element();
+        }
         let detail_width = Pane::ProfileDetail
             .width(cx)
             .unwrap_or(DETAIL_WIDTH)
@@ -568,7 +655,7 @@ impl Render for Connections {
                             .map(|problem| ui::serif(problem).text_color(palette.signal(Signal::Failed))),
                     )
                     .children(self.only.is_none().then(|| {
-                        h_flex().justify_end().child(
+                        h_flex().justify_between().children(switch).child(
                             ui::button(
                                 "run-setup",
                                 "Run setup again",
@@ -594,6 +681,7 @@ impl Render for Connections {
                 Some(Section::Google) => Some(self.detail(DETAIL_WIDTH, &palette, cx)),
                 _ => None,
             })
+            .into_any_element()
     }
 }
 
@@ -853,6 +941,75 @@ impl Connections {
     }
 
     /// The auto-apply switch. Without a data directory there is nothing to switch.
+    /// Today's counts: postings found by source and what became of them, and the same for hiring posts.
+    fn stats_panel(&self, palette: &Palette) -> Div {
+        let today = maverick_core::outreach::pacific_day(jiff::Timestamp::now());
+        let panel = v_flex().gap(px(10.)).child(heading(
+            "stats-heading",
+            format!("Stats · today, {}", today.strftime("%b %-d")),
+            palette.muted,
+        ));
+        let stats = match &self.stats {
+            None => return panel.child(ui::serif("Reading…").text_color(palette.faint)),
+            Some(Err(error)) => {
+                return panel.child(
+                    ui::serif(format!("Could not read today's counts: {error}"))
+                        .text_color(palette.signal(Signal::Failed)),
+                );
+            }
+            Some(Ok(stats)) => stats,
+        };
+        let sources: Vec<(String, u32)> = if stats.jobs_by_source.is_empty() {
+            vec![("none yet".into(), 0)]
+        } else {
+            stats.jobs_by_source.clone()
+        };
+        let jobs = stat_column(
+            "stats-jobs",
+            "jobs found",
+            stats.jobs_found(),
+            vec![
+                ("from", sources),
+                (
+                    "then",
+                    vec![
+                        ("approved".into(), stats.approved),
+                        ("skipped".into(), stats.skipped),
+                        ("applied".into(), stats.applied),
+                        ("errors".into(), stats.errors),
+                    ],
+                ),
+            ],
+            palette,
+        );
+        let posts = stat_column(
+            "stats-posts",
+            "posts found",
+            stats.posts_found,
+            vec![
+                (
+                    "now",
+                    vec![
+                        ("in found".into(), stats.posts_in_found),
+                        ("have a note".into(), stats.posts_with_note),
+                        ("poster elsewhere".into(), stats.posts_poster_elsewhere),
+                        ("skipped by rules".into(), stats.posts_skipped),
+                        ("rejected by you".into(), stats.posts_rejected_by_you),
+                    ],
+                ),
+                (
+                    "notes",
+                    vec![
+                        ("drafted".into(), stats.post_drafts),
+                        ("sent".into(), stats.post_notes_sent),
+                    ],
+                ),
+            ],
+            palette,
+        );
+        panel.child(h_flex().items_start().gap(px(40.)).flex_wrap().child(jobs).child(posts))
+    }
+
     fn auto_apply(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let database = self.browser.read(cx).database();
         let on = database.as_deref().is_some_and(maverick_core::auto::is_on);
@@ -1037,6 +1194,69 @@ impl Connections {
     }
 }
 
+/// One side of the stats panel: a total, then groups of labelled counts.
+fn stat_column(
+    id: &'static str,
+    title: &str,
+    total: u32,
+    groups: Vec<(&str, Vec<(String, u32)>)>,
+    palette: &Palette,
+) -> Div {
+    let lines: Vec<Div> = groups
+        .into_iter()
+        .map(|(group, counts)| {
+            v_flex()
+                .gap(px(3.))
+                .child(ui::caps(group).text_color(palette.faint))
+                .children(counts.into_iter().map(|(label, count)| {
+                    div()
+                        .id(SharedString::from(format!("{id}-{label}")))
+                        .test_support()
+                        .aria_label(format!("{label} {count}"))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap(px(16.))
+                                .child(ui::serif(label).text_color(palette.muted))
+                                .child(ui::caps(count.to_string()).text_color(if count == 0 {
+                                    palette.faint
+                                } else {
+                                    palette.ink
+                                })),
+                        )
+                }))
+        })
+        .collect();
+    v_flex()
+        .w(px(240.))
+        .gap(px(10.))
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(format!("{title} {total}"))
+                .child(
+                    h_flex()
+                        .items_end()
+                        .gap(px(10.))
+                        .child(dots(total, palette))
+                        .child(ui::caps(title).text_color(palette.muted)),
+                ),
+        )
+        .children(lines)
+}
+
+/// A count in the dot-matrix figures the scores use.
+fn dots(count: u32, palette: &Palette) -> Div {
+    div()
+        .font_family(ui::DOTS)
+        .font_weight(FontWeight::BLACK)
+        .text_size(px(26.))
+        .line_height(px(26.))
+        .text_color(palette.ink)
+        .child(SharedString::from(count.to_string()))
+}
+
 fn rule(palette: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(palette.line)
 }
@@ -1210,6 +1430,77 @@ mod tests {
                     .contains(&maverick_core::platform::Platform::OracleCloud)
             );
             assert!(!saved.platforms.contains(&maverick_core::platform::Platform::Workday));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_stats_panel_shows_todays_postings_by_source_and_hiring_posts(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                crate::browser::Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Ok("/x".into()),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Connections::new(browser, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, _| {
+                view.stats = Some(Ok(maverick_core::stats::DayStats {
+                    jobs_by_source: vec![("Notify.careers".into(), 12), ("Simplify".into(), 3)],
+                    approved: 2,
+                    posts_found: 9,
+                    posts_in_found: 4,
+                    posts_poster_elsewhere: 5,
+                    ..Default::default()
+                }));
+            });
+            window.render_frame(cx);
+            // Stats has its own panel, apart from the connections.
+            assert!(window.try_find("stats-jobs").is_none());
+            assert!(window.try_find("auto-apply-switch").is_some());
+            window.click("settings-stats", cx);
+            view.update(cx, |view, _| {
+                view.stats = Some(Ok(maverick_core::stats::DayStats {
+                    jobs_by_source: vec![("Notify.careers".into(), 12), ("Simplify".into(), 3)],
+                    approved: 2,
+                    posts_found: 9,
+                    posts_in_found: 4,
+                    posts_poster_elsewhere: 5,
+                    ..Default::default()
+                }));
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("auto-apply-switch").is_none());
+            assert_eq!(window.find("stats-jobs").label(), Some("jobs found 15"));
+            assert_eq!(
+                window.find("stats-jobs-Notify.careers").label(),
+                Some("Notify.careers 12")
+            );
+            assert_eq!(window.find("stats-jobs-Simplify").label(), Some("Simplify 3"));
+            assert_eq!(window.find("stats-jobs-approved").label(), Some("approved 2"));
+            assert_eq!(window.find("stats-posts").label(), Some("posts found 9"));
+            assert_eq!(window.find("stats-posts-in found").label(), Some("in found 4"));
+            assert_eq!(
+                window.find("stats-posts-poster elsewhere").label(),
+                Some("poster elsewhere 5")
+            );
         })
         .unwrap();
     }

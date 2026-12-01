@@ -44,7 +44,7 @@ After an app update, Maverick asks the extension to reload itself. Extension 0.2
 
 ## The window
 
-The bar at the top switches between the **jobs** tab, the **tabs** list, the **mav** view and the **posts** tab, and shows the link to Chrome. **connections** at the right end sets up Google, TickTick, the model and Chrome. The number next to **jobs** counts the postings that wait on a decision. The number next to **mav** counts the TickTick tasks that are overdue or due today. The number next to **posts** counts the hiring-post notes that wait on you. Click the link to measure the round trip again.
+The bar at the top switches between the **jobs** tab, the **tabs** list, the **mav** view and the **posts** tab, and shows the link to Chrome. **settings** at the right end sets up Google, TickTick, the model and Chrome, and shows today's stats. The number next to **jobs** counts the postings that wait on a decision. The number next to **mav** counts the TickTick tasks that are overdue or due today. The number next to **posts** counts the hiring-post notes that wait on you. Click the link to measure the round trip again.
 
 On the jobs tab and the tabs list, the band is under the bar. Each cell is one posting from your tracker, oldest at the left:
 
@@ -190,7 +190,7 @@ The job funnel keeps its records in a local SQLite database at `~/Library/Applic
 cargo run --release -p maverick -- import-tracker "/path/to/tracker.xlsx"
 ```
 
-The import reads three tabs: `Sheet1` (applications), `Found` (postings), and `Hiring Posts`. It updates records the database already holds, so you can repeat it after the sheet changes. It lists each row it cannot read and leaves that row out.
+The import reads two tabs: `Sheet1` (applications) and `Found` (postings). It leaves out the `Hiring Posts` tab, because hiring posts come from Maverick's own searches. It updates records the database already holds, so you can repeat it after the sheet changes. It lists each row it cannot read and leaves that row out.
 
 ## Check the rules against stored decisions
 
@@ -254,16 +254,18 @@ maverick mav "find me 2 hours tomorrow for take-home prep"
 
 ### First start
 
-The first time Maverick opens, a guide walks through four steps: choose a model, connect TickTick, connect Google, and connect Chrome. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** under **connections** opens it again. Each step shows the same controls as **connections**.
+The first time Maverick opens, a guide walks through four steps: choose a model, connect TickTick, connect Google, and connect Chrome. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** in **settings** opens it again. Each step shows the same controls as the **connections** panel of **settings**.
 
-### Connections
+### Settings
 
-**connections** in the bar shows everything Maverick is linked to:
+**settings** in the bar has two panels. **connections** shows everything Maverick is linked to, and the auto-apply switch:
 
 - **Google profiles.** Before the first account, paste the ID and secret of your Google OAuth client (a Desktop app client from the Google Cloud console; see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
 - **Models.** Which model providers can run, and which provider and model each job uses: Mav chat, form filling and scoring. See [Choose the models](#choose-the-models).
 - **Chrome.** Whether Chrome is connected.
+
+**stats** counts what happened today, in Pacific time. For jobs: the postings found, by source, and how many you approved or skipped, how many Maverick applied to, and how many went to Errors. For hiring posts: the posts found and where they are now (in Found, with a note, rejected because the poster works elsewhere, skipped by the sweep's rules, or rejected by you), and the notes to posters drafted and sent.
 
 ### Choose the models
 
@@ -291,7 +293,7 @@ maverick models use scoring codex [model]   # jobs: mav, forms, scoring
 
 ### Connect TickTick
 
-Maverick uses a personal API token. In TickTick on the web, open **Settings**, then **Account**, then **API Token**, and create one. Paste it under **connections**, or store it from the terminal:
+Maverick uses a personal API token. In TickTick on the web, open **Settings**, then **Account**, then **API Token**, and create one. Paste it in **settings**, or store it from the terminal:
 
 ```sh
 maverick ticktick token < file-with-the-token   # checks the token with TickTick, then stores it
@@ -303,7 +305,7 @@ The token is kept in the macOS Keychain under `dev.maverick.ticktick`.
 
 ### Connect your calendar
 
-Mav reads the calendars you chose in each Google profile under **connections** (see also [Connect Google accounts](#connect-google-accounts)). It adds blocks to the profile you name, or else to the one marked for new blocks. An account connected before that permission was added only allows reading: click **sign in again** on its profile.
+Mav reads the calendars you chose in each Google profile in **settings** (see also [Connect Google accounts](#connect-google-accounts)). It adds blocks to the profile you name, or else to the one marked for new blocks. An account connected before that permission was added only allows reading: click **sign in again** on its profile.
 
 Free time is counted between 8:00 and 22:00. Events marked free do not block time.
 
@@ -388,9 +390,9 @@ Every hour while the app is open, Maverick looks on LinkedIn for people at the c
 
 ## Answer hiring posts
 
-**posts** in the bar opens the posts tab. Every two hours while the app is open, Maverick runs five LinkedIn searches for posts about hiring software, backend and ML infrastructure engineers and new grads. It scrolls each result page up to three times and reads at most 40 new posts. It drafts a note to the poster for each post that fits, up to 10 a day. Each draft works the same way as a draft on the jobs tab: approve it, and Maverick types it, and you click Send. **check and sweep now** runs the people lookup and the post search at once.
+**posts** in the bar opens the posts tab. Every two hours while the app is open, Maverick runs ten LinkedIn searches for posts about hiring software, backend, ML infrastructure and agentic AI engineers and new grads. It scrolls each result page up to three times and reads at most 80 new posts. A post whose poster's headline does not name the hiring company goes to **rejected**, since a recruiter or job board posted it. It drafts a note to the poster for each other post that fits, up to 40 a day. Each draft works the same way as a draft on the jobs tab: approve it, and Maverick types it, and you click Send. **check and sweep now** runs the people lookup and the post search at once.
 
-Below the drafts, **found, no draft** lists the newest 100 hiring posts that were not skipped and have no draft, from Maverick's searches and from the tracker's `Hiring Posts` tab. Each one shows why it has no draft, and **open post** opens it in your browser.
+Below the drafts, **found, no draft** lists the newest 100 hiring posts that were not skipped and have no draft. Each card names where the poster works, from their headline, and the role and company they are hiring for. It also shows why the post has no draft, and **open post** opens it in your browser.
 
 **draft** on a found post writes a message to its author. Maverick opens the post in a background tab to read it and to find the author. A post that the tracker links to a search page has no **draft**, because Maverick cannot tell who posted it.
 

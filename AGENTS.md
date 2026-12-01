@@ -45,6 +45,10 @@ _Avoid_: waiting, queue (for the section)
 A hiring post or post draft the user took out of Found or Drafted for good. It sits in its own section and can be restored.
 _Avoid_: skipped (for hiring posts)
 
+**Settings**:
+The tab where the user connects Google, TickTick, the models and Chrome, turns auto-apply on, and sees today's stats. Its panels are Connections and Stats.
+_Avoid_: Connections tab
+
 **Auto-apply**:
-The switch in Connections that lets Maverick send LinkedIn drafts to the best two people at each approved posting, and send hiring-post drafts, without the user's review. Maverick never approves a posting itself.
+The switch in Settings that lets Maverick send LinkedIn drafts to the best two people at each approved posting, and send hiring-post drafts, without the user's review. Maverick never approves a posting itself.
 _Avoid_: auto-reach

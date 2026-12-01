@@ -230,6 +230,12 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX activity_by_address ON activity (address);
 ",
+    // The sweep once left posts whose author works elsewhere in Found. It now rejects them.
+    "
+    UPDATE hiring_posts SET outreach = 'skipped'
+    WHERE outreach = 'not_started'
+        AND (notes LIKE 'Poster check failed:%' OR notes LIKE 'Poster check unclear:%');
+",
 ];
 
 pub struct Store {
@@ -310,30 +316,6 @@ impl Store {
                     sent.applied_on.to_string(),
                     sent.status.as_str(),
                     sent.notes,
-                ])?;
-            }
-
-            let mut hiring_post = write.prepare(
-                "INSERT INTO hiring_posts (post_link, role, found_at, poster, company, score, variant, outreach, notes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT (post_link, role) DO UPDATE SET
-                     found_at = excluded.found_at, poster = excluded.poster, company = excluded.company,
-                     score = excluded.score, variant = excluded.variant, notes = excluded.notes,
-                     -- A sheet row saying not started never undoes what the user did in Maverick, such as a rejection.
-                     outreach = CASE WHEN excluded.outreach = 'not_started' THEN hiring_posts.outreach
-                                     ELSE excluded.outreach END",
-            )?;
-            for post in &tracker.hiring_posts {
-                hiring_post.execute(params![
-                    post.post_link,
-                    post.role,
-                    post.found_at.to_string(),
-                    post.poster,
-                    post.company,
-                    post.score,
-                    post.variant,
-                    post.outreach.as_str(),
-                    post.notes,
                 ])?;
             }
         }
@@ -719,6 +701,62 @@ mod tests {
             .db
             .execute("UPDATE hiring_posts SET outreach = 'typed'", [])
             .unwrap();
+    }
+
+    #[test]
+    fn found_posts_by_someone_at_another_company_move_to_rejected() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("maverick.db");
+        let before = MIGRATIONS.len() - 1;
+        {
+            let db = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..before] {
+                db.execute_batch(migration).unwrap();
+            }
+            db.pragma_update(None, "user_version", before as u32).unwrap();
+            for (n, outreach, notes) in [
+                (
+                    1,
+                    "not_started",
+                    "Poster check failed: the headline (Recruiter at Agency) names another employer",
+                ),
+                (
+                    2,
+                    "not_started",
+                    "Poster check unclear: the headline (Recruiter) names no employer; no draft",
+                ),
+                (
+                    3,
+                    "not_started",
+                    "Added by you; Poster check failed: the headline (Recruiter at Agency)",
+                ),
+                (
+                    4,
+                    "drafted",
+                    "Poster check failed: the headline (Recruiter at Agency) names another employer",
+                ),
+                (5, "not_started", "From the tracker"),
+            ] {
+                db.execute(
+                    "INSERT INTO hiring_posts (post_link, role, found_at, poster, company, score, variant, outreach, notes)
+                     VALUES (?1, 'Backend Engineer', '2026-11-20T17:00:00Z', 'Sam Poster', 'Example Co', 81,
+                         'Backend/Infra', ?2, ?3)",
+                    params![format!("https://example.test/post/{n}"), outreach, notes],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let states: Vec<String> = store
+            .db
+            .prepare("SELECT outreach FROM hiring_posts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // A post the user added or already drafted for stays where it was.
+        assert_eq!(states, ["skipped", "skipped", "not_started", "drafted", "not_started"]);
     }
 
     #[test]

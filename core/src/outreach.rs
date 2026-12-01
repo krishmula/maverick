@@ -48,6 +48,12 @@ pub const SEARCHES: &[&str] = &[
     "\"hiring for\" backend engineer",
     "\"hiring\" ML infrastructure engineer",
     "\"hiring\" \"software engineer\" \"new grad\"",
+    // Searches the tracker's earlier agent ran that turned up posts the ones above missed.
+    "\"hiring for\" software engineer backend infrastructure",
+    "\"looking for\" ML infrastructure engineer agentic AI",
+    "\"hiring for\" new grad software engineer",
+    "\"hiring\" agentic AI software engineer",
+    "\"hiring\" new grad software engineer 2027",
 ];
 
 stored_enum! {
@@ -459,6 +465,12 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The poster's headline on each hiring post Maverick has read, by post link.
+    pub fn poster_headlines(&self) -> Result<HashMap<String, String>, StoreError> {
+        let mut select = self.db.prepare("SELECT post_link, headline FROM post_readings")?;
+        select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
     }
 
     /// What the hiring post's page showed when Maverick last read it.
@@ -1338,7 +1350,9 @@ pub struct SweepRun {
     pub found: usize,
     pub read: usize,
     pub skipped: usize,
-    /// Posts worth a note that got none: the poster check failed, or the daily cap was spent.
+    /// Posts rejected because their author does not clearly work at the hiring company.
+    pub elsewhere: usize,
+    /// Posts worth a note that got none, such as when the daily cap was spent.
     pub flagged: usize,
     pub drafted: usize,
     pub pages_loaded: usize,
@@ -1348,8 +1362,9 @@ pub struct SweepRun {
 impl SweepRun {
     pub fn summary(&self) -> String {
         let mut line = format!(
-            "hiring posts: {} found, {} read, {} skipped, {} flagged, {} drafted ({} LinkedIn pages)",
-            self.found, self.read, self.skipped, self.flagged, self.drafted, self.pages_loaded
+            "hiring posts: {} found, {} read, {} skipped, {} posted from outside the company, {} flagged, \
+             {} drafted ({} LinkedIn pages)",
+            self.found, self.read, self.skipped, self.elsewhere, self.flagged, self.drafted, self.pages_loaded
         );
         if let Some(stopped) = &self.stopped {
             let _ = write!(line, "; LinkedIn stopped: {stopped}");
@@ -1424,13 +1439,16 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
             outreach: Outreach::NotStarted,
             notes: None,
         };
-        let draft = if let Some(reason) = post_skip(&reading) {
+        let skip = post_skip(&reading);
+        let draft = if let Some(reason) = &skip {
             run.skipped += 1;
             kept.outreach = Outreach::Skipped;
             kept.notes = Some(format!("Skipped - {reason}"));
             None
         } else if let Some(flag) = poster_flag(&post, &reading.company) {
-            run.flagged += 1;
+            // The Posts tab lists only posts by someone at the hiring company. The user can restore one.
+            run.elsewhere += 1;
+            kept.outreach = Outreach::Skipped;
             kept.notes = Some(flag);
             None
         } else if let Some(before) = messaged_with(database, post.poster_url.as_deref().unwrap_or_default(), None)? {
@@ -1484,8 +1502,9 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
         };
         let store = Store::open(database).map_err(said)?;
         store.add_hiring_post(&kept).map_err(said)?;
-        if kept.outreach != Outreach::Skipped {
-            // Kept so the user can ask for a draft later without another page load.
+        if skip.is_none() {
+            // Kept so the user can ask for a draft later without another page load, and so the
+            // Posts tab can show where the poster works.
             store
                 .save_post_reading(&kept.post_link, &post, kept.found_at)
                 .map_err(said)?;
@@ -1502,11 +1521,11 @@ fn poster_flag(post: &Post, company: &str) -> Option<String> {
     match linkedin::poster_check(&post.headline, company) {
         PosterCheck::WorksThere => None,
         PosterCheck::Elsewhere => Some(format!(
-            "Poster check failed: the headline ({}) names another employer than {company}; no draft",
+            "Poster check failed: the headline ({}) names another employer than {company}",
             post.headline
         )),
         PosterCheck::Unclear => Some(format!(
-            "Poster check unclear: the headline ({}) names no employer; no draft",
+            "Poster check unclear: the headline ({}) names no employer",
             post.headline
         )),
     }
@@ -2668,44 +2687,6 @@ mod tests {
         assert!(pasted_post_link("https://www.linkedin.com/search/results/content/?keywords=hiring").is_err());
         assert!(pasted_post_link("https://example.com/posts/1").is_err());
         assert!(pasted_post_link("").is_err());
-    }
-
-    #[test]
-    fn a_rejected_post_stays_rejected_when_the_sheet_still_says_not_started() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
-        let post = |outreach: Outreach| HiringPost {
-            post_link: "https://www.linkedin.com/posts/sam-poster_1/".into(),
-            role: "Backend Engineer".into(),
-            found_at: "2026-11-23T17:00:00Z".parse().unwrap(),
-            poster: "Sam Poster".into(),
-            company: "Example Co".into(),
-            score: 82,
-            variant: "Backend/Infra".into(),
-            outreach,
-            notes: None,
-        };
-        let sheet = |outreach: Outreach| crate::tracker::Tracker {
-            postings: Vec::new(),
-            applications: Vec::new(),
-            hiring_posts: vec![post(outreach)],
-            unreadable: Vec::new(),
-        };
-        let status = |store: &Store| store.hiring_posts().unwrap()[0].outreach;
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        store
-            .set_post_outreach(&post(Outreach::NotStarted).post_link, Outreach::Skipped)
-            .unwrap();
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        assert_eq!(status(&store), Outreach::Skipped);
-        // Taken back, it is found again; a note the sheet says went out moves it on.
-        store
-            .set_post_outreach(&post(Outreach::NotStarted).post_link, Outreach::NotStarted)
-            .unwrap();
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        assert_eq!(status(&store), Outreach::NotStarted);
-        store.save_tracker(&sheet(Outreach::Sent)).unwrap();
-        assert_eq!(status(&store), Outreach::Sent);
     }
 
     #[test]
