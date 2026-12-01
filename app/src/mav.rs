@@ -684,8 +684,10 @@ fn past_card(
         .gap(px(8.))
         .px(px(14.))
         .py(px(12.))
+        .rounded(px(2.))
         .border_1()
         .border_color(palette.line)
+        .bg(palette.surface)
         .child(
             div()
                 .id(("card", index))
@@ -715,14 +717,22 @@ impl Mav {
                 .to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%a %-d %b · %-I:%M %p")
                 .to_string();
+            let accent = palette.accent;
             let row = v_flex()
                 .id(("chat", chat.id as usize))
                 .test_support()
                 .role(gpui_kit::Role::Button)
                 .aria_label(chat.title.clone())
-                .px(px(8.))
-                .py(px(6.))
+                .px(px(9.))
+                .py(px(7.))
                 .gap(px(2.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(if open {
+                    palette.line
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .cursor_pointer()
                 .child(ui::serif(chat.title.clone()).text_size(px(13.5)).line_height(px(17.)))
                 .child(
@@ -733,23 +743,28 @@ impl Mav {
                             ui::button(
                                 ("delete-chat", gone as usize),
                                 "Delete this chat",
-                                ui::caps("delete").text_color(palette.faint),
+                                ui::caps("delete").text_color(palette.muted),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| this.delete_chat(gone, window, cx)))
                         })),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.open_chat(id, cx)));
-            if open { row.bg(palette.line.opacity(0.6)) } else { row }
+            if open {
+                row.bg(accent)
+            } else {
+                row.hover(move |row| row.bg(accent.opacity(0.5)))
+            }
         });
         v_flex()
             .id("chat-history")
             .flex_none()
             .w(width)
             .h_full()
+            .bg(palette.surface.opacity(0.6))
             .overflow_y_scroll()
             .px(px(12.))
             .py(px(16.))
-            .gap(px(2.))
+            .gap(px(3.))
             .child(
                 h_flex()
                     .justify_between()
@@ -777,7 +792,7 @@ impl Mav {
             .children(
                 self.items
                     .is_empty()
-                    .then(|| ui::serif(intro).text_color(palette.faint).max_w(px(520.))),
+                    .then(|| ui::serif(intro).text_color(palette.muted).max_w(px(520.))),
             )
             .children(
                 self.items
@@ -795,6 +810,7 @@ impl Mav {
                 .gap(px(12.))
                 .px(px(16.))
                 .py(px(12.))
+                .bg(palette.surface)
                 .border_t_1()
                 .border_color(palette.line)
                 .child(
@@ -802,7 +818,7 @@ impl Mav {
                         .flex_1()
                         .child(Input::new(&self.input).id("mav-input").aria_label("Message to Mav")),
                 )
-                .child(ui::caps("enter sends").text_color(palette.faint)),
+                .child(ui::caps("enter sends").text_color(palette.muted)),
         )
     }
 
@@ -811,8 +827,10 @@ impl Mav {
             Item::Said(Speaker::User, text) => v_flex().items_end().child(
                 ui::serif(text.clone())
                     .max_w(px(520.))
-                    .px(px(12.))
+                    .px(px(13.))
                     .py(px(9.))
+                    .rounded(px(2.))
+                    .bg(palette.surface)
                     .border_1()
                     .border_color(palette.line),
             ),
@@ -880,9 +898,10 @@ impl Mav {
             .gap(px(8.))
             .px(px(14.))
             .py(px(12.))
+            .rounded(px(2.))
             .border_1()
             .border_color(palette.line)
-            .bg(palette.background.opacity(0.85));
+            .bg(palette.surface);
         if matches!(card, Card::Proposed | Card::Failed(_)) {
             shown = shown.children(ui::brackets(model));
         }
@@ -1013,9 +1032,13 @@ impl Mav {
         let switch = |id: &'static str, word: &'static str, on: bool, cx: &mut Context<Self>| -> gpui_kit::AnyElement {
             let face = ui::caps(word)
                 .px(px(8.))
-                .py(px(1.))
-                .text_color(if on { palette.ink } else { palette.faint });
-            let face = if on { face.bg(palette.line) } else { face };
+                .py(px(2.))
+                .text_color(if on { palette.ink } else { palette.muted });
+            let face = if on {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                face
+            };
             ui::button(id, format!("Show one {word}"), face)
                 .on_click(cx.listener(move |this, _, _, cx| this.change_view(|view| view.week = word == "week", cx)))
                 .into_any_element()
@@ -1164,9 +1187,13 @@ impl Mav {
         let switch = |id: &'static str, word: &'static str, on: bool, cx: &mut Context<Self>| -> gpui_kit::AnyElement {
             let face = ui::caps(word)
                 .px(px(8.))
-                .py(px(1.))
-                .text_color(if on { palette.ink } else { palette.faint });
-            let face = if on { face.bg(palette.line) } else { face };
+                .py(px(2.))
+                .text_color(if on { palette.ink } else { palette.muted });
+            let face = if on {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                face
+            };
             ui::button(id, format!("Group tasks by {word}"), face)
                 .on_click(cx.listener(move |this, _, _, cx| this.change_view(|view| view.by_date = word == "date", cx)))
                 .into_any_element()
@@ -1317,7 +1344,7 @@ fn priority_tag(priority: Priority, palette: &Palette) -> Div {
         Priority::Low => ("low", palette.faint),
         Priority::None => ("none", palette.faint),
     };
-    ui::boxed(word, color).w(px(40.)).flex().justify_center()
+    ui::boxed(word, color).w(px(46.)).flex().justify_center()
 }
 
 fn heading(id: &'static str, text: String, color: gpui_kit::Hsla) -> impl IntoElement {

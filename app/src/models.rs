@@ -334,7 +334,7 @@ impl Models {
             }
         }
         let help = matches!(status, Some(Status::Missing(_)))
-            .then(|| ui::serif(provider.help()).text_size(px(12.5)).text_color(palette.faint));
+            .then(|| ui::serif(provider.help()).text_size(px(13.)).text_color(palette.muted));
         v_flex()
             .py(px(6.))
             .border_b_1()
@@ -388,11 +388,14 @@ impl Models {
                 palette.faint
             };
             let id = (SharedString::from(format!("pick-{job:?}")), index);
-            let mut chip = ui::button(
-                id,
-                format!("{} uses {}", job.name(), provider.name()),
-                ui::boxed(provider.name(), color),
-            );
+            let face = if on {
+                ui::boxed(provider.name(), color)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(palette.accent)
+            } else {
+                ui::boxed(provider.name(), color)
+            };
+            let mut chip = ui::button(id, format!("{} uses {}", job.name(), provider.name()), face);
             if !usable && !on {
                 chip = chip.tip(provider.help());
             }

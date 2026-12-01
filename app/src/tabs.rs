@@ -100,7 +100,11 @@ impl ListDelegate for TabList {
         let held = self.matches.get(ix.row)?;
         let palette = Palette::of(cx);
         let selected = self.selected == Some(ix);
-        let tone = if selected { palette.ink } else { palette.muted };
+        let tone = if selected {
+            palette.ink
+        } else {
+            palette.ink.opacity(0.88)
+        };
         let title = if held.tab.title.is_empty() {
             &held.tab.url
         } else {
@@ -146,7 +150,7 @@ impl ListDelegate for TabList {
                     .flex_1()
                     .min_w_0()
                     .child(ui::serif(title.clone()).truncate().text_color(tone))
-                    .child(ui::caps(host_of(&held.tab.url)).truncate().text_color(palette.faint)),
+                    .child(ui::caps(host_of(&held.tab.url)).truncate().text_color(palette.muted)),
             )
             .children(mark)
             .children(fill_button);

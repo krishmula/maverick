@@ -245,25 +245,31 @@ impl MainView {
                    count: Option<usize>,
                    showing: Showing,
                    cx: &mut Context<Self>| {
+            let active = showing_now == showing;
             let ink = palette.ink;
-            let face = h_flex()
-                .gap(px(5.))
-                .text_color(if showing_now == showing {
-                    palette.ink
-                } else {
-                    palette.faint
-                })
-                .hover(move |face| face.text_color(ink))
-                .child(word)
-                .children(count.map(|count| {
-                    div()
-                        .text_color(palette.faint)
-                        .child(SharedString::from(count.to_string()))
-                }));
+            let accent = palette.accent;
+            let base = h_flex().gap(px(6.)).px(px(9.)).py(px(4.)).rounded(px(2.)).border_1();
+            let face = if active {
+                base.font_weight(FontWeight::SEMIBOLD)
+                    .border_color(palette.line)
+                    .bg(accent)
+                    .text_color(ink)
+            } else {
+                base.border_color(gpui_kit::transparent_black())
+                    .text_color(palette.muted)
+                    .hover(move |face| face.text_color(ink).bg(accent.opacity(0.6)))
+            }
+            .child(word)
+            .children(count.map(|count| {
+                div()
+                    .text_color(if active { palette.ink } else { palette.faint })
+                    .child(SharedString::from(count.to_string()))
+            }));
             ui::button(id, name, face)
                 .on_click(cx.listener(move |this, _, window, cx| this.show(showing, window, cx)))
                 .into_any_element()
         };
+        let sep = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette.line);
         let tabs = match self.browser.read(cx).state() {
             BrowserState::Connected { tabs } => Some(tabs.len()),
             BrowserState::Disconnected => None,
@@ -273,7 +279,8 @@ impl MainView {
             .pr(px(14.))
             .child(
                 h_flex()
-                    .gap_5()
+                    .gap_4()
+                    .items_center()
                     .child(
                         h_flex().ml_1().gap(px(6.)).child(self.icon_picker(palette, cx)).child(
                             div()
@@ -284,9 +291,11 @@ impl MainView {
                                 .child("MAVERICK"),
                         ),
                     )
+                    .child(sep())
                     .child(
                         h_flex()
-                            .gap_4()
+                            .gap_1()
+                            .items_center()
                             .child({
                                 let pending = self.board.read(cx).pending(cx);
                                 tab(
@@ -322,7 +331,8 @@ impl MainView {
             )
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap_3()
+                    .items_center()
                     .min_w_0()
                     .children(self.funnel_status.clone().map(|status| {
                         let tip = SharedString::from(status.clone());
@@ -335,12 +345,13 @@ impl MainView {
                                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                             })
                             .text_xs()
-                            .text_color(palette.faint)
+                            .text_color(palette.muted)
                             .max_w(px(380.))
                             .truncate()
                             .child(status)
                     }))
                     .child(self.link(palette, cx))
+                    .child(sep())
                     .child(tab(
                         "show-settings",
                         "Settings".to_owned(),
@@ -479,6 +490,7 @@ impl MainView {
                 .gap(px(9.))
                 .px(px(14.))
                 .py(px(7.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::square(palette.signal(signal)).mt(px(6.)))
@@ -612,8 +624,8 @@ impl MainView {
                         .child(ui::serif(title.to_owned()).text_color(palette.ink))
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .line_height(px(15.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
                                 .text_color(palette.muted)
                                 .child(SharedString::from(why.to_owned())),
                         ),
@@ -783,7 +795,7 @@ pub(crate) fn header(tag: &str, title: &str, score: Option<Option<u8>>, palette:
                 .flex_1()
                 .min_w_0()
                 .gap(px(7.))
-                .child(h_flex().child(ui::boxed(tag, palette.faint).truncate()))
+                .child(h_flex().child(ui::boxed(tag, palette.muted).truncate()))
                 .child(
                     div()
                         .font_family(ui::SERIF)

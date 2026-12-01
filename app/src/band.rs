@@ -332,7 +332,7 @@ impl Scene {
             let title: String = mark.title.to_uppercase().chars().take(34).collect();
             self.label(
                 &title,
-                (beside.0, beside.1 + 16.0),
+                (beside.0, beside.1 + 18.0),
                 width,
                 Plate::Plain,
                 self.palette.muted,
@@ -394,13 +394,13 @@ impl Scene {
         };
         let line = window
             .text_system()
-            .shape_line(SharedString::from(text.to_owned()), px(9.5), &[run], None);
-        let (pad, tall) = (5.0, 14.0);
+            .shape_line(SharedString::from(text.to_owned()), px(10.5), &[run], None);
+        let (pad, tall) = (6.0, 16.0);
         let wide = f32::from(line.width) + 2.0 * pad;
         let x = x.min(right_edge - wide).max(0.0).round();
         let y = y.round();
         let plate_bounds = Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(wide), px(tall)));
-        window.paint_quad(fill(plate_bounds, self.palette.background));
+        window.paint_quad(fill(plate_bounds, self.palette.surface));
         if let Plate::Boxed(border) = plate {
             window.paint_quad(outline(plate_bounds, border, BorderStyle::Solid));
         }
