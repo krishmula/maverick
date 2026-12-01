@@ -258,14 +258,19 @@ The first time Maverick opens, a guide walks through four steps: choose a model,
 
 ### Settings
 
-**settings** in the bar has two panels. **connections** shows everything Maverick is linked to, and the auto-apply switch:
+**settings** in the bar lists four panels down its left side: **connections**, **models**, **auto-apply** and **stats**. **run setup again** sits below them.
+
+**connections** shows everything Maverick is linked to. Setup steps show only for something that is not connected yet. Click a profile to open its pane, and click it again or **close** to shut the pane:
 
 - **Google profiles.** Before the first account, paste the ID and secret of your Google OAuth client (a Desktop app client from the Google Cloud console; see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
-- **Models.** Which model providers can run, and which provider and model each job uses: Mav chat, form filling and scoring. See [Choose the models](#choose-the-models).
 - **Chrome.** Whether Chrome is connected.
 
-**stats** counts what happened today, in Pacific time. For jobs: the postings found, by source, and how many you approved or skipped, how many Maverick applied to, and how many went to Errors. For hiring posts: the posts found and where they are now (in Found, with a note, rejected because the poster works elsewhere, skipped by the sweep's rules, or rejected by you), and the notes to posters drafted and sent.
+**models** lists the providers that are ready and, for each job (Mav chat, form filling and scoring), the provider and model it uses. **+ add an API key** shows the providers that are not set up. See [Choose the models](#choose-the-models).
+
+**auto-apply** holds the auto-apply switch, the platforms it covers, and the companies it leaves out. It covers every company except the ones listed. Type in the search box to find a company with postings waiting, and click it to leave it out. Click a listed company to bring it back.
+
+**stats** counts what happened today, in Pacific time. For jobs: the postings found, by source, and how many you approved or skipped, how many Maverick applied to, and how many went to Errors. For hiring posts: the posts found and where they are now (in Found, with a note, rejected because the poster works elsewhere, skipped by the sweep's rules, or rejected by you), and the notes to posters drafted and sent. When a source sends no postings for longer than it usually goes (12 hours for Notify.careers, 48 for SWE List, 24 for the rest), **stats** says so at the top, and an hourly check posts a macOS notification once.
 
 ### Choose the models
 

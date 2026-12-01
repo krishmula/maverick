@@ -2,6 +2,7 @@
 //! posts found, rejected, drafted and sent.
 
 use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::params;
 
 use crate::store::{Store, StoreError};
@@ -41,6 +42,24 @@ impl DayStats {
     }
 }
 
+/// A source of postings that has sent none for longer than it usually goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuietSource {
+    pub source: String,
+    /// When its newest posting was found.
+    pub last: Timestamp,
+}
+
+/// How long a source may go without a posting before Maverick says it went quiet. Notify.careers
+/// sends many a day; the SWE List digest comes once a day and skips some.
+fn quiet_after(source: &str) -> SignedDuration {
+    match source {
+        "Notify.careers" => SignedDuration::from_hours(12),
+        "SWE List" => SignedDuration::from_hours(48),
+        _ => SignedDuration::from_hours(24),
+    }
+}
+
 /// The first instant of `day` in Pacific time, and of the day after.
 fn bounds(day: Date) -> (String, String) {
     let start = |day: Date| {
@@ -53,6 +72,23 @@ fn bounds(day: Date) -> (String, String) {
 }
 
 impl Store {
+    /// The sources whose newest posting is older than they usually go, as of `now`, quietest first.
+    pub fn quiet_sources(&self, now: Timestamp) -> Result<Vec<QuietSource>, StoreError> {
+        let newest: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT source, MAX(found_at) FROM postings GROUP BY source")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut quiet: Vec<QuietSource> = newest
+            .into_iter()
+            .filter_map(|(source, last)| Some((source, last.parse::<Timestamp>().ok()?)))
+            .filter(|(source, last)| now.duration_since(*last) > quiet_after(source))
+            .map(|(source, last)| QuietSource { source, last })
+            .collect();
+        quiet.sort_by_key(|source| source.last);
+        Ok(quiet)
+    }
+
     /// What happened on the Pacific day `day`.
     pub fn day_stats(&self, day: Date) -> Result<DayStats, StoreError> {
         let (from, to) = bounds(day);
@@ -192,5 +228,35 @@ mod tests {
             }
         );
         assert_eq!(stats.jobs_found(), 3);
+    }
+
+    #[test]
+    fn a_source_is_quiet_once_its_newest_posting_is_older_than_it_usually_goes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        for (n, source, found_at) in [
+            (1, "Notify.careers", "2026-11-29T18:10:18Z"),
+            (2, "Notify.careers", "2026-11-28T18:00:00Z"),
+            (3, "SWE List", "2026-11-28T21:11:12Z"),
+            (4, "Simplify", "2026-11-30T02:18:00.5Z"),
+        ] {
+            store
+                .db
+                .execute(
+                    "INSERT INTO postings (link, found_at, source, company, title, stage)
+                     VALUES (?1, ?2, ?3, 'Example Co', 'Engineer', 'found')",
+                    params![format!("https://jobs.example.com/{n}"), found_at, source],
+                )
+                .unwrap();
+        }
+        let now: Timestamp = "2026-11-30T20:00:00Z".parse().unwrap();
+        // Notify.careers went 26 hours, past its 12; SWE List 47, short of its 48; Simplify 18, short of 24.
+        assert_eq!(
+            store.quiet_sources(now).unwrap(),
+            [QuietSource {
+                source: "Notify.careers".into(),
+                last: "2026-11-29T18:10:18Z".parse().unwrap()
+            }]
+        );
     }
 }
