@@ -6,10 +6,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px,
+    App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 use maverick_core::answers::{Address, Answers, LegalName, Pay, Rule, School, Work};
 
@@ -271,9 +270,8 @@ impl AnswersEditor {
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("ada@example.com"));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+1 555 0100"));
         let location = cx.new(|cx| InputState::new(window, cx).placeholder("San Francisco, CA"));
-        let target = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Backend Engineer, Distributed Systems, Infrastructure")
-        });
+        let target = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Backend Engineer, Distributed Systems, Infrastructure"));
         let street = cx.new(|cx| InputState::new(window, cx).placeholder("123 Main St"));
         let city = cx.new(|cx| InputState::new(window, cx).placeholder("San Francisco"));
         let region = cx.new(|cx| InputState::new(window, cx).placeholder("California"));
@@ -312,13 +310,11 @@ impl AnswersEditor {
             &country,
             &pay_fallback,
         ] {
-            _subscriptions.push(
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.save(cx);
-                    }
-                }),
-            );
+            _subscriptions.push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save(cx);
+                }
+            }));
         }
 
         let mut editor = Self {
@@ -545,11 +541,7 @@ impl AnswersEditor {
 
         self.answers.standing.pay_without_a_range = pay_without_a_range;
         self.answers.work = self.work_rows.iter().filter_map(|row| row.to_work(cx)).collect();
-        self.answers.education = self
-            .school_rows
-            .iter()
-            .filter_map(|row| row.to_school(cx))
-            .collect();
+        self.answers.education = self.school_rows.iter().filter_map(|row| row.to_school(cx)).collect();
         self.answers.facts = parse_lines(self.facts.read(cx).value().as_ref());
         self.answers.background = parse_lines(self.background.read(cx).value().as_ref());
         self.answers.disclosures = parse_lines(self.disclosures.read(cx).value().as_ref());
@@ -792,13 +784,7 @@ impl AnswersEditor {
             .child(self.field_row("email", "answers-email", "Email", &self.email, palette))
             .child(self.field_row("phone", "answers-phone", "Phone", &self.phone, palette))
             .child(self.field_row("location", "answers-location", "Location", &self.location, palette))
-            .child(self.field_row(
-                "target roles",
-                "answers-target",
-                "Target roles",
-                &self.target,
-                palette,
-            ))
+            .child(self.field_row("target roles", "answers-target", "Target roles", &self.target, palette))
     }
 
     fn files_section(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1617,14 +1603,8 @@ mod tests {
                 not: vec!["github".into()],
                 answer: "https://linkedin.example/ada".into(),
             }],
-            facts: vec![
-                "Authorized to work in the US.".into(),
-                "No sponsorship needed.".into(),
-            ],
-            background: vec![
-                "Led storage engine rewrite.".into(),
-                "Mentored 4 engineers.".into(),
-            ],
+            facts: vec!["Authorized to work in the US.".into(), "No sponsorship needed.".into()],
+            background: vec!["Led storage engine rewrite.".into(), "Mentored 4 engineers.".into()],
             disclosures: vec!["Prefer not to disclose.".into()],
             target: vec!["Backend Engineer".into(), "ML Infra".into()],
             standing: Standing {

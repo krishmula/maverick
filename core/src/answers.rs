@@ -355,8 +355,7 @@ impl Answers {
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
         if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder)
-                .map_err(|error| format!("could not create {}: {error}", folder.display()))?;
+            fs::create_dir_all(folder).map_err(|error| format!("could not create {}: {error}", folder.display()))?;
         }
         let text = serde_json::to_string_pretty(self).expect("answers always serialize");
         fs::write(file, text + "\n").map_err(|error| format!("could not write {}: {error}", file.display()))

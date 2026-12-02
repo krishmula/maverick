@@ -593,7 +593,12 @@ mod tests {
         let choices_file = dir.path().join("models.json");
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.apply_status(Provider::ClaudeCode, Status::Missing("not installed".into()), window, cx);
+                view.apply_status(
+                    Provider::ClaudeCode,
+                    Status::Missing("not installed".into()),
+                    window,
+                    cx,
+                );
                 assert!(!view.all_jobs_ready());
 
                 view.apply_status(Provider::OpenAi, Status::Ready("answered a test".into()), window, cx);
@@ -603,12 +608,18 @@ mod tests {
                 }
             });
             window.render_frame(cx);
-            assert_eq!(window.find("job-Mav").label(), Some("Mav chat uses OpenAI · gpt-5-mini"));
+            assert_eq!(
+                window.find("job-Mav").label(),
+                Some("Mav chat uses OpenAI · gpt-5-mini")
+            );
             assert_eq!(
                 window.find("job-Forms").label(),
                 Some("Form filling uses OpenAI · gpt-5-mini")
             );
-            assert_eq!(window.find("job-Scoring").label(), Some("Scoring uses OpenAI · gpt-5-mini"));
+            assert_eq!(
+                window.find("job-Scoring").label(),
+                Some("Scoring uses OpenAI · gpt-5-mini")
+            );
         })
         .unwrap();
 
@@ -630,7 +641,12 @@ mod tests {
                     assert_eq!(view.choices.for_job(job).provider, Provider::ClaudeCode);
                 }
 
-                view.apply_status(Provider::ClaudeCode, Status::Missing("not installed".into()), window, cx);
+                view.apply_status(
+                    Provider::ClaudeCode,
+                    Status::Missing("not installed".into()),
+                    window,
+                    cx,
+                );
                 assert!(view.all_jobs_ready());
                 for job in Job::ALL {
                     assert_eq!(view.choices.for_job(job).provider, Provider::Codex);

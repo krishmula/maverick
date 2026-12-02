@@ -89,7 +89,10 @@ pub fn install_for_browsers(extension_dir: &Path, browser_dirs: &[PathBuf], rela
     }
     let host = serde_json::to_vec_pretty(&native_host_manifest(relay)).expect("the host manifest is plain JSON");
     for dir in existing {
-        write_if_changed(&dir.join("NativeMessagingHosts").join(format!("{NATIVE_HOST}.json")), &host)?;
+        write_if_changed(
+            &dir.join("NativeMessagingHosts").join(format!("{NATIVE_HOST}.json")),
+            &host,
+        )?;
     }
     Ok(())
 }
