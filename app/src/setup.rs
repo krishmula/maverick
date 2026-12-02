@@ -11,7 +11,7 @@ use crate::connections::{Connections, Section};
 use crate::ui::{self, Palette, Signal};
 
 /// The steps, in order, with what each one is for.
-const STEPS: [(Section, &str, &str, bool); 4] = [
+const STEPS: [(Section, &str, &str, bool); 5] = [
     (
         Section::Models,
         "Choose a model",
@@ -37,6 +37,13 @@ const STEPS: [(Section, &str, &str, bool); 4] = [
         "Connect Chrome",
         "Maverick opens job applications and fills their forms in your Chrome, through its extension. You click \
          submit.",
+        false,
+    ),
+    (
+        Section::Answers,
+        "Add your details",
+        "Maverick uses your contact info, target roles and resume to score postings and fill application forms. \
+         Skip this if you only want Mav for planning.",
         false,
     ),
 ];

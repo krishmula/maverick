@@ -7,63 +7,67 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The standard answers file. It holds personal details, so it lives outside the repository.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Answers {
     /// The name the user goes by, such as `Ada Example`.
+    #[serde(default)]
     pub name: String,
     /// The name on the user's papers, when it differs from `name`. A question that asks for the
     /// legal name takes it from here.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legal_name: Option<LegalName>,
+    #[serde(default)]
     pub email: String,
+    #[serde(default)]
     pub phone: String,
+    #[serde(default)]
     pub resume: PathBuf,
     /// The user's school transcript. A form that asks for a transcript file takes this one.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<PathBuf>,
     /// As the user would type it into a location search, such as `Springfield, Illinois`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// Where the user gets mail. A form that asks for the address in parts takes them from here.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
     /// The jobs the user has held, the newest first. A form that asks for each job on its own
     /// takes them from here, in this order.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<Work>,
     /// The schools the user went to, the newest first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub education: Vec<School>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     /// Facts about the user, one per entry. A model answers from these what the rules do not cover.
     /// With no facts, no model is asked.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<String>,
     /// The user's resume as text, one line per entry. A model drafts answers to essay questions
     /// from it. With no background, essay questions are left for the user.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<String>,
     /// What the user chooses to tell an employer about gender, ethnicity, veteran status and
     /// disability, one statement per entry. A form's voluntary questions are answered from these
     /// and from the facts. With no entry, those questions are left for the user.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disclosures: Vec<String>,
     /// The jobs the user is looking for, one statement per entry, such as levels and kinds of work.
     /// Scoring judges each posting against these and the background.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target: Vec<String>,
     /// The answers the user gave once for every form.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Standing::is_default")]
     pub standing: Standing,
 }
 
 /// The name on the user's papers.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LegalName {
     pub first: String,
@@ -71,7 +75,7 @@ pub struct LegalName {
 }
 
 /// Answers the user gave once for every form, to questions whose wording differs on each form.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Standing {
     /// True when the user agrees to every form's terms, privacy notice and statement that the
@@ -79,15 +83,21 @@ pub struct Standing {
     #[serde(default)]
     pub agrees_to_terms: bool,
     /// How a question about expected pay is answered. With none, it is left for the user.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
     /// The yearly pay a required question gets when the posting states no range. An optional
     /// question stays empty. With none, the question is left for the user.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay_without_a_range: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+impl Standing {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Pay {
     /// The middle of the pay range the posting states. A posting without a range gets no answer.
@@ -95,7 +105,7 @@ pub enum Pay {
 }
 
 /// A postal address in the parts forms ask for.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Address {
     pub street: String,
@@ -108,7 +118,7 @@ pub struct Address {
 }
 
 /// One job the user has held.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Work {
     pub title: String,
@@ -117,14 +127,14 @@ pub struct Work {
     /// The first month, as `YYYY-MM`.
     pub from: String,
     /// The last month, as `YYYY-MM`. Left out for the job the user holds now.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
 
 /// One school the user went to.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct School {
     pub school: String,
@@ -132,11 +142,11 @@ pub struct School {
     pub degree: String,
     pub field: String,
     /// The first and the last year, as `YYYY`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<String>,
 }
 
@@ -145,11 +155,11 @@ pub struct School {
 ///
 /// A yes or no question takes `yes` or `no`. A date takes `YYYY-MM-DD`.
 /// A question with options takes the text of one option.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub any: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<String>,
     pub answer: String,
 }
@@ -331,6 +341,25 @@ impl Answers {
     pub fn load(file: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(file).map_err(|error| format!("could not read {}: {error}", file.display()))?;
         serde_json::from_str(&text).map_err(|error| format!("{} is not a valid answers file: {error}", file.display()))
+    }
+
+    pub fn load_optional(file: &Path) -> Result<Option<Self>, String> {
+        match fs::read_to_string(file) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| format!("{} is not a valid answers file: {error}", file.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("could not read {}: {error}", file.display())),
+        }
+    }
+
+    pub fn save(&self, file: &Path) -> Result<(), String> {
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)
+                .map_err(|error| format!("could not create {}: {error}", folder.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).expect("answers always serialize");
+        fs::write(file, text + "\n").map_err(|error| format!("could not write {}: {error}", file.display()))
     }
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
@@ -1197,5 +1226,29 @@ mod tests {
     fn a_misspelled_key_in_the_file_is_an_error() {
         let file = r#"{ "name": "A", "email": "a@example.com", "phone": "1", "resume": "/r.pdf", "rule": [] }"#;
         assert!(serde_json::from_str::<Answers>(file).is_err());
+    }
+
+    #[test]
+    fn load_optional_returns_none_for_missing_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("answers.json");
+        assert_eq!(Answers::load_optional(&missing), Ok(None));
+    }
+
+    #[test]
+    fn save_and_load_round_trip_and_partial_json_loads() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("nested").join("answers.json");
+
+        let partial: Answers = serde_json::from_str(r#"{ "name": "Ada", "email": "ada@example.com" }"#).unwrap();
+        assert_eq!(partial.name, "Ada");
+        assert_eq!(partial.email, "ada@example.com");
+        assert_eq!(partial.phone, "");
+        assert_eq!(partial.resume, PathBuf::new());
+
+        let saved = answers();
+        saved.save(&file).unwrap();
+        assert_eq!(Answers::load(&file), Ok(saved.clone()));
+        assert_eq!(Answers::load_optional(&file), Ok(Some(saved)));
     }
 }

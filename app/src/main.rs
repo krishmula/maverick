@@ -1,4 +1,5 @@
 mod activity;
+mod answers;
 mod band;
 mod board;
 mod browser;
@@ -190,10 +191,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut view = MainView::new(browser, lists, icon_file, !setup::done(), window, cx);
-                    if let Some(funnel) = funnel {
-                        view.run_funnel(funnel, window, cx);
-                        view.run_outreach(window, cx);
-                    }
+                    view.start_background(funnel, window, cx);
                     view
                 })
             })

@@ -49,32 +49,71 @@ pub fn native_host_manifest(relay: &Path) -> Value {
     })
 }
 
-/// Returns the folder to load into Chrome as an unpacked extension.
+const MACOS_BROWSER_DIRS: &[&str] = &[
+    "Google/Chrome",
+    "Google/Chrome Canary",
+    "Arc/User Data",
+    "BraveSoftware/Brave-Browser",
+    "Vivaldi",
+    "Microsoft Edge",
+    "Chromium",
+];
+
+const LINUX_BROWSER_DIRS: &[&str] = &[
+    "google-chrome",
+    "google-chrome-unstable",
+    "BraveSoftware/Brave-Browser",
+    "vivaldi",
+    "microsoft-edge",
+    "chromium",
+];
+
+/// Returns the folder to load into Chrome or another Chromium browser as an unpacked extension.
 /// Safe to run on every start: it rewrites a file only when its content changed.
 pub fn install(relay: &Path) -> Result<PathBuf, String> {
     let extension_dir = crate::data_dir()
         .ok_or("This system has no application data directory.")?
         .join("extension");
-    let chrome = chrome_dir()
-        .filter(|dir| dir.is_dir())
-        .ok_or("Google Chrome is not set up for this user.")?;
-    install_into(&extension_dir, &chrome.join("NativeMessagingHosts"), relay)?;
+    install_for_browsers(&extension_dir, &chromium_dirs(), relay)?;
     Ok(extension_dir)
 }
 
+pub fn install_for_browsers(extension_dir: &Path, browser_dirs: &[PathBuf], relay: &Path) -> Result<(), String> {
+    write_extension_files(extension_dir)?;
+    let existing: Vec<&PathBuf> = browser_dirs.iter().filter(|dir| dir.is_dir()).collect();
+    if existing.is_empty() {
+        return Err(
+            "No Chromium browser profile folder was found (checked Chrome, Arc, Brave, Vivaldi, Edge, and Chromium)."
+                .to_owned(),
+        );
+    }
+    let host = serde_json::to_vec_pretty(&native_host_manifest(relay)).expect("the host manifest is plain JSON");
+    for dir in existing {
+        write_if_changed(&dir.join("NativeMessagingHosts").join(format!("{NATIVE_HOST}.json")), &host)?;
+    }
+    Ok(())
+}
+
 pub fn install_into(extension_dir: &Path, hosts_dir: &Path, relay: &Path) -> Result<(), String> {
-    write_if_changed(&extension_dir.join("manifest.json"), MANIFEST.as_bytes())?;
-    write_if_changed(&extension_dir.join("background.js"), BACKGROUND.as_bytes())?;
+    write_extension_files(extension_dir)?;
     let host = serde_json::to_vec_pretty(&native_host_manifest(relay)).expect("the host manifest is plain JSON");
     write_if_changed(&hosts_dir.join(format!("{NATIVE_HOST}.json")), &host)
 }
 
-fn chrome_dir() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        dirs::data_dir().map(|dir| dir.join("Google/Chrome"))
+fn write_extension_files(extension_dir: &Path) -> Result<(), String> {
+    write_if_changed(&extension_dir.join("manifest.json"), MANIFEST.as_bytes())?;
+    write_if_changed(&extension_dir.join("background.js"), BACKGROUND.as_bytes())
+}
+
+fn chromium_dirs() -> Vec<PathBuf> {
+    let (base, names) = if cfg!(target_os = "macos") {
+        (dirs::data_dir(), MACOS_BROWSER_DIRS)
     } else {
-        dirs::config_dir().map(|dir| dir.join("google-chrome"))
-    }
+        (dirs::config_dir(), LINUX_BROWSER_DIRS)
+    };
+    base.into_iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .collect()
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<(), String> {
@@ -126,5 +165,66 @@ mod tests {
             fs::read_to_string(extension_dir.join("background.js")).unwrap(),
             BACKGROUND
         );
+    }
+
+    #[test]
+    fn install_for_browsers_writes_to_every_existing_browser_and_skips_missing_ones() {
+        let scratch = tempfile::tempdir().unwrap();
+        let extension_dir = scratch.path().join("extension");
+        let chrome = scratch.path().join("Google/Chrome");
+        let arc = scratch.path().join("Arc/User Data");
+        let missing = scratch.path().join("Vivaldi");
+        fs::create_dir_all(&chrome).unwrap();
+        fs::create_dir_all(&arc).unwrap();
+
+        install_for_browsers(
+            &extension_dir,
+            &[chrome.clone(), arc.clone(), missing.clone()],
+            Path::new("/opt/maverick"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(extension_dir.join("manifest.json")).unwrap(),
+            MANIFEST
+        );
+        assert_eq!(
+            fs::read_to_string(extension_dir.join("background.js")).unwrap(),
+            BACKGROUND
+        );
+        for dir in [&chrome, &arc] {
+            let host_path = dir.join("NativeMessagingHosts/dev.maverick.bridge.json");
+            let host: Value = serde_json::from_slice(&fs::read(host_path).unwrap()).unwrap();
+            assert_eq!(host["name"], "dev.maverick.bridge");
+            assert_eq!(host["path"], "/opt/maverick");
+        }
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn install_for_browsers_writes_extension_files_even_when_no_browser_exists() {
+        let scratch = tempfile::tempdir().unwrap();
+        let extension_dir = scratch.path().join("extension");
+        let missing_chrome = scratch.path().join("Google/Chrome");
+        let missing_arc = scratch.path().join("Arc/User Data");
+
+        let error = install_for_browsers(
+            &extension_dir,
+            &[missing_chrome, missing_arc],
+            Path::new("/opt/maverick"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            fs::read_to_string(extension_dir.join("manifest.json")).unwrap(),
+            MANIFEST
+        );
+        assert_eq!(
+            fs::read_to_string(extension_dir.join("background.js")).unwrap(),
+            BACKGROUND
+        );
+        for browser in ["Chrome", "Arc", "Brave", "Vivaldi", "Edge", "Chromium"] {
+            assert!(error.contains(browser), "error should mention {browser}: {error}");
+        }
     }
 }
