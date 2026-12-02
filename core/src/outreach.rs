@@ -24,6 +24,7 @@ use crate::linkedin::{
     post_search_address, posts_page, same_company,
 };
 use crate::providers::{self, Job};
+use crate::resumes;
 use crate::score::{self, APPLY_READY, Decision, Profile, Reading};
 use crate::store::{Store, StoreError, stored};
 
@@ -1912,6 +1913,8 @@ async fn draft_to(
         .into_iter()
         .find(|posting| posting.link == posting_link)
         .ok_or("the posting is no longer in the database")?;
+    let about = About::Posting(posting.link.clone());
+    let profile = &profile.with_resume(&resumes::file_for_message(database, &about, &profile.resume)?)?;
     let slot = Slot::to_reach(person.degree.as_deref(), inmail_credit_is_free(database));
     let team = team.map(|team| format!(" on the {team} team")).unwrap_or_default();
     let ask = Ask {
@@ -2147,7 +2150,8 @@ pub async fn redraft(database: &Path, profile: &Profile, id: i64) -> Result<Draf
         headline: &draft.headline,
         context: redraft_context(&about, &draft),
     };
-    let written = write_draft(profile, &ask).await?;
+    let profile = profile.with_resume(&resumes::file_for_message(database, &draft.about, &profile.resume)?)?;
+    let written = write_draft(&profile, &ask).await?;
     let now = Timestamp::now();
     store.set_draft_form(id, slot, &written, now).map_err(said)?;
     draft.slot = slot;
@@ -2167,18 +2171,24 @@ pub fn redraft_context(about: &str, draft: &Draft) -> String {
 }
 
 /// Types an approved draft into LinkedIn in the user's Chrome and marks it typed. A message or an
-/// InMail gets `resume` attached. The user clicks Send.
+/// InMail gets the resume an application to its posting sends attached, or the default for a hiring
+/// post. `answers_resume` is the answers file's resume; with none, nothing is attached. The user
+/// clicks Send.
 pub async fn type_approved(
     database: &Path,
     bridge: Arc<Bridge>,
     id: i64,
-    resume: Option<&Path>,
+    answers_resume: Option<&Path>,
 ) -> Result<Typed, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
     let draft = Store::open(database)
         .and_then(|store| store.draft(id))
         .map_err(said)?
         .ok_or("the draft is no longer in the database")?;
+    let resume = answers_resume
+        .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+        .transpose()?;
+    let resume = resume.as_deref();
     if let Some(before) = messaged_with(database, &draft.profile_url, Some(draft.id))? {
         return Err(messaged_before(&before));
     }

@@ -94,6 +94,7 @@ Answers come from two places:
 - A Claude model then answers what the rules left, using only the `facts` in your answers file. It runs through the `claude` command you are signed in to, so there is no API key. With no facts in the file, no model is asked.
 
 - For essay questions, the model writes a draft from the `background` in your answers file, which holds your resume as text, and from the job description. Read each draft before you submit. With no background in the file, essays are left for you.
+- An application that sends another resume from Settings, under resumes, takes its essays' background and each job's description from that resume's text, not from the answers file. Maverick reads the PDF with `pdftotext` (`brew install poppler`), finds each job of `work` by its title in order, and takes the points under it. When a job's title is not in that resume, the application stops and says so, so no form gets another resume's points.
 
 The model leaves pay questions, demographic questions and agreements for you, unless your answers file says otherwise under `standing` (see [Auto-submit](#auto-submit)). Maverick lists every answer and every draft the model gave, with what it used, and every field it left.
 
@@ -407,7 +408,7 @@ Maverick picks the form of every draft by who it goes to:
 - Anyone else gets an InMail while an InMail credit is free, and a connection note when none is. LinkedIn's message window shows the credits left. Maverick reads that number there, and an InMail draft that is not sent yet holds one credit.
 - A person whose message window says **Free message** gets an InMail, which uses no credit.
 
-An InMail is 50 to 100 words with a subject. A connection note is at most 280 characters. When Maverick types a message or an InMail, it attaches the resume named in `answers.json`. Remove it in LinkedIn before you click Send if you do not want it.
+An InMail is 50 to 100 words with a subject. A connection note is at most 280 characters. When Maverick types a message or an InMail about a posting, it attaches the resume an application to that posting sends, and the draft is written from that resume. A message about a hiring post attaches the default resume. Remove it in LinkedIn before you click Send if you do not want it.
 
 ### Make drafts sound like you
 

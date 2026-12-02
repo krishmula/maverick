@@ -5,7 +5,7 @@
 //! into a decision are code in this file, so they are tested and cannot drift.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -38,6 +38,8 @@ pub const APPLY_READY: &str = "Apply-ready (>=75, no blocking flags) - needs you
 /// What the user is, and is looking for, as the model needs it.
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
+    /// The resume `background` is the text of.
+    pub resume: PathBuf,
     pub background: Vec<String>,
     pub facts: Vec<String>,
     pub target: Vec<String>,
@@ -48,6 +50,7 @@ pub struct Profile {
 impl From<&Answers> for Profile {
     fn from(answers: &Answers) -> Self {
         Self {
+            resume: answers.resume.clone(),
             background: answers.background.clone(),
             facts: answers.facts.clone(),
             target: answers.target.clone(),
@@ -57,11 +60,28 @@ impl From<&Answers> for Profile {
 }
 
 impl Profile {
-    /// The profile in the answers file, with the voice file beside it when there is one.
+    /// The profile in the answers file, with the voice file beside it when there is one. Its
+    /// background is the text of the default resume.
     pub fn load(answers: &Path) -> Result<Self, String> {
         let mut profile = Self::from(&Answers::load(answers)?);
+        if let Some(default) = crate::resumes::default_file(answers)? {
+            profile = profile.with_resume(&default)?;
+        }
         profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
         Ok(profile)
+    }
+
+    /// The profile with the background read from `resume`, so a message says what the resume it
+    /// attaches says.
+    pub fn with_resume(&self, resume: &Path) -> Result<Self, String> {
+        if crate::resumes::same_file(resume, &self.resume) {
+            return Ok(self.clone());
+        }
+        Ok(Self {
+            resume: resume.to_owned(),
+            background: crate::resumes::text_lines(resume)?,
+            ..self.clone()
+        })
     }
 }
 
