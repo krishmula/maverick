@@ -5,7 +5,7 @@
 //! into a decision are code in this file, so they are tested and cannot drift.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -38,6 +38,8 @@ pub const APPLY_READY: &str = "Apply-ready (>=75, no blocking flags) - needs you
 /// What the user is, and is looking for, as the model needs it.
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
+    /// The resume `background` is the text of.
+    pub resume: PathBuf,
     pub background: Vec<String>,
     pub facts: Vec<String>,
     pub target: Vec<String>,
@@ -48,6 +50,7 @@ pub struct Profile {
 impl From<&Answers> for Profile {
     fn from(answers: &Answers) -> Self {
         Self {
+            resume: answers.resume.clone(),
             background: answers.background.clone(),
             facts: answers.facts.clone(),
             target: answers.target.clone(),
@@ -62,6 +65,17 @@ impl Profile {
         let mut profile = Self::from(&Answers::load(answers)?);
         profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
         Ok(profile)
+    }
+
+    /// The profile a message about `about` is written from: its background is the text of the
+    /// resume the message attaches. `self` is the answers file's profile.
+    pub fn for_message(&self, database: &Path, about: &crate::outreach::About) -> Result<Self, String> {
+        let resume = crate::resumes::file_for_message(database, about, &self.resume)?;
+        Ok(Self {
+            background: crate::resumes::background_of(&resume, &self.resume, &self.background)?,
+            resume,
+            ..self.clone()
+        })
     }
 }
 

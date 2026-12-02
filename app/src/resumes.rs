@@ -57,8 +57,8 @@ impl Library {
         self.picks.get(address).copied()
     }
 
-    /// The resume the answers file names, which applications send while the library is empty.
-    pub fn answers_resume(&self) -> Option<PathBuf> {
+    /// The resume the answers file names, which the library always holds.
+    fn answers_resume(&self) -> Option<PathBuf> {
         let answers = self.database.as_ref()?.with_file_name("answers.json");
         Answers::load(&answers).ok().map(|answers| answers.resume)
     }
@@ -67,7 +67,13 @@ impl Library {
         let Some(database) = &self.database else {
             return;
         };
-        let read = Store::open(database).and_then(|store| Ok((store.resumes()?, store.resume_picks()?)));
+        let answers_resume = self.answers_resume();
+        let read = Store::open(database).and_then(|mut store| {
+            if let Some(path) = &answers_resume {
+                store.keep_answers_resume(path)?;
+            }
+            Ok((store.resumes()?, store.resume_picks()?))
+        });
         match read {
             Ok((resumes, picks)) => {
                 self.resumes = resumes;
@@ -130,7 +136,14 @@ impl Library {
         self.change(|store| paths.iter().try_for_each(|path| store.add_resume(path)), cx);
     }
 
-    fn row(&self, index: usize, resume: &Resume, palette: &Palette, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn row(
+        &self,
+        index: usize,
+        resume: &Resume,
+        from_answers: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let id = resume.id;
         let default = ui::button(
             ("resume-default", index),
@@ -167,13 +180,21 @@ impl Library {
                 cx.listener(move |this, _, _, cx| this.change(|store| store.toggle_resume_variant(id, variant), cx)),
             )
         });
-        let remove = ui::button(
-            ("resume-remove", index),
-            format!("Remove {}", resume.name),
-            ui::quiet_face("remove", palette),
-        )
-        .tip("Take it out of Maverick. The file stays where it is.")
-        .on_click(cx.listener(move |this, _, _, cx| this.change(|store| store.remove_resume(id), cx)));
+        // The answers file names this resume, so it stays while the answers file names it.
+        let remove = if from_answers {
+            ui::caps("from your answers file")
+                .text_color(palette.faint)
+                .into_any_element()
+        } else {
+            ui::button(
+                ("resume-remove", index),
+                format!("Remove {}", resume.name),
+                ui::quiet_face("remove", palette),
+            )
+            .tip("Take it out of Maverick. The file stays where it is.")
+            .on_click(cx.listener(move |this, _, _, cx| this.change(|store| store.remove_resume(id), cx)))
+            .into_any_element()
+        };
         v_flex()
             .id(("resume", index))
             .test_support()
@@ -223,21 +244,16 @@ impl Render for Library {
         let palette = Palette::of(cx);
         let count = self.resumes.len();
         let empty = (count == 0).then(|| {
-            let fallback = self.answers_resume().map_or_else(
-                || "Add a resume so Maverick has one to send.".to_owned(),
-                |path| {
-                    format!(
-                        "Until you add one, applications send the resume in your answers file: {}",
-                        path.display()
-                    )
-                },
-            );
-            ui::serif(fallback).text_color(palette.muted).max_w(px(620.))
+            ui::serif("Add a resume so Maverick has one to send.")
+                .text_color(palette.muted)
+                .max_w(px(620.))
         });
         let resumes: Vec<Resume> = self.resumes.clone();
+        let answers_resume = self.answers_resume();
         let mut rows = Vec::with_capacity(count);
         for (index, resume) in resumes.iter().enumerate() {
-            rows.push(self.row(index, resume, &palette, cx));
+            let from_answers = answers_resume.as_ref() == Some(&resume.path);
+            rows.push(self.row(index, resume, from_answers, &palette, cx));
         }
         v_flex()
             .id("resumes-panel")
@@ -251,7 +267,8 @@ impl Render for Library {
             .child(
                 ui::serif(
                     "Each application sends the resume you pick on its posting in the Jobs tab. With no pick, it \
-                     sends the resume marked for the variant scoring chose, else the default.",
+                     sends the resume marked for the variant scoring chose, else the default. What the form says \
+                     about your jobs comes from the resume it sends.",
                 )
                 .text_color(palette.muted)
                 .max_w(px(620.)),
@@ -340,5 +357,39 @@ mod tests {
         })
         .unwrap();
         assert_eq!(saved(), [("Agents".into(), true, vec!["Agentic AI".to_owned()])]);
+    }
+
+    #[gpui_kit::test]
+    fn the_answers_files_resume_is_the_default_and_cannot_be_removed(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let (general, infra) = (scratch.path().join("General.pdf"), scratch.path().join("Infra.pdf"));
+        std::fs::write(
+            scratch.path().join("answers.json"),
+            serde_json::json!({ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": general })
+                .to_string(),
+        )
+        .unwrap();
+        // Infra went in first, before the library held the answers file's resume.
+        Store::open(&database).unwrap().add_resume(&infra).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let library = cx.update(|cx| Library::shared(Some(database.clone()), cx));
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, _| library.clone()).expect("the test window opens")
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("resume", 0usize)).label(), Some("General"));
+            assert_eq!(
+                window.find(("resume-default", 0usize)).label(),
+                Some("General is the default")
+            );
+            assert!(window.try_find(("resume-remove", 0usize)).is_none());
+            assert_eq!(window.find(("resume-remove", 1usize)).label(), Some("Remove Infra"));
+        })
+        .unwrap();
     }
 }

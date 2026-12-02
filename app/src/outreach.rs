@@ -619,8 +619,8 @@ impl OutreachView {
             return;
         };
         let typing = self.typing.clone();
-        // The resume goes into a message or an InMail. Without one kept, the draft is still typed.
-        let resume = match self.answers.as_deref().map(maverick_core::resumes::default_file) {
+        // The resume goes into a message or an InMail. Without an answers file, the draft is still typed.
+        let answers_resume = match self.answers.as_deref().map(maverick_core::resumes::answers_resume) {
             Some(Err(error)) => {
                 self.row_failed(key, format!("{error} Nothing was typed."), cx);
                 return;
@@ -634,7 +634,7 @@ impl OutreachView {
             async move {
                 // Another draft may be typing; this one waits for the tab to be free.
                 let _turn = typing.lock().await;
-                let typed = outreach::type_approved(&database, bridge, id, resume.as_deref()).await?;
+                let typed = outreach::type_approved(&database, bridge, id, answers_resume.as_deref()).await?;
                 Ok(Finished::said(typed.said()))
             },
             window,
@@ -1035,10 +1035,10 @@ impl OutreachView {
         let profile = self.profile();
         let auto_apply = maverick_core::auto::is_on(&database);
         let typing = self.typing.clone();
-        let resume = self
+        let answers_resume = self
             .answers
             .as_deref()
-            .map(maverick_core::resumes::default_file)
+            .map(maverick_core::resumes::answers_resume)
             .transpose()
             .map(Option::flatten);
         let doing = if sweep {
@@ -1056,11 +1056,15 @@ impl OutreachView {
                 ];
                 if auto_apply && let (Some(bridge), Ok(profile)) = (&bridge, &profile) {
                     // Chrome has one active tab, so sends wait for any draft being typed.
-                    match &resume {
-                        Ok(resume) => {
+                    match &answers_resume {
+                        Ok(answers_resume) => {
                             let _turn = typing.lock().await;
-                            let reached =
-                                maverick_core::auto::reach(&database, profile, bridge.clone(), resume.as_deref());
+                            let reached = maverick_core::auto::reach(
+                                &database,
+                                profile,
+                                bridge.clone(),
+                                answers_resume.as_deref(),
+                            );
                             lines.push(reached.await?.summary());
                         }
                         Err(error) => lines.push(format!("auto-apply sent nothing: {error}")),

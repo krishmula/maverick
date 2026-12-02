@@ -1190,16 +1190,13 @@ impl Board {
             .border_b_1()
             .border_color(palette.line);
         let Some(chosen) = resumes::pick(&resumes, library.picked(&entry.address), entry.variant.as_deref()) else {
-            let sent = library
-                .answers_resume()
-                .and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()));
-            let words = match sent {
-                Some(name) => format!("Sends {name}, from your answers file. Add more resumes in Settings."),
-                None => "Add your resumes in Settings to pick one here.".to_owned(),
-            };
             return section
                 .child(heading)
-                .child(ui::serif(words).text_size(px(13.5)).text_color(palette.muted))
+                .child(
+                    ui::serif("Add your resumes in Settings to pick one here.")
+                        .text_size(px(13.5))
+                        .text_color(palette.muted),
+                )
                 .into_any_element();
         };
         let (sent_id, reason) = (chosen.resume.id, chosen.reason);
@@ -1258,6 +1255,11 @@ impl Board {
                     .child(ui::caps(why).text_color(palette.faint)),
             )
             .child(h_flex().gap(px(4.)).flex_wrap().children(chips))
+            .children(profile_resume_note(&entry.address).map(|note| {
+                ui::serif(note)
+                    .text_size(px(13.5))
+                    .text_color(palette.signal(Signal::Yours))
+            }))
             .into_any_element()
     }
 
@@ -2325,6 +2327,19 @@ impl Render for Board {
     }
 }
 
+/// What the Jobs tab says on a posting whose site sends the resume on the user's profile there,
+/// whichever one is picked.
+fn profile_resume_note(address: &str) -> Option<&'static str> {
+    match System::of(address)? {
+        System::Amazon => Some("Amazon sends the resume on your Amazon profile, not the one picked here."),
+        System::Icims => Some(
+            "iCIMS sends the resume already on your iCIMS profile. Maverick uploads the one picked here only \
+             when the profile has none.",
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -2599,7 +2614,7 @@ mod tests {
         let infra_id = store.resumes().unwrap()[2].id;
         store.toggle_resume_variant(infra_id, "Backend/Infra").unwrap();
         drop(store);
-        let sent = || maverick_core::resumes::file_for(&database, READY_ASHBY, "/fallback.pdf".into()).unwrap();
+        let sent = || maverick_core::resumes::file_for(&database, READY_ASHBY, &general).unwrap();
         // Ready is a Backend/Infra posting, so the resume marked for that goes with no pick.
         assert_eq!(sent(), infra);
 
@@ -2661,7 +2676,7 @@ mod tests {
 
         // A resume whose file is gone stops the application instead of sending another.
         std::fs::remove_file(&infra).unwrap();
-        let stopped = maverick_core::resumes::file_for(&database, READY_ASHBY, "/fallback.pdf".into()).unwrap_err();
+        let stopped = maverick_core::resumes::file_for(&database, READY_ASHBY, &general).unwrap_err();
         assert!(stopped.starts_with("The resume Infra is no longer at"), "{stopped}");
     }
 

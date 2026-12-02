@@ -15,6 +15,7 @@ use crate::jobs::{Decision, Outreach, Posting, Stage};
 use crate::linkedin::{self, Delivery, Pacing};
 use crate::outreach::{self, About, Check, Draft};
 use crate::platform::{Platform, address_of};
+use crate::resumes;
 use crate::score::{APPLY_SCORE, Profile};
 use crate::store::{Store, StoreError};
 
@@ -313,7 +314,7 @@ pub async fn reach(
     database: &Path,
     profile: &Profile,
     bridge: Arc<Bridge>,
-    resume: Option<&Path>,
+    answers_resume: Option<&Path>,
 ) -> Result<ReachRun, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
     let picks = {
@@ -354,6 +355,18 @@ pub async fn reach(
                 }
             }
         };
+        // A message attaches the resume an application to the posting sends. A resume that cannot
+        // be sent stops the run and leaves the draft waiting.
+        let resume = match answers_resume
+            .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+            .transpose()
+        {
+            Ok(resume) => resume,
+            Err(why) => {
+                run.stopped = Some(format!("{}: {why}", draft.person));
+                break;
+            }
+        };
         let sent = match outreach::check_written(draft.subject.as_deref(), &draft.text, draft.slot) {
             Ok(written) => {
                 linkedin::send_draft(
@@ -362,7 +375,7 @@ pub async fn reach(
                     draft.slot,
                     written.subject.as_deref(),
                     &written.text,
-                    resume,
+                    resume.as_deref(),
                 )
                 .await
             }
