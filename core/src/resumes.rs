@@ -418,7 +418,9 @@ impl Store {
     pub fn keep_answers_resume(&mut self, path: &Path) -> Result<(), StoreError> {
         // It reads before it writes, so it takes the write lock first: under WAL, a read that
         // turns into a write after another connection's commit fails at once instead of waiting.
-        let step = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let step = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let kept: bool = step.query_row(
             "SELECT EXISTS (SELECT 1 FROM resumes WHERE path = ?1)",
             [path.to_string_lossy()],
