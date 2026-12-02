@@ -101,8 +101,10 @@ impl Setup {
             }
             let _ = std::fs::write(file, "");
         }
-        self.connections
-            .update(cx, |connections, cx| connections.show_only(None, cx));
+        self.connections.update(cx, |connections, cx| {
+            connections.save_answers_if_dirty(cx);
+            connections.show_only(None, cx);
+        });
         cx.emit(Finished);
     }
 
@@ -282,7 +284,7 @@ mod tests {
             assert!(window.try_find("setup-next").is_none());
 
             let models = setup.read(cx).connections.read(cx).models();
-            let ready = HashMap::from([(Provider::Codex, Status::Present("installed".into()))]);
+            let ready = HashMap::from([(Provider::ClaudeCode, Status::Present("installed".into()))]);
             models.update(cx, |models, cx| models.show(ready, Choices::default(), window, cx));
             window.render_frame(cx);
             assert_eq!(window.find("setup-title").label(), Some("Choose a model · ready"));

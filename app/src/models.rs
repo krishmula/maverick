@@ -74,20 +74,13 @@ impl Models {
         }
     }
 
-    /// True when at least one provider is installed or keyed.
-    pub fn any_ready(&self) -> bool {
-        self.statuses.values().any(is_available)
-    }
-
-    /// True when at least one provider is ready and no job points to an unavailable provider.
+    /// True when every job points to an available (installed or keyed) provider.
     pub fn all_jobs_ready(&self) -> bool {
-        self.any_ready()
-            && Job::ALL.into_iter().all(|job| {
-                !self
-                    .statuses
-                    .get(&self.choices.for_job(job).provider)
-                    .is_some_and(is_unavailable)
-            })
+        Job::ALL.into_iter().all(|job| {
+            self.statuses
+                .get(&self.choices.for_job(job).provider)
+                .is_some_and(is_available)
+        })
     }
 
     /// Reads the saved choices and takes a quick look at every provider, at no cost.

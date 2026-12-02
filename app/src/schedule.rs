@@ -100,6 +100,9 @@ impl Funnel {
                 let Some(profile) = Profile::load_optional(&answers)? else {
                     return Ok::<_, String>(None);
                 };
+                if profile.background.is_empty() && profile.facts.is_empty() && profile.target.is_empty() {
+                    return Ok::<_, String>(None);
+                }
                 let sheet = maverick_core::sheet::linked_session().await?;
                 let pass = funnel::run_once(&database, profile, sheet).await?;
                 if let Some(notice) = crate::notify::apply_ready(pass.apply_ready()) {

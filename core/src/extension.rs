@@ -88,13 +88,18 @@ pub fn install_for_browsers(extension_dir: &Path, browser_dirs: &[PathBuf], rela
         );
     }
     let host = serde_json::to_vec_pretty(&native_host_manifest(relay)).expect("the host manifest is plain JSON");
+    let mut registered = 0usize;
+    let mut errors = Vec::new();
     for dir in existing {
-        write_if_changed(
+        match write_if_changed(
             &dir.join("NativeMessagingHosts").join(format!("{NATIVE_HOST}.json")),
             &host,
-        )?;
+        ) {
+            Ok(()) => registered += 1,
+            Err(error) => errors.push(error),
+        }
     }
-    Ok(())
+    if registered > 0 { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 pub fn install_into(extension_dir: &Path, hosts_dir: &Path, relay: &Path) -> Result<(), String> {
@@ -229,5 +234,21 @@ mod tests {
         for browser in ["Chrome", "Arc", "Brave", "Vivaldi", "Edge", "Chromium"] {
             assert!(error.contains(browser), "error should mention {browser}: {error}");
         }
+    }
+
+    #[test]
+    fn install_for_browsers_skips_unwritable_browser_and_registers_others() {
+        let scratch = tempfile::tempdir().unwrap();
+        let extension_dir = scratch.path().join("extension");
+        let broken = scratch.path().join("BrokenBrowser");
+        let arc = scratch.path().join("Arc/User Data");
+        fs::create_dir_all(&broken).unwrap();
+        // A file where NativeMessagingHosts should be a directory makes writing fail.
+        fs::write(broken.join("NativeMessagingHosts"), "not a directory").unwrap();
+        fs::create_dir_all(&arc).unwrap();
+
+        install_for_browsers(&extension_dir, &[broken, arc.clone()], Path::new("/opt/maverick")).unwrap();
+
+        assert!(arc.join("NativeMessagingHosts/dev.maverick.bridge.json").exists());
     }
 }

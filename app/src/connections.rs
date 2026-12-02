@@ -202,6 +202,11 @@ impl Connections {
         cx.notify();
     }
 
+    /// Saves unsaved edits in the answers editor when finishing Setup.
+    pub fn save_answers_if_dirty(&mut self, cx: &mut Context<Self>) {
+        self.answers.update(cx, |answers, cx| answers.save_if_dirty(cx));
+    }
+
     /// What the first-run guide reports for each step: true once the step needs nothing more.
     pub fn is_set_up(&self, section: Section, cx: &gpui_kit::App) -> bool {
         match section {

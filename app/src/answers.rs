@@ -183,24 +183,28 @@ impl SchoolRow {
 
 struct RuleRow {
     id: usize,
-    any: Entity<InputState>,
-    not: Entity<InputState>,
+    any: Entity<TextareaState>,
+    not: Entity<TextareaState>,
     answer: Entity<InputState>,
 }
 
 impl RuleRow {
     fn new(id: usize, rule: Option<&Rule>, window: &mut Window, cx: &mut Context<AnswersEditor>) -> Self {
         let any = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("linkedin, profile url");
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("One match phrase per line");
             if let Some(rule) = rule {
-                input.set_value(rule.any.join(", "), window, cx);
+                input.set_value(rule.any.join("\n"), window, cx);
             }
             input
         });
         let not = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("optional exclusions");
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Optional exclusions, one per line");
             if let Some(rule) = rule {
-                input.set_value(rule.not.join(", "), window, cx);
+                input.set_value(rule.not.join("\n"), window, cx);
             }
             input
         });
@@ -215,14 +219,14 @@ impl RuleRow {
     }
 
     fn to_rule(&self, cx: &App) -> Option<Rule> {
-        let any = parse_comma_list(self.any.read(cx).value().as_ref());
+        let any = parse_lines(self.any.read(cx).value().as_ref());
         let answer = self.answer.read(cx).value().trim().to_owned();
         if any.is_empty() || answer.is_empty() {
             return None;
         }
         Some(Rule {
             any,
-            not: parse_comma_list(self.not.read(cx).value().as_ref()),
+            not: parse_lines(self.not.read(cx).value().as_ref()),
             answer,
         })
     }
@@ -231,14 +235,21 @@ impl RuleRow {
 pub struct AnswersEditor {
     answers_file: Option<PathBuf>,
     library: Entity<Library>,
+    /// The last saved or loaded state on disk.
     answers: Answers,
+    draft_resume: PathBuf,
+    draft_transcript: Option<PathBuf>,
+    draft_agrees_to_terms: bool,
+    draft_pay: Option<Pay>,
+    dirty: bool,
+    populating: bool,
     name: Entity<InputState>,
     legal_first: Entity<InputState>,
     legal_last: Entity<InputState>,
     email: Entity<InputState>,
     phone: Entity<InputState>,
     location: Entity<InputState>,
-    target: Entity<InputState>,
+    target: Entity<TextareaState>,
     street: Entity<InputState>,
     city: Entity<InputState>,
     region: Entity<InputState>,
@@ -270,8 +281,11 @@ impl AnswersEditor {
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("ada@example.com"));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("+1 555 0100"));
         let location = cx.new(|cx| InputState::new(window, cx).placeholder("San Francisco, CA"));
-        let target = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Backend Engineer, Distributed Systems, Infrastructure"));
+        let target = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("One role or focus per line (e.g. Backend Engineer)")
+        });
         let street = cx.new(|cx| InputState::new(window, cx).placeholder("123 Main St"));
         let city = cx.new(|cx| InputState::new(window, cx).placeholder("San Francisco"));
         let region = cx.new(|cx| InputState::new(window, cx).placeholder("California"));
@@ -302,7 +316,6 @@ impl AnswersEditor {
             &email,
             &phone,
             &location,
-            &target,
             &street,
             &city,
             &region,
@@ -310,9 +323,22 @@ impl AnswersEditor {
             &country,
             &pay_fallback,
         ] {
-            _subscriptions.push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.save(cx);
+            _subscriptions.push(
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change if !this.populating => {
+                        this.dirty = true;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.save(cx);
+                    }
+                    _ => {}
+                }),
+            );
+        }
+        for textarea in [&target, &facts, &background, &disclosures] {
+            _subscriptions.push(cx.observe(textarea, |this, _, _| {
+                if !this.populating {
+                    this.dirty = true;
                 }
             }));
         }
@@ -321,6 +347,12 @@ impl AnswersEditor {
             answers_file,
             library,
             answers: Answers::default(),
+            draft_resume: PathBuf::new(),
+            draft_transcript: None,
+            draft_agrees_to_terms: false,
+            draft_pay: None,
+            dirty: false,
+            populating: false,
             name,
             legal_first,
             legal_last,
@@ -349,7 +381,11 @@ impl AnswersEditor {
     }
 
     /// Reads `answers.json` from disk and populates every input in the editor.
+    /// Keeps unsaved edits intact if the user has already started changing fields.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
         let Some(path) = &self.answers_file else {
             return;
         };
@@ -372,7 +408,19 @@ impl AnswersEditor {
         cx.notify();
     }
 
+    /// Saves pending edits when the user leaves Setup without clicking Save first.
+    pub fn save_if_dirty(&mut self, cx: &mut Context<Self>) {
+        if self.dirty {
+            self.save(cx);
+        }
+    }
+
     fn populate_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.populating = true;
+        self.draft_resume = self.answers.resume.clone();
+        self.draft_transcript = self.answers.transcript.clone();
+        self.draft_agrees_to_terms = self.answers.standing.agrees_to_terms;
+        self.draft_pay = self.answers.standing.pay;
         let name = self.answers.name.clone();
         let legal_first = self
             .answers
@@ -389,7 +437,7 @@ impl AnswersEditor {
         let email = self.answers.email.clone();
         let phone = self.answers.phone.clone();
         let location = self.answers.location.clone().unwrap_or_default();
-        let target = self.answers.target.join(", ");
+        let target = self.answers.target.join("\n");
         let (street, city, region, postal_code, country) = match &self.answers.address {
             Some(address) => (
                 address.street.clone(),
@@ -467,6 +515,8 @@ impl AnswersEditor {
                 RuleRow::new(id, Some(entry), window, cx)
             })
             .collect();
+        self.populating = false;
+        self.dirty = false;
     }
 
     fn alloc_row_id(&mut self) -> usize {
@@ -480,10 +530,10 @@ impl AnswersEditor {
         !self.answers.name.trim().is_empty() && !self.answers.email.trim().is_empty()
     }
 
-    /// The resume path set in `answers.json`, or the first resume in the library as a fallback.
+    /// The resume path currently chosen in the editor, or the first resume in the library as a fallback.
     fn display_resume(&self, cx: &App) -> Option<PathBuf> {
-        if !self.answers.resume.as_os_str().is_empty() {
-            return Some(self.answers.resume.clone());
+        if !self.draft_resume.as_os_str().is_empty() {
+            return Some(self.draft_resume.clone());
         }
         self.library
             .read(cx)
@@ -492,13 +542,14 @@ impl AnswersEditor {
             .map(|resume| resume.path.clone())
     }
 
-    fn merge_inputs(&mut self, cx: &Context<Self>) -> Result<(), String> {
+    fn build_answers(&self, cx: &Context<Self>) -> Result<Answers, String> {
         let pay_without_a_range = parse_optional_pay(self.pay_fallback.read(cx).value().as_ref())?;
 
-        self.answers.name = self.name.read(cx).value().trim().to_owned();
+        let mut candidate = self.answers.clone();
+        candidate.name = self.name.read(cx).value().trim().to_owned();
         let legal_first = self.legal_first.read(cx).value().trim().to_owned();
         let legal_last = self.legal_last.read(cx).value().trim().to_owned();
-        self.answers.legal_name = if legal_first.is_empty() && legal_last.is_empty() {
+        candidate.legal_name = if legal_first.is_empty() && legal_last.is_empty() {
             None
         } else {
             Some(LegalName {
@@ -506,23 +557,24 @@ impl AnswersEditor {
                 last: legal_last,
             })
         };
-        self.answers.email = self.email.read(cx).value().trim().to_owned();
-        self.answers.phone = self.phone.read(cx).value().trim().to_owned();
-        self.answers.location = non_empty(self.location.read(cx).value().as_ref());
-        self.answers.target = parse_comma_list(self.target.read(cx).value().as_ref());
+        candidate.email = self.email.read(cx).value().trim().to_owned();
+        candidate.phone = self.phone.read(cx).value().trim().to_owned();
+        candidate.location = non_empty(self.location.read(cx).value().as_ref());
+        candidate.target = parse_lines(self.target.read(cx).value().as_ref());
 
-        if self.answers.resume.as_os_str().is_empty()
-            && let Some(fallback) = self.display_resume(cx)
-        {
-            self.answers.resume = fallback;
-        }
+        candidate.resume = if !self.draft_resume.as_os_str().is_empty() {
+            self.draft_resume.clone()
+        } else {
+            self.display_resume(cx).unwrap_or_default()
+        };
+        candidate.transcript = self.draft_transcript.clone();
 
         let street = self.street.read(cx).value().trim().to_owned();
         let city = self.city.read(cx).value().trim().to_owned();
         let region = self.region.read(cx).value().trim().to_owned();
         let postal_code = self.postal_code.read(cx).value().trim().to_owned();
         let country = self.country.read(cx).value().trim().to_owned();
-        self.answers.address = if street.is_empty()
+        candidate.address = if street.is_empty()
             && city.is_empty()
             && region.is_empty()
             && postal_code.is_empty()
@@ -539,22 +591,27 @@ impl AnswersEditor {
             })
         };
 
-        self.answers.standing.pay_without_a_range = pay_without_a_range;
-        self.answers.work = self.work_rows.iter().filter_map(|row| row.to_work(cx)).collect();
-        self.answers.education = self.school_rows.iter().filter_map(|row| row.to_school(cx)).collect();
-        self.answers.facts = parse_lines(self.facts.read(cx).value().as_ref());
-        self.answers.background = parse_lines(self.background.read(cx).value().as_ref());
-        self.answers.disclosures = parse_lines(self.disclosures.read(cx).value().as_ref());
-        self.answers.rules = self.rule_rows.iter().filter_map(|row| row.to_rule(cx)).collect();
-        Ok(())
+        candidate.standing.agrees_to_terms = self.draft_agrees_to_terms;
+        candidate.standing.pay = self.draft_pay;
+        candidate.standing.pay_without_a_range = pay_without_a_range;
+        candidate.work = self.work_rows.iter().filter_map(|row| row.to_work(cx)).collect();
+        candidate.education = self.school_rows.iter().filter_map(|row| row.to_school(cx)).collect();
+        candidate.facts = parse_lines(self.facts.read(cx).value().as_ref());
+        candidate.background = parse_lines(self.background.read(cx).value().as_ref());
+        candidate.disclosures = parse_lines(self.disclosures.read(cx).value().as_ref());
+        candidate.rules = self.rule_rows.iter().filter_map(|row| row.to_rule(cx)).collect();
+        Ok(candidate)
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.merge_inputs(cx) {
-            self.status = Some((Signal::Failed, error));
-            cx.notify();
-            return;
-        }
+        let candidate = match self.build_answers(cx) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.status = Some((Signal::Failed, error));
+                cx.notify();
+                return;
+            }
+        };
         let Some(path) = &self.answers_file else {
             self.status = Some((
                 Signal::Failed,
@@ -563,8 +620,14 @@ impl AnswersEditor {
             cx.notify();
             return;
         };
-        match self.answers.save(path) {
-            Ok(()) => self.status = Some((Signal::Done, "Saved.".to_owned())),
+        match candidate.save(path) {
+            Ok(()) => {
+                self.draft_resume = candidate.resume.clone();
+                self.draft_transcript = candidate.transcript.clone();
+                self.answers = candidate;
+                self.dirty = false;
+                self.status = Some((Signal::Done, "Saved.".to_owned()));
+            }
             Err(error) => self.status = Some((Signal::Failed, error)),
         }
         cx.notify();
@@ -585,7 +648,8 @@ impl AnswersEditor {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.answers.resume = path;
+                this.draft_resume = path;
+                this.dirty = true;
                 cx.notify();
             })
             .ok();
@@ -608,7 +672,8 @@ impl AnswersEditor {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.answers.transcript = Some(path);
+                this.draft_transcript = Some(path);
+                this.dirty = true;
                 cx.notify();
             })
             .ok();
@@ -617,40 +682,47 @@ impl AnswersEditor {
     }
 
     fn clear_transcript(&mut self, cx: &mut Context<Self>) {
-        self.answers.transcript = None;
+        self.draft_transcript = None;
+        self.dirty = true;
         cx.notify();
     }
 
     fn add_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.alloc_row_id();
         self.work_rows.push(WorkRow::new(id, None, window, cx));
+        self.dirty = true;
         cx.notify();
     }
 
     fn remove_work(&mut self, id: usize, cx: &mut Context<Self>) {
         self.work_rows.retain(|row| row.id != id);
+        self.dirty = true;
         cx.notify();
     }
 
     fn add_school(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.alloc_row_id();
         self.school_rows.push(SchoolRow::new(id, None, window, cx));
+        self.dirty = true;
         cx.notify();
     }
 
     fn remove_school(&mut self, id: usize, cx: &mut Context<Self>) {
         self.school_rows.retain(|row| row.id != id);
+        self.dirty = true;
         cx.notify();
     }
 
     fn add_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.alloc_row_id();
         self.rule_rows.push(RuleRow::new(id, None, window, cx));
+        self.dirty = true;
         cx.notify();
     }
 
     fn remove_rule(&mut self, id: usize, cx: &mut Context<Self>) {
         self.rule_rows.retain(|row| row.id != id);
+        self.dirty = true;
         cx.notify();
     }
 
@@ -664,16 +736,21 @@ impl AnswersEditor {
             return;
         };
         if !path.exists() {
-            if let Err(error) = self.merge_inputs(cx) {
+            let candidate = match self.build_answers(cx) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    self.status = Some((Signal::Failed, error));
+                    cx.notify();
+                    return;
+                }
+            };
+            if let Err(error) = candidate.save(&path) {
                 self.status = Some((Signal::Failed, error));
                 cx.notify();
                 return;
             }
-            if let Err(error) = self.answers.save(&path) {
-                self.status = Some((Signal::Failed, error));
-                cx.notify();
-                return;
-            }
+            self.answers = candidate;
+            self.dirty = false;
         }
         cx.reveal_path(&path);
     }
@@ -784,7 +861,14 @@ impl AnswersEditor {
             .child(self.field_row("email", "answers-email", "Email", &self.email, palette))
             .child(self.field_row("phone", "answers-phone", "Phone", &self.phone, palette))
             .child(self.field_row("location", "answers-location", "Location", &self.location, palette))
-            .child(self.field_row("target roles", "answers-target", "Target roles", &self.target, palette))
+            .child(self.textarea_field(
+                "target roles",
+                "one role per line",
+                "answers-target",
+                "Target roles",
+                &self.target,
+                palette,
+            ))
     }
 
     fn files_section(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
@@ -795,11 +879,11 @@ impl AnswersEditor {
         };
         let resume_color = if resume.is_some() { palette.ink } else { palette.faint };
 
-        let transcript_text = match &self.answers.transcript {
+        let transcript_text = match &self.draft_transcript {
             Some(path) => path.display().to_string(),
             None => "No transcript selected".to_owned(),
         };
-        let transcript_color = if self.answers.transcript.is_some() {
+        let transcript_color = if self.draft_transcript.is_some() {
             palette.ink
         } else {
             palette.faint
@@ -863,7 +947,7 @@ impl AnswersEditor {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.pick_transcript(cx))),
                     )
-                    .children(self.answers.transcript.is_some().then(|| {
+                    .children(self.draft_transcript.is_some().then(|| {
                         ui::button(
                             "answers-clear-transcript",
                             "Clear transcript",
@@ -903,8 +987,8 @@ impl AnswersEditor {
     }
 
     fn standing_section(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        let agrees = self.answers.standing.agrees_to_terms;
-        let midpoint = matches!(self.answers.standing.pay, Some(Pay::PostedMidpoint));
+        let agrees = self.draft_agrees_to_terms;
+        let midpoint = matches!(self.draft_pay, Some(Pay::PostedMidpoint));
 
         v_flex()
             .gap(px(8.))
@@ -920,7 +1004,8 @@ impl AnswersEditor {
                 agrees,
                 palette,
                 cx.listener(|this, _, _, cx| {
-                    this.answers.standing.agrees_to_terms = !this.answers.standing.agrees_to_terms;
+                    this.draft_agrees_to_terms = !this.draft_agrees_to_terms;
+                    this.dirty = true;
                     cx.notify();
                 }),
             ))
@@ -930,10 +1015,11 @@ impl AnswersEditor {
                 midpoint,
                 palette,
                 cx.listener(|this, _, _, cx| {
-                    this.answers.standing.pay = match this.answers.standing.pay {
+                    this.draft_pay = match this.draft_pay {
                         Some(Pay::PostedMidpoint) => None,
                         None => Some(Pay::PostedMidpoint),
                     };
+                    this.dirty = true;
                     cx.notify();
                 }),
             ))
@@ -1203,20 +1289,27 @@ impl AnswersEditor {
                 .child(
                     h_flex()
                         .gap(px(10.))
-                        .child(compact_input(
-                            "match phrases (comma-separated)",
-                            format!("answers-rule-{ix}-any"),
-                            format!("Rule {} match phrases", ix + 1),
-                            &row.any,
-                            palette,
-                        ))
-                        .child(compact_input(
-                            "exclude phrases (comma-separated)",
-                            format!("answers-rule-{ix}-not"),
-                            format!("Rule {} exclude phrases", ix + 1),
-                            &row.not,
-                            palette,
-                        )),
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(ui::caps("match phrases (one per line)").text_color(palette.faint))
+                                .child(div().id(format!("answers-rule-{ix}-any")).test_support().child(
+                                    Textarea::new(&row.any).aria_label(format!("Rule {} match phrases", ix + 1)),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(ui::caps("exclude phrases (one per line)").text_color(palette.faint))
+                                .child(div().id(format!("answers-rule-{ix}-not")).test_support().child(
+                                    Textarea::new(&row.not).aria_label(format!("Rule {} exclude phrases", ix + 1)),
+                                )),
+                        ),
                 )
                 .child(compact_input(
                     "answer",
@@ -1345,14 +1438,6 @@ fn checkbox(on: bool, palette: &Palette) -> Div {
 fn non_empty(text: &str) -> Option<String> {
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn parse_comma_list(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 fn parse_lines(text: &str) -> Vec<String> {
@@ -1488,7 +1573,7 @@ mod tests {
             window.click("answers-location", cx);
             window.input("San Francisco, CA", cx);
             window.click("answers-target", cx);
-            window.input("Backend Engineer, ML Infra", cx);
+            window.input("Senior Engineer, Backend\nML Infra", cx);
 
             // Mailing address
             window.click("answers-street", cx);
@@ -1547,11 +1632,11 @@ mod tests {
             window.click("answers-disclosures", cx);
             window.input("Prefer not to disclose.", cx);
 
-            // Fixed rules
+            // Fixed rules (including a phrase containing a comma)
             window.click("answers-add-rule", cx);
             window.render_frame(cx);
             window.click("answers-rule-0-any", cx);
-            window.input("linkedin, profile", cx);
+            window.input("city, state\nprofile", cx);
             window.click("answers-rule-0-not", cx);
             window.input("github", cx);
             window.click("answers-rule-0-answer", cx);
@@ -1599,14 +1684,14 @@ mod tests {
                 grade: Some("3.9".into()),
             }],
             rules: vec![Rule {
-                any: vec!["linkedin".into(), "profile".into()],
+                any: vec!["city, state".into(), "profile".into()],
                 not: vec!["github".into()],
                 answer: "https://linkedin.example/ada".into(),
             }],
             facts: vec!["Authorized to work in the US.".into(), "No sponsorship needed.".into()],
             background: vec!["Led storage engine rewrite.".into(), "Mentored 4 engineers.".into()],
             disclosures: vec!["Prefer not to disclose.".into()],
-            target: vec!["Backend Engineer".into(), "ML Infra".into()],
+            target: vec!["Senior Engineer, Backend".into(), "ML Infra".into()],
             standing: Standing {
                 agrees_to_terms: true,
                 pay: Some(Pay::PostedMidpoint),
@@ -1660,5 +1745,34 @@ mod tests {
         })
         .unwrap();
         assert!(!answers_file.exists());
+    }
+
+    #[gpui_kit::test]
+    fn failed_save_does_not_mark_editor_ready(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        // A directory at the target file path forces Answers::save to fail.
+        let answers_dir = scratch.path().join("answers.json");
+        std::fs::create_dir(&answers_dir).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let (window, editor) = cx.update(|cx| {
+            gpui_kit::open_window(tall_window(), cx, |window, cx| {
+                cx.new(|cx| AnswersEditor::new(Some(answers_dir.clone()), None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("answers-name", cx);
+            window.input("Ada Example", cx);
+            window.click("answers-email", cx);
+            window.input("ada@example.com", cx);
+            window.click("answers-save", cx);
+            window.render_frame(cx);
+            assert!(!editor.read(cx).is_ready());
+        })
+        .unwrap();
     }
 }
