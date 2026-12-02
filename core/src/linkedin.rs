@@ -431,6 +431,8 @@ pub struct Post {
     pub text: String,
     /// False when LinkedIn cut the text short, ending it with `…`.
     pub complete: bool,
+    /// Where the post's text links to off LinkedIn, or to a LinkedIn job, in page order and each once.
+    pub links: Vec<String>,
 }
 
 impl Post {
@@ -499,6 +501,12 @@ pub fn posts_page(html: &str) -> Vec<Post> {
             .cloned()
             .unwrap_or_default();
         let text = lines_of(body);
+        let hrefs = body
+            .select(&selector("a[href]"))
+            .filter_map(|link| link.attr("href"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let links = outside_links(links_in_text(&text).into_iter().chain(hrefs));
         let post = Post {
             poster,
             poster_url,
@@ -506,12 +514,176 @@ pub fn posts_page(html: &str) -> Vec<Post> {
             degree,
             complete: !text.ends_with('…'),
             text,
+            links,
         };
         if !posts.iter().any(|seen| seen.link() == post.link()) {
             posts.push(post);
         }
     }
     posts
+}
+
+/// The addresses written out in a post's text, such as `https://lnkd.in/abc` or `lnkd.in/abc`,
+/// in order. LinkedIn shows a link in a post as its short address.
+pub fn links_in_text(text: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "[]()<>{}|\"'".contains(c)) {
+        let word = word.trim_end_matches(|c: char| ".,;:!?…".contains(c));
+        let lower = word.to_ascii_lowercase();
+        let link = if lower.starts_with("https://") || lower.starts_with("http://") {
+            word.to_owned()
+        } else if lower.starts_with("lnkd.in/") || lower.starts_with("www.") {
+            format!("https://{word}")
+        } else {
+            continue;
+        };
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
+    links
+}
+
+/// The links that lead somewhere worth showing, each once: LinkedIn's redirects are unwrapped, and
+/// its own pages, such as a hashtag, a mention or a profile, are left out unless they are a job.
+fn outside_links(links: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for link in links {
+        let link = unwrapped(&link);
+        let host = host_of(&link);
+        let linkedin = host == "linkedin.com" || host.ends_with(".linkedin.com") || host.ends_with("licdn.com");
+        let job = linkedin && link.contains("/jobs/view/");
+        if (link.starts_with("https://") || link.starts_with("http://"))
+            && !host.is_empty()
+            && (!linkedin || job)
+            && !kept.contains(&link)
+        {
+            kept.push(link);
+        }
+    }
+    kept
+}
+
+/// True for LinkedIn's short links, `lnkd.in/…`, which hide where they lead.
+pub fn is_short_link(link: &str) -> bool {
+    host_of(link) == "lnkd.in"
+}
+
+/// Where a short link leads, from the page LinkedIn shows before it leaves the site.
+pub fn short_link_target(html: &str) -> Option<String> {
+    let page = Html::parse_document(html);
+    let target = page
+        .select(&selector(r#"a[data-tracking-control-name="external_url_click"]"#))
+        .find_map(|link| link.attr("href"))?;
+    Some(unwrapped(target)).filter(|target| target.starts_with("http") && !is_short_link(target))
+}
+
+/// The address a LinkedIn redirect such as `/redir/redirect?url=…` leads to, or the link itself.
+fn unwrapped(link: &str) -> String {
+    let host = host_of(link);
+    if host == "linkedin.com" || host.ends_with(".linkedin.com") {
+        let query = link.split_once('?').map_or("", |(_, query)| query);
+        let query = query.split('#').next().unwrap_or_default();
+        if let Some(target) = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("url="))
+            .map(crate::jobs::percent_decoded)
+        {
+            return target;
+        }
+    }
+    link.to_owned()
+}
+
+/// The host of a link, in lower case and without `www.`.
+fn host_of(link: &str) -> String {
+    let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
+}
+
+/// Words near a link that say it leads to a job's application.
+const APPLY_WORDS: &[&str] = &["apply", "application", "job description", "jd", "careers", "opening"];
+
+/// The link a hiring post gives to apply for `role`, when it gives one: a link to a job site or
+/// a careers page, or one written next to words such as "apply". A post that lists several roles,
+/// each with its own link, gives the link next to `role`.
+pub fn apply_link(text: &str, links: &[String], role: &str) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(str::to_lowercase).collect();
+    let role_words: Vec<String> = role
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.len() > 2)
+        .map(str::to_owned)
+        .collect();
+    let best = links
+        .iter()
+        .map(|link| {
+            let lower = link.to_lowercase();
+            let bare = lower.split_once("://").map_or(lower.as_str(), |(_, rest)| rest);
+            let bare = bare.strip_prefix("www.").unwrap_or(bare);
+            // The link's own line, and the line before when the link sits alone under "Apply here:".
+            let context = match lines.iter().position(|line| line.contains(bare)) {
+                Some(at) => {
+                    let own = lines[at].replace(&lower, " ").replace(bare, " ");
+                    let alone = own.chars().all(|c| !c.is_alphanumeric());
+                    match at.checked_sub(1) {
+                        Some(before) if alone => format!("{} {own}", lines[before]),
+                        _ => own,
+                    }
+                }
+                None => String::new(),
+            };
+            let mut score = 0;
+            if crate::apply::System::of(link).is_some() || link.contains("linkedin.com/jobs/view/") {
+                score += 3;
+            } else {
+                let host = host_of(link);
+                let path = bare.split_once('/').map_or("", |(_, path)| path);
+                if host.starts_with("jobs.")
+                    || host.starts_with("careers.")
+                    || ["job", "career", "apply", "opening", "position"]
+                        .iter()
+                        .any(|word| path.contains(word))
+                {
+                    score += 2;
+                }
+            }
+            let words: Vec<&str> = context
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect();
+            let says = |phrase: &str| {
+                let phrase: Vec<&str> = phrase.split(' ').collect();
+                match phrase.as_slice() {
+                    [word] => words.iter().any(|said| said.starts_with(word)),
+                    _ => words.windows(phrase.len()).any(|window| window == phrase.as_slice()),
+                }
+            };
+            if APPLY_WORDS.iter().any(|phrase| says(phrase)) {
+                score += 2;
+            }
+            if !role_words.is_empty() && role_words.iter().all(|word| words.contains(&word.as_str())) {
+                score += 1;
+            }
+            (score, link)
+        })
+        .filter(|(score, _)| *score >= 2)
+        .fold(None::<(u32, &String)>, |best, (score, link)| match best {
+            Some((top, _)) if top >= score => best,
+            _ => Some((score, link)),
+        });
+    if let Some((_, link)) = best {
+        return Some(link.clone());
+    }
+    // "Apply below." with one link and nothing else to go on.
+    let asks = text.to_lowercase().contains("apply");
+    match links {
+        [only] if asks => Some(only.clone()),
+        _ => None,
+    }
 }
 
 /// The text of an element, keeping its line breaks and leaving out its buttons.
@@ -1759,6 +1931,7 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
                 text: "We're hiring new grad backend engineers!\nTeam: Storage. Location: Austin, TX\n\nApply below."
                     .into(),
                 complete: true,
+                links: Vec::new(),
             }
         );
         assert!(!posts[0].is_connection());
@@ -1783,6 +1956,79 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
             ..posts[0].clone()
         };
         assert_ne!(other.link(), link);
+    }
+
+    #[test]
+    fn a_post_keeps_the_links_it_gives_and_drops_linkedin_s_own_pages() {
+        let html = r#"<html><body><main>
+<div role="listitem" componentkey="update-card-focusAa11FeedType_FLAGSHIP_SEARCH">
+  <a href="https://www.linkedin.com/in/sam-poster/"><span>Sam Poster</span></a>
+  <p>Engineering Manager at Example Co</p>
+  <span data-testid="expandable-text-box">We're hiring! <a href="https://www.linkedin.com/in/bo/">Bo Partner</a> and I lead Storage.<br>Apply here:<br><a href="https://lnkd.in/gAbC12">https://lnkd.in/gAbC12</a><br>Also see <a href="https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fexample.test%2Fblog&amp;urlhash=x">our blog</a>, www.example.test/team.<br><a href="https://www.linkedin.com/search/results/all/?keywords=%23hiring">#hiring</a> <a href="https://www.linkedin.com/jobs/view/123/">a job</a></span>
+</div>
+</main></body></html>"#;
+        let post = posts_page(html).remove(0);
+        assert_eq!(
+            post.links,
+            [
+                "https://lnkd.in/gAbC12",
+                "https://www.example.test/team",
+                "https://example.test/blog",
+                "https://www.linkedin.com/jobs/view/123/",
+            ]
+        );
+        // The short link sits under "Apply here:"; the LinkedIn job would win if it stood alone.
+        assert_eq!(
+            apply_link(&post.text, &post.links, "Backend Engineer").as_deref(),
+            Some("https://www.linkedin.com/jobs/view/123/")
+        );
+        assert_eq!(
+            apply_link(&post.text, &post.links[..3], "Backend Engineer").as_deref(),
+            Some("https://lnkd.in/gAbC12")
+        );
+    }
+
+    #[test]
+    fn the_apply_link_is_the_one_for_the_role_or_none_when_the_post_gives_none() {
+        let links = |text: &str| links_in_text(text);
+        let several = "Open roles:\nSoftware Engineer (2-5 years) - Apply here: https://lnkd.in/eXV\n\
+                       Senior Software Engineer - Frontend - Apply here: https://lnkd.in/ewK\n\
+                       Software Engineer - Infra/DevOps - Apply here: https://lnkd.in/eRJ.";
+        assert_eq!(
+            apply_link(several, &links(several), "Software Engineer - Infra/DevOps").as_deref(),
+            Some("https://lnkd.in/eRJ")
+        );
+        assert_eq!(
+            apply_link(several, &links(several), "Software Engineer").as_deref(),
+            Some("https://lnkd.in/eXV")
+        );
+        let ats = "We're hiring a backend engineer! Details: https://boards.greenhouse.io/example/jobs/123 \
+                   and our podcast https://example.test/podcast";
+        assert_eq!(
+            apply_link(ats, &links(ats), "Backend Engineer").as_deref(),
+            Some("https://boards.greenhouse.io/example/jobs/123")
+        );
+        let below = "Hiring a platform engineer. Apply below.\nhttps://forms.example.test/x";
+        assert_eq!(
+            apply_link(below, &links(below), "Platform Engineer").as_deref(),
+            Some("https://forms.example.test/x")
+        );
+        let none = "Hiring a platform engineer. DM me. My talk: https://example.test/talk";
+        assert_eq!(apply_link(none, &links(none), "Platform Engineer"), None);
+        assert_eq!(links("(see lnkd.in/abc).").as_slice(), ["https://lnkd.in/abc"]);
+    }
+
+    #[test]
+    fn a_short_link_leads_where_linkedin_s_notice_page_says() {
+        let notice = r#"<html><body><a class="artdeco-button" data-tracking-control-name="external_url_click"
+            href="https://example.keka.com/careers/jobdetails/74122">example.keka.com</a></body></html>"#;
+        assert!(is_short_link("https://lnkd.in/eXVfSWJs"));
+        assert!(!is_short_link("https://example.test/lnkd.in"));
+        assert_eq!(
+            short_link_target(notice).as_deref(),
+            Some("https://example.keka.com/careers/jobdetails/74122")
+        );
+        assert_eq!(short_link_target("<html></html>"), None);
     }
 
     #[test]

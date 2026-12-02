@@ -909,6 +909,12 @@ impl Board {
         cx.notify();
     }
 
+    /// Reads the lists again from the database, as after a job was added somewhere else.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lists = crate::schedule::stored_lists(self.database.as_deref());
+        self.replace(lists.board, window, cx);
+    }
+
     /// Adds the job whose link is in the add box: Maverick reads and scores it off the main
     /// thread, then selects it, so Approve applies to it like any other posting.
     fn add_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -974,7 +980,7 @@ impl Board {
 
     /// Shows the list that holds the posting at `address` and selects it, with the search and the
     /// company filter set aside. False when the board does not list it.
-    fn select_posting(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn select_posting(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         let (order, filter) = (self.order, CompanyFilter::default());
         let reachable = self.outreach.read(cx).reachable();

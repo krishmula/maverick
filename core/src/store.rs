@@ -259,6 +259,9 @@ const MIGRATIONS: &[&str] = &[
         resume_id INTEGER NOT NULL REFERENCES resumes (id) ON DELETE CASCADE
     ) STRICT;
 ",
+    "
+    ALTER TABLE post_readings ADD COLUMN links TEXT NOT NULL DEFAULT '[]';
+",
 ];
 
 pub struct Store {
