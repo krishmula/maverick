@@ -1553,6 +1553,80 @@ async fn background_tab(bridge: &Bridge, connection: bridge::ConnectionId) -> Ta
 }
 
 /// Prints what a fill did to each field.
+/// Fills a live Eightfold application that needs no account, with made-up answers. It uploads a
+/// blank PDF, accepts the site's privacy agreement for it, and never submits. Set
+/// `MAVERICK_E2E_EIGHTFOLD` to a posting's address on such a site.
+#[tokio::test]
+#[ignore = "needs MAVERICK_E2E_CHROME and MAVERICK_E2E_EIGHTFOLD, and reaches a live site"]
+async fn a_live_eightfold_form_is_filled_and_not_submitted() {
+    let posting = std::env::var("MAVERICK_E2E_EIGHTFOLD").expect("MAVERICK_E2E_EIGHTFOLD");
+    let system = System::of(&posting).expect("MAVERICK_E2E_EIGHTFOLD holds a posting's address");
+    assert_eq!(system, System::Eightfold);
+    let Running {
+        bridge,
+        mut states,
+        scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+
+    let resume = scratch.path().join("Ada-Example-Resume.pdf");
+    fs::write(&resume, BLANK_PDF).unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "resume": resume,
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+        "facts": [
+            "Lives in Springfield, Illinois, United States.",
+            "Citizen of Canada. Authorized to work in the United States today on a student visa's training period.",
+            "Will need employer visa sponsorship in the future.",
+            "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
+        ],
+        "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
+        "standing": { "agrees_to_terms": true },
+    }))
+    .unwrap();
+
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&system.posting_address(&posting).unwrap()).await.unwrap();
+    let report = system.fill(&page, &answers).await.unwrap();
+    println!("note: {:?}\nmodel problem: {:?}", report.note, report.model_problem);
+    let outcomes = report.outcomes;
+    print_outcomes(&outcomes);
+    let failed: Vec<&Outcome> = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome.result, FieldResult::Failed(_)))
+        .collect();
+    assert_eq!(failed, Vec::<&Outcome>::new(), "every field with an answer was entered");
+    let filled = |title: &str| {
+        outcomes
+            .iter()
+            .any(|outcome| outcome.title == title && matches!(outcome.result, FieldResult::Filled { .. }))
+    };
+    assert!(filled("Email") && filled("Phone"), "the contact fields were filled");
+    assert!(
+        report.note.as_deref().unwrap_or_default().contains("privacy agreement"),
+        "the privacy agreement for the resume was accepted and reported"
+    );
+
+    let submitted = format!(
+        "!!document.querySelector({})",
+        serde_json::to_string(system.submitted()).unwrap()
+    );
+    assert_eq!(page.evaluate(&submitted).await.unwrap(), false);
+    let address = page.evaluate("location.href").await.unwrap();
+    assert!(
+        address.as_str().unwrap().contains("/careers/apply"),
+        "the tab is still on the application"
+    );
+}
+
 fn print_outcomes(outcomes: &[Outcome]) {
     for outcome in outcomes {
         let required = if outcome.required { "required" } else { "optional" };
