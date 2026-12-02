@@ -1,18 +1,27 @@
 #!/bin/sh
-# Builds Maverick.app, then packs it as a zip and a disk image in target/dist.
+# Builds a universal Maverick.app for Apple silicon and Intel, then packs it as a zip and a disk
+# image in target/dist.
 set -eu
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -n 1)
-arch=$(uname -m)
+targets="aarch64-apple-darwin x86_64-apple-darwin"
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 dist=target/dist
 app="$dist/Maverick.app"
 
-cargo build --release --locked -p maverick
+if command -v rustup >/dev/null; then
+	rustup target add $targets
+fi
+binaries=
+for target in $targets; do
+	cargo build --release --locked -p maverick --target "$target"
+	binaries="$binaries $built/$target/release/maverick"
+done
 
 rm -rf "$dist"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/maverick "$app/Contents/MacOS/maverick"
+lipo -create $binaries -output "$app/Contents/MacOS/maverick"
 cp assets/icon/Maverick.icns "$app/Contents/Resources/Maverick.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,12 +45,13 @@ PLIST
 # Ad hoc signature: Apple Silicon refuses to run unsigned code.
 codesign --force --deep --sign - "$app"
 
-ditto -c -k --keepParent "$app" "$dist/Maverick-$version-$arch.zip"
+ditto -c -k --keepParent "$app" "$dist/Maverick-$version-universal.zip"
 staging=$(mktemp -d)
 cp -R "$app" "$staging/"
 ln -s /Applications "$staging/Applications"
-hdiutil create -quiet -volname Maverick -srcfolder "$staging" -format UDZO -ov "$dist/Maverick-$version-$arch.dmg"
+cp scripts/first-launch.txt "$staging/If Maverick does not open.txt"
+hdiutil create -quiet -volname Maverick -srcfolder "$staging" -format UDZO -ov "$dist/Maverick-$version-universal.dmg"
 rm -rf "$staging"
 
-echo "$dist/Maverick-$version-$arch.dmg"
-echo "$dist/Maverick-$version-$arch.zip"
+echo "$dist/Maverick-$version-universal.dmg"
+echo "$dist/Maverick-$version-universal.zip"

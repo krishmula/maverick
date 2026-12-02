@@ -1,0 +1,13 @@
+How to open Maverick the first time
+
+Maverick is not notarized by Apple, so macOS blocks the first launch with "Maverick Not Opened". This happens once.
+
+1. Drag Maverick into Applications and open it from there. Click Done when macOS blocks it.
+2. Open System Settings, then Privacy & Security.
+3. Scroll down to "Maverick was blocked" and click Open Anyway. Confirm with your password.
+
+Or run this in Terminal, then open Maverick again:
+
+    xattr -dr com.apple.quarantine /Applications/Maverick.app
+
+The app runs on Apple silicon and Intel Macs with macOS 11 or later.

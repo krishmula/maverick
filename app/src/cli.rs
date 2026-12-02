@@ -485,7 +485,7 @@ pub fn ticktick(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 pub fn google(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use maverick_core::google::{self, Client};
 
-    const USAGE: &str = "usage: maverick google client <client id> < secret-file | add | list | check | get <email> <url> | remove <email>";
+    const USAGE: &str = "usage: maverick google client <client file.json> | client <client id> < secret-file | add | list | check | get <email> <url> | remove <email>";
     let file = google::accounts_path().ok_or("this system has no application data directory")?;
     let runtime = runtime()?;
     let client = || -> Result<Client, Box<dyn Error>> {
@@ -494,6 +494,11 @@ pub fn google(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| "no Google OAuth client is stored yet; run `maverick google client <id>` first".into())
     };
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["client", file] if file.ends_with(".json") => {
+            let client = Client::from_file(std::path::Path::new(file))?;
+            runtime.block_on(client.save())?;
+            println!("Stored the OAuth client {} in the Keychain.", client.id);
+        }
         ["client", id] => {
             let mut secret = String::new();
             std::io::stdin().read_line(&mut secret)?;
