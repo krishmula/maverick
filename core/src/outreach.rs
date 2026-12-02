@@ -1470,7 +1470,11 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
                 headline: &post.headline,
                 context: post_context(database, &reading.role, &reading.company, &post.text),
             };
-            match write_draft(profile, &ask).await {
+            let written = match profile.for_message(database, &About::Post(kept.post_link.clone())) {
+                Ok(profile) => write_draft(&profile, &ask).await,
+                Err(why) => Err(why),
+            };
+            match written {
                 Ok(written) => {
                     drafted += 1;
                     run.drafted += 1;
@@ -1584,7 +1588,11 @@ pub async fn try_draft(database: &Path, profile: &Profile, post_link: &str, slot
         headline: &post.headline,
         context: post_context(database, &found.role, &found.company, &post.text),
     };
-    write_draft(profile, &ask).await
+    write_draft(
+        &profile.for_message(database, &About::Post(post_link.to_owned()))?,
+        &ask,
+    )
+    .await
 }
 
 /// True when the saved count says an InMail credit is free. When LinkedIn would have to be asked,
@@ -1751,7 +1759,7 @@ pub async fn draft_for_post(
         headline: &post.headline,
         context: post_context(database, &found.role, &found.company, &post.text),
     };
-    let written = write_draft(profile, &ask).await?;
+    let written = write_draft(&profile.for_message(database, &about)?, &ask).await?;
     let now = Timestamp::now();
     let mut draft = Draft {
         id: 0,
@@ -1913,8 +1921,7 @@ async fn draft_to(
         .into_iter()
         .find(|posting| posting.link == posting_link)
         .ok_or("the posting is no longer in the database")?;
-    let about = About::Posting(posting.link.clone());
-    let profile = &profile.with_resume(&resumes::file_for_message(database, &about, &profile.resume)?)?;
+    let profile = &profile.for_message(database, &About::Posting(posting.link.clone()))?;
     let slot = Slot::to_reach(person.degree.as_deref(), inmail_credit_is_free(database));
     let team = team.map(|team| format!(" on the {team} team")).unwrap_or_default();
     let ask = Ask {
@@ -2150,7 +2157,7 @@ pub async fn redraft(database: &Path, profile: &Profile, id: i64) -> Result<Draf
         headline: &draft.headline,
         context: redraft_context(&about, &draft),
     };
-    let profile = profile.with_resume(&resumes::file_for_message(database, &draft.about, &profile.resume)?)?;
+    let profile = profile.for_message(database, &draft.about)?;
     let written = write_draft(&profile, &ask).await?;
     let now = Timestamp::now();
     store.set_draft_form(id, slot, &written, now).map_err(said)?;

@@ -620,7 +620,14 @@ impl OutreachView {
         };
         let typing = self.typing.clone();
         // The resume goes into a message or an InMail. Without an answers file, the draft is still typed.
-        let answers_resume = self.answers.as_deref().and_then(maverick_core::resumes::answers_resume);
+        let answers_resume = match self.answers.as_deref().map(maverick_core::resumes::answers_resume) {
+            Some(Err(error)) => {
+                self.row_failed(key, format!("{error} Nothing was typed."), cx);
+                return;
+            }
+            Some(Ok(resume)) => resume,
+            None => None,
+        };
         self.run_row(
             key,
             "typing in chrome…",
@@ -1028,7 +1035,12 @@ impl OutreachView {
         let profile = self.profile();
         let auto_apply = maverick_core::auto::is_on(&database);
         let typing = self.typing.clone();
-        let answers_resume = self.answers.as_deref().and_then(maverick_core::resumes::answers_resume);
+        let answers_resume = self
+            .answers
+            .as_deref()
+            .map(maverick_core::resumes::answers_resume)
+            .transpose()
+            .map(Option::flatten);
         let doing = if sweep {
             "checking postings and sweeping hiring posts"
         } else {
@@ -1044,10 +1056,19 @@ impl OutreachView {
                 ];
                 if auto_apply && let (Some(bridge), Ok(profile)) = (&bridge, &profile) {
                     // Chrome has one active tab, so sends wait for any draft being typed.
-                    let _turn = typing.lock().await;
-                    let reached =
-                        maverick_core::auto::reach(&database, profile, bridge.clone(), answers_resume.as_deref());
-                    lines.push(reached.await?.summary());
+                    match &answers_resume {
+                        Ok(answers_resume) => {
+                            let _turn = typing.lock().await;
+                            let reached = maverick_core::auto::reach(
+                                &database,
+                                profile,
+                                bridge.clone(),
+                                answers_resume.as_deref(),
+                            );
+                            lines.push(reached.await?.summary());
+                        }
+                        Err(error) => lines.push(format!("auto-apply sent nothing: {error}")),
+                    }
                 }
                 if sweep {
                     let bridge = bridge.ok_or("Chrome is not connected, so the hiring-post sweep did not run.")?;

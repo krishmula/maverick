@@ -816,8 +816,10 @@ pub fn linkedin(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         ["type", id] => {
             let id: i64 = id.parse().map_err(|_| USAGE)?;
-            let answers_resume =
-                maverick_core::answers_path().and_then(|file| maverick_core::resumes::answers_resume(&file));
+            let answers_resume = match maverick_core::answers_path() {
+                Some(file) => maverick_core::resumes::answers_resume(&file)?,
+                None => None,
+            };
             let typed = runtime()?.block_on(async {
                 outreach::type_approved(&database, chrome().await?, id, answers_resume.as_deref()).await
             })?;

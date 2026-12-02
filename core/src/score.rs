@@ -60,26 +60,20 @@ impl From<&Answers> for Profile {
 }
 
 impl Profile {
-    /// The profile in the answers file, with the voice file beside it when there is one. Its
-    /// background is the text of the default resume.
+    /// The profile in the answers file, with the voice file beside it when there is one.
     pub fn load(answers: &Path) -> Result<Self, String> {
         let mut profile = Self::from(&Answers::load(answers)?);
-        if let Some(default) = crate::resumes::default_file(answers)? {
-            profile = profile.with_resume(&default)?;
-        }
         profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
         Ok(profile)
     }
 
-    /// The profile with the background read from `resume`, so a message says what the resume it
-    /// attaches says.
-    pub fn with_resume(&self, resume: &Path) -> Result<Self, String> {
-        if crate::resumes::same_file(resume, &self.resume) {
-            return Ok(self.clone());
-        }
+    /// The profile a message about `about` is written from: its background is the text of the
+    /// resume the message attaches. `self` is the answers file's profile.
+    pub fn for_message(&self, database: &Path, about: &crate::outreach::About) -> Result<Self, String> {
+        let resume = crate::resumes::file_for_message(database, about, &self.resume)?;
         Ok(Self {
-            resume: resume.to_owned(),
-            background: crate::resumes::text_lines(resume)?,
+            background: crate::resumes::background_of(&resume, &self.resume, &self.background)?,
+            resume,
             ..self.clone()
         })
     }

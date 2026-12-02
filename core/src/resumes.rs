@@ -118,9 +118,13 @@ pub fn file_for_message(database: &Path, about: &About, answers_resume: &Path) -
     file_for(database, &address, answers_resume)
 }
 
-/// The resume the answers file at `answers` names.
-pub fn answers_resume(answers: &Path) -> Option<PathBuf> {
-    Answers::load(answers).ok().map(|answers| answers.resume)
+/// The resume the answers file at `answers` names. `None` when there is no answers file; an answers
+/// file that cannot be read is an error, so a message never goes without its resume unnoticed.
+pub fn answers_resume(answers: &Path) -> Result<Option<PathBuf>, String> {
+    if !answers.exists() {
+        return Ok(None);
+    }
+    Answers::load(answers).map(|answers| Some(answers.resume))
 }
 
 /// The resume a message to a person attaches: the library's default. `answers` is the answers
@@ -181,7 +185,21 @@ pub fn with_resume(answers: Answers, resume: PathBuf) -> Result<Answers, String>
     })
 }
 
-pub fn same_file(one: &Path, other: &Path) -> bool {
+/// The background `resume` gives: the answers file's for the answers file's own resume, else the
+/// resume's text.
+pub fn background_of(
+    resume: &Path,
+    answers_resume: &Path,
+    answers_background: &[String],
+) -> Result<Vec<String>, String> {
+    if same_file(resume, answers_resume) {
+        Ok(answers_background.to_vec())
+    } else {
+        text_lines(resume)
+    }
+}
+
+fn same_file(one: &Path, other: &Path) -> bool {
     one == other
         || matches!(
             (one.canonicalize(), other.canonicalize()),
@@ -242,8 +260,13 @@ fn work_descriptions<'a>(lines: &[&str], work: &'a [Work]) -> Result<Vec<String>
             .ok_or(job)?;
         let mut points: Vec<String> = Vec::new();
         let mut index = start + 1;
-        // The dates and the place come between the title and the first point.
-        while index < lines.len() && !is_point(lines[index]) && !heads(lines[index]) && !is_heading(lines[index]) {
+        // The dates, the place and the company come between the title and the first point.
+        let own_company = |line: &str| line.eq_ignore_ascii_case(job.company.trim());
+        while index < lines.len()
+            && !is_point(lines[index])
+            && (own_company(lines[index]) || !heads(lines[index]))
+            && !is_heading(lines[index])
+        {
             index += 1;
         }
         while index < lines.len() {
@@ -260,6 +283,10 @@ fn work_descriptions<'a>(lines: &[&str], work: &'a [Work]) -> Result<Vec<String>
                 point.push_str(line);
             }
             index += 1;
+        }
+        // A job with no points read is more likely a layout Maverick misread than a job without any.
+        if points.is_empty() {
+            return Err(job);
         }
         descriptions.push(points.join("\n"));
         from = index;
@@ -286,10 +313,37 @@ fn is_point(line: &str) -> bool {
     line.starts_with(['•', '●', '▪', '◦', '∙', '‣', '⁃', '*', '-', '–'])
 }
 
-/// A section's heading, such as `EXPERIENCE` or `WORK & PROJECTS`.
+/// A section's heading, such as `EXPERIENCE`, `WORK & PROJECTS` or `Technical Skills:`.
 fn is_heading(line: &str) -> bool {
-    line.chars().filter(|c| c.is_alphabetic()).count() >= 3
-        && line.chars().all(|c| c.is_uppercase() || matches!(c, ' ' | '&' | '/'))
+    const SECTIONS: [&str; 14] = [
+        "experience",
+        "employment",
+        "projects",
+        "skills",
+        "education",
+        "summary",
+        "certifications",
+        "awards",
+        "publications",
+        "leadership",
+        "activities",
+        "volunteering",
+        "interests",
+        "achievements",
+    ];
+    let shouting = line.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && line.chars().all(|c| c.is_uppercase() || matches!(c, ' ' | '&' | '/'));
+    let words: Vec<String> = line
+        .trim_end_matches(':')
+        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '/' | ','))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    // A heading is a few words, one of them a section's name, such as `Relevant Projects`.
+    let named = (1..=3).contains(&words.len())
+        && words.iter().any(|word| SECTIONS.contains(&word.as_str()))
+        && words.iter().all(|word| word.chars().all(char::is_alphabetic));
+    shouting || named
 }
 
 /// A job's dates, such as `Jun 2026 – Present` or `08/2022 - 07/2025`.
@@ -696,6 +750,16 @@ Languages: Python, CUDA";
             ]
         );
 
+        // Headings in mixed case end a job's points too, so a project is never told as work.
+        let mixed = text
+            .replace("PROJECTS", "Projects")
+            .replace("SKILLS", "Technical Skills:");
+        let mixed: Vec<&str> = mixed.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            work_descriptions(&mixed, &work).unwrap(),
+            work_descriptions(&lines, &work).unwrap()
+        );
+
         // A resume without one of the jobs names it, so no job gets another resume's points.
         let without_intern: Vec<&str> = lines
             .iter()
@@ -705,6 +769,45 @@ Languages: Python, CUDA";
         assert_eq!(
             work_descriptions(&without_intern, &work).unwrap_err().title,
             "Software Engineering Intern"
+        );
+    }
+
+    #[test]
+    fn a_company_named_after_the_title_is_skipped_and_a_job_with_no_points_is_named() {
+        let text = "EXPERIENCE
+Software Engineer Intern
+Acme
+Jun 2026 – Present
+• Served a reranker on one GPU.
+Software Engineer
+Example Co
+Aug 2022 – Jul 2025
+• Built a RAG pipeline.
+Software Engineering Intern
+Example Co
+Feb 2022 – Aug 2022
+• Automated deployments.
+Projects
+• Hibernus: GPU checkpoint-restore.";
+        let lines: Vec<&str> = text.lines().collect();
+        let work = jobs();
+        assert_eq!(
+            work_descriptions(&lines, &work).unwrap(),
+            [
+                "• Served a reranker on one GPU.",
+                "• Built a RAG pipeline.",
+                "• Automated deployments."
+            ]
+        );
+
+        let pointless: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| *line != "• Built a RAG pipeline.")
+            .collect();
+        assert_eq!(
+            work_descriptions(&pointless, &work).unwrap_err().title,
+            "Software Engineer"
         );
     }
 
