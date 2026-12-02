@@ -1,6 +1,6 @@
 [package]
 name = "maverick-core"
-version = "0.10.1"
+version = "0.10.2"
 description = "Everything in Maverick except the window"
 edition = "2024"
 publish = false
