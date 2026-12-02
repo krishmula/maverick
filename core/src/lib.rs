@@ -10,6 +10,7 @@ pub mod calendar;
 pub mod chats;
 pub mod credentials;
 pub mod description;
+pub mod eightfold;
 pub mod extension;
 pub mod funnel;
 pub mod google;

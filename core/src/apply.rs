@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::amazon;
 use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered};
 use crate::ashby;
+use crate::eightfold;
 use crate::greenhouse;
 use crate::icims;
 use crate::jobs::Application;
@@ -29,6 +30,7 @@ pub enum System {
     Workday,
     Icims,
     Amazon,
+    Eightfold,
 }
 
 impl System {
@@ -41,6 +43,7 @@ impl System {
             .or_else(|| workday::is_posting(address).then_some(Self::Workday))
             .or_else(|| icims::is_posting(address).then_some(Self::Icims))
             .or_else(|| amazon::is_posting(address).then_some(Self::Amazon))
+            .or_else(|| eightfold::is_posting(address).then_some(Self::Eightfold))
     }
 
     /// The posting's address without anything a tracker or a campaign added to it.
@@ -52,6 +55,7 @@ impl System {
             Self::Workday => workday::posting_address(address),
             Self::Icims => icims::posting_address(address),
             Self::Amazon => amazon::posting_address(address),
+            Self::Eightfold => eightfold::posting_address(address),
         }
     }
 
@@ -64,6 +68,7 @@ impl System {
             Self::Workday => workday::form_address(address),
             Self::Icims => icims::form_address(address),
             Self::Amazon => amazon::form_address(address),
+            Self::Eightfold => eightfold::form_address(address),
         }
     }
 
@@ -83,6 +88,11 @@ impl System {
                 Some(posting) => matches!(crate::description::get(&posting).await, Ok((404 | 410, _))),
                 None => false,
             },
+            // Eightfold's public data on a posting answers 404 once the posting is gone.
+            Self::Eightfold => match eightfold::job_data_address(address) {
+                Some(data) => matches!(crate::description::get(&data).await, Ok((404, _))),
+                None => false,
+            },
             Self::Workday | Self::Amazon => false,
         }
     }
@@ -96,6 +106,7 @@ impl System {
             Self::Workday => workday::SUBMITTED,
             Self::Icims => icims::SUBMITTED,
             Self::Amazon => amazon::SUBMITTED,
+            Self::Eightfold => eightfold::SUBMITTED,
         }
     }
 
@@ -107,6 +118,7 @@ impl System {
             Self::Workday => "Workday",
             Self::Icims => "iCIMS",
             Self::Amazon => "Amazon",
+            Self::Eightfold => "Eightfold",
         }
     }
 
@@ -126,7 +138,7 @@ impl System {
                     return button && button.getClientRects().length > 0 && !button.disabled ? button : null;
                 })()"#
             }
-            Self::Icims | Self::Amazon => "null",
+            Self::Icims | Self::Amazon | Self::Eightfold => "null",
             Self::Ashby | Self::Greenhouse => {
                 r#"(() => {
                     const found = [...document.querySelectorAll("button")].filter((button) =>
@@ -152,7 +164,7 @@ impl System {
     /// Call this only for a report that `Report::held_for_the_user` lets through. It never
     /// presses twice: a press that is not confirmed is left for the user to look at.
     pub async fn submit(self, page: &Page) -> Result<Sent, FillError> {
-        if matches!(self, Self::Icims | Self::Amazon) {
+        if matches!(self, Self::Icims | Self::Amazon | Self::Eightfold) {
             let name = self.name();
             return Ok(Sent::Unconfirmed(format!(
                 "Maverick filled the {name} application up to its last step. It leaves the submit on {name} to you \
@@ -233,6 +245,7 @@ impl System {
             Self::Workday => workday::fill(page, answers).await,
             Self::Icims => icims::fill(page, answers).await,
             Self::Amazon => amazon::fill(page, answers).await,
+            Self::Eightfold => eightfold::fill(page, answers).await,
         }
     }
 }

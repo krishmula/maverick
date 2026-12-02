@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::text::{decoded, plain};
-use crate::{apply, ashby, greenhouse, workday};
+use crate::{apply, ashby, eightfold, greenhouse, workday};
 
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)";
@@ -26,6 +26,7 @@ pub enum Source {
     Lever,
     Workday,
     Amazon,
+    Eightfold,
 }
 
 impl Source {
@@ -38,6 +39,7 @@ impl Source {
             _ if ashby::is_posting(address) => Self::Ashby,
             _ if greenhouse::is_posting(address) => Self::Greenhouse,
             _ if workday::is_posting(address) => Self::Workday,
+            _ if eightfold::is_posting(address) => Self::Eightfold,
             _ => return None,
         })
     }
@@ -104,6 +106,11 @@ pub async fn fetch(address: &str) -> Result<Fetched, String> {
             let api = format!("https://www.amazon.jobs/en/search.json?job_id_icims[]={id}&result_limit=5");
             let (status, body) = get(&api).await?;
             amazon_reply(status, &body, id)
+        }
+        Source::Eightfold => {
+            let api = eightfold::job_data_address(address).ok_or("not an Eightfold posting")?;
+            let (status, body) = get(&api).await?;
+            eightfold_reply(status, &body)
         }
     }
 }
@@ -339,6 +346,31 @@ fn workday_reply(status: u16, body: &str) -> Result<Fetched, String> {
     })
 }
 
+// Eightfold: the posting's public data, which the career site's own pages read.
+
+fn eightfold_reply(status: u16, body: &str) -> Result<Fetched, String> {
+    if status == 404 {
+        return Ok(Fetched::Closed);
+    }
+    let posting = json(status, body)?;
+    let places: Vec<String> = posting["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(text_of)
+        .collect();
+    open(Description {
+        title: text_of(&posting["posting_name"])
+            .or_else(|| text_of(&posting["name"]))
+            .unwrap_or_default(),
+        location: (!places.is_empty())
+            .then(|| places.join("; "))
+            .or_else(|| text_of(&posting["location"])),
+        text: plain(posting["job_description"].as_str().unwrap_or("")),
+        address: None,
+    })
+}
+
 // Amazon: the search API finds one posting by its number.
 
 fn amazon_id(address: &str) -> Option<&str> {
@@ -460,6 +492,10 @@ mod tests {
             (
                 "https://www.amazon.jobs/en/jobs/3012345/software-dev-engineer",
                 Some(Source::Amazon),
+            ),
+            (
+                "https://example.eightfold.ai/careers/job/137484449509",
+                Some(Source::Eightfold),
             ),
             ("https://careers.example.com/jobs/42", None),
         ];
@@ -595,6 +631,21 @@ mod tests {
         }] });
         let got = description(amazon_reply(200, &hit.to_string(), "3012345").unwrap());
         assert!(got.text.ends_with("Basic qualifications:\n- 1+ years of coding"));
+    }
+
+    #[test]
+    fn eightfold_reads_the_posting_and_says_closed_on_404() {
+        let posting = json!({
+            "name": "Engineer II", "posting_name": "Engineer", "location": "Austin",
+            "locations": ["Austin, Texas, United States", "Remote"],
+            "job_description": format!("<p>{FILLER}</p>"),
+        });
+        let got = description(eightfold_reply(200, &posting.to_string()).unwrap());
+        assert_eq!(got.title, "Engineer");
+        assert_eq!(got.location.as_deref(), Some("Austin, Texas, United States; Remote"));
+        assert!(got.text.starts_with("We are looking"), "{}", got.text);
+        let gone = json!({ "message": "Job with ID 1 not found" });
+        assert_eq!(eightfold_reply(404, &gone.to_string()), Ok(Fetched::Closed));
     }
 
     #[test]
