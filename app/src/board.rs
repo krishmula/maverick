@@ -32,9 +32,10 @@ use maverick_core::jobs::{
 };
 use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
+use maverick_core::paste::{self, Added};
 use maverick_core::platform::{Platform, address_of};
 use maverick_core::resumes::{self, Reason};
-use maverick_core::score::APPLY_READY;
+use maverick_core::score::{APPLY_READY, Profile};
 use maverick_core::store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -646,6 +647,13 @@ impl ListDelegate for Rows {
     }
 }
 
+/// What adding a pasted job is doing.
+enum Adding {
+    Working,
+    /// What it came to.
+    Said(Signal, String),
+}
+
 pub struct Board {
     browser: Entity<Browser>,
     outreach: Entity<OutreachView>,
@@ -656,6 +664,10 @@ pub struct Board {
     filter: CompanyFilter,
     /// The search box over both lists.
     search: Entity<InputState>,
+    /// The box a job's link is pasted into to add it.
+    adder: Entity<InputState>,
+    /// What adding a pasted job is doing, or what it came to.
+    adding: Option<Adding>,
     /// Where the hidden companies are saved.
     filter_file: Option<PathBuf>,
     /// Each set of decisions made in this run, newest last, with the decision each replaced.
@@ -702,7 +714,17 @@ impl Board {
                 .placeholder("Search: amazon, apple")
                 .clean_on_escape()
         });
+        let adder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste a job link to add it")
+                .clean_on_escape()
+        });
         let _subscriptions = vec![
+            cx.subscribe_in(&adder, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_job(window, cx);
+                }
+            }),
             cx.subscribe_in(
                 &search,
                 window,
@@ -741,6 +763,8 @@ impl Board {
             resumes,
             filter: CompanyFilter::load(filter_file.as_deref()),
             search,
+            adder,
+            adding: None,
             filter_file,
             browser,
             outreach,
@@ -883,6 +907,96 @@ impl Board {
             select_row(list, 0, window, cx);
         });
         cx.notify();
+    }
+
+    /// Adds the job whose link is in the add box: Maverick reads and scores it off the main
+    /// thread, then selects it, so Approve applies to it like any other posting.
+    fn add_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.adding, Some(Adding::Working)) {
+            return;
+        }
+        let pasted = self.adder.read(cx).value().to_string();
+        if let Err(why) = paste::pasted_job_link(&pasted) {
+            self.adding = Some(Adding::Said(Signal::Failed, why));
+            cx.notify();
+            return;
+        }
+        let Some(database) = self.database.clone() else {
+            self.adding = Some(Adding::Said(
+                Signal::Failed,
+                "This system has no application data directory.".into(),
+            ));
+            cx.notify();
+            return;
+        };
+        let answers = self.browser.read(cx).answers_file();
+        self.adding = Some(Adding::Working);
+        cx.notify();
+        let done = self.browser.read(cx).background().spawn(async move {
+            let profile = answers.and_then(|answers| Profile::load_optional(&answers).ok().flatten());
+            let added = paste::add_job(&database, profile.as_ref(), &pasted).await?;
+            let lists = tokio::task::spawn_blocking(move || crate::schedule::stored_lists(Some(&database)))
+                .await
+                .map_err(|stopped| stopped.to_string())?;
+            Ok::<_, String>((added, lists.board))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = done.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
+            this.update_in(cx, |this, window, cx| {
+                this.adding = Some(match outcome {
+                    Ok((added, data)) => {
+                        this.adder.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.replace(data, window, cx);
+                        let (posting, new) = match added {
+                            Added::New(posting) => (posting, true),
+                            Added::Known(posting) => (posting, false),
+                        };
+                        let role = format!("{} at {}", posting.title, posting.company);
+                        let said = if posting.stage == Stage::Applied {
+                            format!("You already applied to {role}.")
+                        } else if !this.select_posting(&address_of(&posting), window, cx) {
+                            format!("Maverick has {role}, but the Jobs tab does not list it.")
+                        } else if new {
+                            format!("Added {role}. Approve it to apply.")
+                        } else {
+                            format!("Maverick already had {role}; it is selected.")
+                        };
+                        Adding::Said(Signal::Done, said)
+                    }
+                    Err(why) => Adding::Said(Signal::Failed, why),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows the list that holds the posting at `address` and selects it, with the search and the
+    /// company filter set aside. False when the board does not list it.
+    fn select_posting(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.search.update(cx, |search, cx| search.set_value("", window, cx));
+        let (order, filter) = (self.order, CompanyFilter::default());
+        let reachable = self.outreach.read(cx).reachable();
+        let shown = self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            let Some(section) = rows
+                .all()
+                .find(|entry| entry.address == address)
+                .map(|entry| rows.section_of(entry))
+            else {
+                return false;
+            };
+            rows.section = section;
+            rows.search = Search::default();
+            rows.refilter(&filter);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
+            let row = rows.entries.iter().position(|entry| entry.address == address);
+            select_row(list, row.unwrap_or(0), window, cx);
+            row.is_some()
+        });
+        cx.notify();
+        shown
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1467,9 +1581,10 @@ impl Board {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Letters typed into a draft or the search are text, not decisions.
-        let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
-        if self.outreach.read(cx).is_editing() || searching {
+        // Letters typed into a draft, the search or the add box are text, not decisions.
+        let typing = self.search.read(cx).focus_handle(cx).is_focused(window)
+            || self.adder.read(cx).focus_handle(cx).is_focused(window);
+        if self.outreach.read(cx).is_editing() || typing {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -1494,6 +1609,59 @@ impl Board {
     }
 
     /// The board's controls: which list, its order, and undo.
+    /// The box a job's link is pasted into, its add button, and what the last add came to.
+    fn add_box(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let button = match self.adding {
+            Some(Adding::Working) => ui::boxed("reading the job…", palette.signal(Signal::Model)).into_any_element(),
+            _ => ui::button("add-job", "Add the job", ui::primary_face("add", None, palette))
+                .on_click(cx.listener(|this, _, window, cx| this.add_job(window, cx)))
+                .into_any_element(),
+        };
+        let said = match &self.adding {
+            Some(Adding::Said(signal, text)) => Some((*signal, text.clone())),
+            _ => None,
+        };
+        v_flex()
+            .flex_none()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.adder)
+                                .id("job-adder")
+                                .aria_label("Paste a job link to add it")
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(button),
+            )
+            .children(said.map(|(signal, text)| {
+                h_flex()
+                    .id("job-added")
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(text.clone())
+                    .items_start()
+                    .gap(px(8.))
+                    .child(ui::square(palette.signal(signal)).mt(px(5.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(palette.signal(signal))
+                            .child(SharedString::from(text)),
+                    )
+            }))
+    }
+
     fn toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let rows = self.list.read(cx).delegate();
         let section = rows.section;
@@ -2313,6 +2481,7 @@ impl Render for Board {
                                             .cleanable(true),
                                     ),
                             )
+                            .child(self.add_box(&palette, cx))
                             .child(div().flex_1().min_h_0().child(List::new(&self.list))),
                     )
                     .child(
@@ -3079,6 +3248,108 @@ mod tests {
             assert!(window.try_find("marked-count").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_pasted_link_to_a_job_scoring_skipped_brings_it_back_selected(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let skipped = Posting {
+            notes: Some("Skipped - title".into()),
+            address: Some(ASHBY.into()),
+            ..posting("https://simplify.jobs/p/9", "Set aside", Stage::Skipped, None, "20")
+        };
+        let postings = vec![
+            posting(READY_ASHBY, "Ready", Stage::Review, Some(90), "10"),
+            posting(HIGH_ASHBY, "High", Stage::Review, Some(80), "10"),
+            skipped,
+        ];
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, None, cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(640.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let said = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("job-added")
+                    .and_then(|label| label.label().map(str::to_owned))
+            })
+            .unwrap()
+        };
+
+        // Text that is not a link is refused before anything is read.
+        cx.update_window(window, |_, window, cx| {
+            board.update(cx, |board, cx| {
+                board
+                    .adder
+                    .update(cx, |input, cx| input.set_value("Set aside at Example Co", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("add-job", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            said(cx).as_deref(),
+            Some("That is not a link. Copy the job's address from the browser and paste it here.")
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            board.update(cx, |board, cx| {
+                let pasted = format!("{ASHBY}/application?utm_source=friend");
+                board.adder.update(cx, |input, cx| input.set_value(pasted, window, cx));
+            });
+            window.click("add-job", cx);
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while said(cx).is_none_or(|text| text.starts_with("That is not")) {
+            assert!(Instant::now() < deadline, "timed out waiting for the add");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            said(cx).as_deref(),
+            Some("Maverick already had Set aside at Example Co; it is selected.")
+        );
+        let selected = board.read_with(cx, |board, cx| {
+            board.selected_entry(cx).map(|entry| entry.title.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("Set aside"));
+        let held = Store::open(&database).unwrap().postings().unwrap();
+        assert_eq!(held.len(), 3);
+        assert!(held.iter().all(|posting| posting.stage == Stage::Review));
+        let pasted_box = board.read_with(cx, |board, cx| board.adder.read(cx).value().to_string());
+        assert_eq!(pasted_box, "");
     }
 
     #[gpui_kit::test]

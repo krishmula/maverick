@@ -339,6 +339,7 @@ A decision goes only into a row whose Status still says Found when Maverick writ
 - Sort by **latest** found, by **top score** (apply-ready first, the default), or by **outreach** (postings with someone to reach first, then by top score). Decided rows always sort below pending ones.
 - Press `a` to approve the selected posting and `s` to skip it, or click **approve** or **skip**. The selection moves to the next pending posting. `⌘Z` or **undo** takes back the last decision.
 - **Submitted** lists the applications, latest first or by company.
+- To add a job Maverick did not find, paste its link in the box under the search and press Enter or **add**. Maverick reads the posting, scores it, and selects it in **Pending**, so **approve** applies to it like any other posting. A pasted job stays in Pending even when scoring would skip it; the verdict says why. A job Maverick already holds is selected instead of added again. A closed posting is refused.
 
 ### Auto-submit
 
