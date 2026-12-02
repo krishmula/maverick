@@ -218,6 +218,7 @@ const BOARDS_BY_HOST: &[&str] = &[
     "breezy.hr",
     "applytojob.com",
     "oraclecloud.com",
+    "eightfold.ai",
 ];
 
 /// A company name read from the job's address, for a site that does not say it.
@@ -293,6 +294,7 @@ mod tests {
             ("https://job-boards.greenhouse.io/example/jobs/1", "Example"),
             ("https://example.wd5.myworkdayjobs.com/Careers/job/x", "Example"),
             ("https://careers-example.icims.com/jobs/1/job", "Example"),
+            ("https://example.eightfold.ai/careers/job/137484449509", "Example"),
             ("https://jobs.example.com/en/position/1/detail", "Example"),
             ("https://www.example.co/careers/42", "Example"),
         ] {

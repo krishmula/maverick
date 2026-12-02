@@ -378,6 +378,7 @@ fn eightfold_reply(status: u16, body: &str) -> Result<Fetched, String> {
             .or_else(|| text_of(&posting["location"])),
         text: plain(posting["job_description"].as_str().unwrap_or("")),
         address: None,
+        company: None,
     })
 }
 
