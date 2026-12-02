@@ -26,6 +26,7 @@ pub mod mav;
 pub mod model;
 pub mod outreach;
 pub mod page;
+pub mod paste;
 pub mod platform;
 pub mod providers;
 pub mod relay;

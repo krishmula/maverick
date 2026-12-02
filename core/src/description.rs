@@ -61,6 +61,8 @@ pub struct Description {
     pub text: String,
     /// The posting's own address, when the source is a board that links to it.
     pub address: Option<String>,
+    /// The hiring company's name, when the source gives one.
+    pub company: Option<String>,
 }
 
 /// Reads the posting at `address`. An address no source covers is an error.
@@ -206,6 +208,7 @@ fn simplify(status: u16, page: &str) -> Result<Fetched, String> {
         location: (!locations.is_empty()).then(|| locations.join("; ")),
         text: text.trim().to_owned(),
         address: None,
+        company: text_of(&posting["job"]["company"]["name"]),
     })
 }
 
@@ -255,6 +258,7 @@ fn ashby_page(status: u16, page: &str) -> Result<Fetched, String> {
         location: (!places.is_empty()).then(|| places.join("; ")),
         text,
         address: None,
+        company: text_of(&data["organization"]["name"]),
     })
 }
 
@@ -277,6 +281,7 @@ fn greenhouse_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: text_of(&job["location"]["name"]),
         text: plain(&decoded(job["content"].as_str().unwrap_or(""))),
         address: None,
+        company: text_of(&job["company_name"]),
     })
 }
 
@@ -316,6 +321,7 @@ fn lever_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: text_of(&posting["categories"]["location"]),
         text,
         address: None,
+        company: None,
     })
 }
 
@@ -343,6 +349,10 @@ fn workday_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: (!places.is_empty()).then(|| places.join("; ")),
         text: plain(info["jobDescription"].as_str().unwrap_or("")),
         address: None,
+        // Workday adds a legal suffix after an underscore, such as `Example, Inc._USA Company`.
+        company: text_of(&reply["hiringOrganization"]["name"])
+            .map(|name| name.split('_').next().unwrap_or_default().trim().to_owned())
+            .filter(|name| !name.is_empty()),
     })
 }
 
@@ -368,6 +378,7 @@ fn eightfold_reply(status: u16, body: &str) -> Result<Fetched, String> {
             .or_else(|| text_of(&posting["location"])),
         text: plain(posting["job_description"].as_str().unwrap_or("")),
         address: None,
+        company: None,
     })
 }
 
@@ -403,6 +414,7 @@ fn amazon_reply(status: u16, body: &str, id: &str) -> Result<Fetched, String> {
         location: text_of(&job["normalized_location"]).or_else(|| text_of(&job["location"])),
         text,
         address: None,
+        company: Some("Amazon".to_owned()),
     })
 }
 
@@ -537,11 +549,13 @@ mod tests {
             "desirable": ["Kubernetes"],
             "locations": [{ "value": "Austin, TX" }, { "value": "Remote in USA" }],
             "url": "https://simplify.jobs/jobs/click/1",
+            "job": { "company": { "name": "Example Co" } },
         } } } });
         let page = format!("<html><script id=\"__NEXT_DATA__\" type=\"application/json\">{data}</script></html>");
         let got = description(simplify(200, &page).unwrap());
         assert_eq!(got.title, "Backend Engineer");
         assert_eq!(got.location.as_deref(), Some("Austin, TX; Remote in USA"));
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
         assert!(got.text.starts_with("We are looking"));
         assert!(
             got.text
@@ -558,7 +572,7 @@ mod tests {
 
     #[test]
     fn an_ashby_page_gives_the_posting_and_a_null_posting_is_closed() {
-        let data = json!({ "organization": {}, "posting": {
+        let data = json!({ "organization": { "name": "Example Co" }, "posting": {
             "title": "Platform Engineer",
             "locationName": "New York",
             "secondaryLocationNames": ["Remote - US"],
@@ -571,6 +585,7 @@ mod tests {
         assert_eq!(got.title, "Platform Engineer");
         assert_eq!(got.location.as_deref(), Some("New York; Remote - US"));
         assert!(got.text.ends_with("Workplace: Hybrid"));
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
 
         let closed = format!(
             "<script>\n  window.__appData = {};\n</script>",
@@ -583,11 +598,13 @@ mod tests {
     fn greenhouse_content_is_unescaped_before_its_markup_is_removed() {
         let body = json!({
             "title": "Software Engineer",
+            "company_name": "Example Co",
             "location": { "name": "Remote" },
             "content": format!("&lt;p&gt;{FILLER} &amp;amp; more&lt;/p&gt;"),
         });
         let got = description(greenhouse_reply(200, &body.to_string()).unwrap());
         assert!(got.text.ends_with("AWS. & more"), "{}", got.text);
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
         assert_eq!(greenhouse_reply(404, ""), Ok(Fetched::Closed));
     }
 
@@ -613,11 +630,10 @@ mod tests {
     fn workday_and_amazon_say_closed_when_the_posting_is_gone() {
         let open_job = json!({ "jobPostingInfo": {
             "title": "Engineer", "location": "Austin", "canApply": true, "jobDescription": format!("<p>{FILLER}</p>"),
-        } });
-        assert_eq!(
-            description(workday_reply(200, &open_job.to_string()).unwrap()).title,
-            "Engineer"
-        );
+        }, "hiringOrganization": { "name": "Example, Inc._USA Company" } });
+        let got = description(workday_reply(200, &open_job.to_string()).unwrap());
+        assert_eq!(got.title, "Engineer");
+        assert_eq!(got.company.as_deref(), Some("Example, Inc."));
         let shut = json!({ "jobPostingInfo": { "title": "Engineer", "canApply": false } });
         assert_eq!(workday_reply(200, &shut.to_string()), Ok(Fetched::Closed));
 
