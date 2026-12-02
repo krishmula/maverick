@@ -78,6 +78,8 @@ pub struct MainView {
     band: Band,
     /// What the last funnel pass did, for the bar.
     funnel_status: Option<String>,
+    pending_funnel: Option<Funnel>,
+    background_started: bool,
     _funnel: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _drift: Task<()>,
@@ -107,6 +109,7 @@ impl MainView {
         let setup = cx.new(|cx| Setup::new(connections.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&setup, window, |this, _, _: &Finished, window, cx| {
+                this.start_pending_background(window, cx);
                 this.show(Showing::Settings, window, cx);
             }),
             cx.subscribe_in(&connections, window, |this, _, _: &OpenSetup, window, cx| {
@@ -171,6 +174,8 @@ impl MainView {
             followed_up: 0,
             band: Band::new(cells),
             funnel_status: None,
+            pending_funnel: None,
+            background_started: false,
             _funnel: None,
             _subscriptions,
             _drift,
@@ -361,6 +366,25 @@ impl MainView {
                         cx,
                     )),
             )
+    }
+
+    /// Starts the funnel and outreach schedules, or holds them until first-run Setup finishes.
+    pub fn start_background(&mut self, funnel: Option<Funnel>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_funnel = funnel;
+        if self.showing != Showing::Setup {
+            self.start_pending_background(window, cx);
+        }
+    }
+
+    fn start_pending_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.background_started {
+            return;
+        }
+        if let Some(funnel) = self.pending_funnel.take() {
+            self.background_started = true;
+            self.run_funnel(funnel, window, cx);
+            self.run_outreach(window, cx);
+        }
     }
 
     /// Runs the funnel a minute from now and then every hour, and shows what each pass found.

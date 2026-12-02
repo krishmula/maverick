@@ -22,6 +22,7 @@ use maverick_core::store::Store;
 use maverick_core::ticktick::{self, Project, Settings};
 use tokio::runtime::Handle;
 
+use crate::answers::AnswersEditor;
 use crate::browser::Browser;
 use crate::models::Models;
 use crate::pane_widths::Pane;
@@ -37,6 +38,7 @@ pub enum Section {
     TickTick,
     Google,
     Chrome,
+    Answers,
 }
 
 /// Which panel of Settings shows.
@@ -45,15 +47,17 @@ pub enum Panel {
     /// Google, TickTick and Chrome.
     Connections,
     Models,
+    Answers,
     Resumes,
     AutoApply,
     Stats,
 }
 
 impl Panel {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Connections,
         Self::Models,
+        Self::Answers,
         Self::Resumes,
         Self::AutoApply,
         Self::Stats,
@@ -63,6 +67,7 @@ impl Panel {
         match self {
             Self::Connections => "connections",
             Self::Models => "models",
+            Self::Answers => "answers",
             Self::Resumes => "resumes",
             Self::AutoApply => "auto-apply",
             Self::Stats => "stats",
@@ -114,6 +119,7 @@ pub struct Connections {
     /// Sources that have sent no posting for longer than they usually go.
     quiet: Vec<QuietSource>,
     models: Entity<Models>,
+    answers: Entity<AnswersEditor>,
     label: Entity<InputState>,
     token: Entity<InputState>,
     client_id: Entity<InputState>,
@@ -141,6 +147,9 @@ impl Connections {
                 .clean_on_escape()
         });
         let models = cx.new(|cx| Models::new(background.clone(), window, cx));
+        let answers_file = browser.read(cx).answers_file();
+        let database = browser.read(cx).database();
+        let answers = cx.new(|cx| AnswersEditor::new(answers_file, database, window, cx));
         let _subscriptions = vec![
             cx.subscribe_in(&label, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -154,6 +163,7 @@ impl Connections {
                 }
             }),
             cx.observe(&browser, |_, _, cx| cx.notify()),
+            cx.observe(&answers, |_, _, cx| cx.notify()),
             cx.subscribe(&company_search, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
         Self {
@@ -173,6 +183,7 @@ impl Connections {
             stats: None,
             quiet: Vec::new(),
             models,
+            answers,
             label,
             token,
             client_id,
@@ -191,13 +202,19 @@ impl Connections {
         cx.notify();
     }
 
+    /// Saves unsaved edits in the answers editor when finishing Setup.
+    pub fn save_answers_if_dirty(&mut self, cx: &mut Context<Self>) {
+        self.answers.update(cx, |answers, cx| answers.save_if_dirty(cx));
+    }
+
     /// What the first-run guide reports for each step: true once the step needs nothing more.
     pub fn is_set_up(&self, section: Section, cx: &gpui_kit::App) -> bool {
         match section {
-            Section::Models => self.models.read(cx).any_ready(),
+            Section::Models => self.models.read(cx).all_jobs_ready(),
             Section::TickTick => matches!(self.ticktick, TickTick::Ready(_)),
             Section::Google => !self.accounts.is_empty(),
             Section::Chrome => matches!(self.browser.read(cx).state(), BrowserState::Connected { .. }),
+            Section::Answers => self.answers.read(cx).is_ready(),
         }
     }
 
@@ -239,6 +256,7 @@ impl Connections {
         self.reload_scope(cx);
         self.reload_stats(cx);
         self.models.update(cx, |models, cx| models.refresh(window, cx));
+        self.answers.update(cx, |answers, cx| answers.refresh(window, cx));
         let client = self.background.spawn(Client::stored());
         let lists = self.background.spawn(async {
             match ticktick::stored_token().await? {
@@ -734,6 +752,9 @@ impl Render for Connections {
             Panel::Models => content("models-page")
                 .child(status)
                 .child(self.section(Section::Models, &palette, cx)),
+            Panel::Answers => content("answers-page")
+                .child(status)
+                .child(self.section(Section::Answers, &palette, cx)),
             Panel::Resumes => content("resumes-page")
                 .child(status)
                 .child(Library::shared(self.browser.read(cx).database(), cx)),
@@ -770,6 +791,7 @@ impl Connections {
             Section::TickTick => self.ticktick(palette, cx).into_any_element(),
             Section::Models => self.models.clone().into_any_element(),
             Section::Chrome => self.chrome(palette, cx).into_any_element(),
+            Section::Answers => self.answers.clone().into_any_element(),
         }
     }
 
@@ -1216,21 +1238,58 @@ impl Connections {
                 .child(status_line("chrome-status", &chrome, palette.signal(chrome_signal))),
         );
         if chrome_signal != Signal::Done {
-            let folder = self
-                .browser
-                .read(cx)
-                .extension_dir()
-                .map(|dir| dir.display().to_string());
-            section = section
-                .child(
-                    ui::serif(
-                        "Maverick fills forms through its Chrome extension. Open chrome://extensions in Chrome, \
-                         turn on Developer mode, then drag the extension folder onto that page.",
-                    )
-                    .text_color(palette.muted)
-                    .max_w(px(620.)),
+            section = section.child(
+                ui::serif(
+                    "Maverick fills forms through its browser extension. Open chrome://extensions in Chrome \
+                     or any Chromium browser (Arc, Brave, Vivaldi, Edge), turn on Developer mode, then drag \
+                     the extension folder onto that page.",
                 )
-                .children(folder.ok().map(|folder| ui::caps(folder).text_color(palette.faint)));
+                .text_color(palette.muted)
+                .max_w(px(620.)),
+            );
+            match self.browser.read(cx).extension_dir() {
+                Ok(dir) => {
+                    let folder = dir.to_owned();
+                    section = section.child(
+                        h_flex()
+                            .gap_3()
+                            .p_2()
+                            .max_w(px(620.))
+                            .border_1()
+                            .border_color(palette.line)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(SharedString::from(folder.display().to_string())),
+                            )
+                            .child(
+                                ui::button(
+                                    "settings-show-extension-folder",
+                                    "Show folder",
+                                    ui::primary_face("show folder", None, palette),
+                                )
+                                .on_click(move |_, _, cx| cx.reveal_path(&folder)),
+                            ),
+                    );
+                }
+                Err(error) => {
+                    let error = error.to_owned();
+                    section = section.child(
+                        div()
+                            .id("settings-extension-error")
+                            .test_support()
+                            .aria_label(error.clone())
+                            .child(
+                                ui::serif(error)
+                                    .text_color(palette.signal(Signal::Failed))
+                                    .max_w(px(620.)),
+                            ),
+                    );
+                }
+            }
         }
         section
     }
@@ -1675,6 +1734,72 @@ mod tests {
             assert_eq!(
                 window.find("stats-posts-poster elsewhere").label(),
                 Some("poster elsewhere 5")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chrome_section_shows_folder_button_or_extension_error(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+
+        let ok_browser = cx.update(|cx| {
+            cx.new(|cx| {
+                crate::browser::Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background.clone(),
+                    Ok("/tmp/maverick-extension".into()),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        });
+        let (ok_window, _view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Connections::new(ok_browser, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(ok_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("settings-show-extension-folder").label(),
+                Some("Show folder")
+            );
+            assert!(window.try_find("settings-extension-error").is_none());
+        })
+        .unwrap();
+
+        let err_browser = cx.update(|cx| {
+            cx.new(|cx| {
+                crate::browser::Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Err("No Chromium browser profile folder was found.".into()),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        });
+        let (err_window, _view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Connections::new(err_browser, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(err_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-show-extension-folder").is_none());
+            assert_eq!(
+                window.find("settings-extension-error").label(),
+                Some("No Chromium browser profile folder was found.")
             );
         })
         .unwrap();

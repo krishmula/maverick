@@ -67,6 +67,16 @@ impl Profile {
         Ok(profile)
     }
 
+    /// The profile in the answers file, or `None` when the file does not exist yet.
+    pub fn load_optional(answers: &Path) -> Result<Option<Self>, String> {
+        let Some(loaded) = Answers::load_optional(answers)? else {
+            return Ok(None);
+        };
+        let mut profile = Self::from(&loaded);
+        profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
+        Ok(Some(profile))
+    }
+
     /// The profile a message about `about` is written from: its background is the text of the
     /// resume the message attaches. `self` is the answers file's profile.
     pub fn for_message(&self, database: &Path, about: &crate::outreach::About) -> Result<Self, String> {
@@ -610,5 +620,12 @@ mod tests {
         assert_eq!(reading.min_years, None);
         let bad = json!({ "sponsorship": "maybe" });
         assert!(serde_json::from_value::<Reading>(bad).is_err());
+    }
+
+    #[test]
+    fn load_optional_returns_none_when_answers_file_is_missing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("answers.json");
+        assert!(Profile::load_optional(&missing).unwrap().is_none());
     }
 }

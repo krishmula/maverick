@@ -97,7 +97,12 @@ impl Funnel {
         let ran = self
             .background
             .spawn(async move {
-                let profile = Profile::load(&answers)?;
+                let Some(profile) = Profile::load_optional(&answers)? else {
+                    return Ok::<_, String>(None);
+                };
+                if profile.background.is_empty() && profile.facts.is_empty() && profile.target.is_empty() {
+                    return Ok::<_, String>(None);
+                }
                 let sheet = maverick_core::sheet::linked_session().await?;
                 let pass = funnel::run_once(&database, profile, sheet).await?;
                 if let Some(notice) = crate::notify::apply_ready(pass.apply_ready()) {
@@ -108,7 +113,7 @@ impl Funnel {
                 let lists = tokio::task::spawn_blocking(move || stored_lists(Some(&database)))
                     .await
                     .map_err(|stopped| stopped.to_string())?;
-                Ok::<_, String>((summary, lists))
+                Ok::<_, String>(Some((summary, lists)))
             })
             .await;
         let at = now
@@ -116,9 +121,13 @@ impl Funnel {
             .expect("the time zone database has Pacific time")
             .strftime("%-I:%M %p");
         Some(match ran {
-            Ok(Ok((summary, lists))) => Refreshed {
+            Ok(Ok(Some((summary, lists)))) => Refreshed {
                 status: format!("Checked at {at}: {summary}"),
                 lists: Some(lists),
+            },
+            Ok(Ok(None)) => Refreshed {
+                status: "Add your details in Settings to start scoring jobs".to_owned(),
+                lists: None,
             },
             Ok(Err(error)) => failed(format!("The {at} check failed: {error}")),
             Err(stopped) => failed(format!("The {at} check stopped: {stopped}")),

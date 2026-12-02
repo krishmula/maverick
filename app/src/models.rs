@@ -2,6 +2,7 @@
 //! provider and model each job uses.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -20,6 +21,7 @@ pub struct Models {
     statuses: HashMap<Provider, Status>,
     keys: HashMap<Provider, Entity<InputState>>,
     choices: Choices,
+    choices_file: Option<PathBuf>,
     model_inputs: HashMap<Job, Entity<InputState>>,
     problem: Option<String>,
     /// Whether the providers that are not set up show, so the user can add a key.
@@ -64,6 +66,7 @@ impl Models {
             statuses: HashMap::new(),
             keys,
             choices: Choices::default(),
+            choices_file: providers::choices_path(),
             model_inputs,
             problem: None,
             adding: false,
@@ -71,20 +74,26 @@ impl Models {
         }
     }
 
-    /// True when at least one provider is installed or keyed.
-    pub fn any_ready(&self) -> bool {
-        self.statuses
-            .values()
-            .any(|status| matches!(status, Status::Ready(_) | Status::Present(_)))
+    /// True when every job points to an available (installed or keyed) provider.
+    pub fn all_jobs_ready(&self) -> bool {
+        Job::ALL.into_iter().all(|job| {
+            self.statuses
+                .get(&self.choices.for_job(job).provider)
+                .is_some_and(is_available)
+        })
     }
 
     /// Reads the saved choices and takes a quick look at every provider, at no cost.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.choices = Choices::current();
+        self.choices = self
+            .choices_file
+            .as_deref()
+            .and_then(|file| Choices::load(file).ok())
+            .unwrap_or_default();
         self.show_choices(window, cx);
         for provider in Provider::ALL {
             let looked = self.background.spawn(providers::look(provider));
-            self.settle(provider, looked, cx);
+            self.settle(provider, looked, window, cx);
         }
     }
 
@@ -104,13 +113,56 @@ impl Models {
         }
     }
 
+    fn auto_assign_jobs(&mut self, preferred: Option<Provider>, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback = preferred
+            .filter(|provider| self.statuses.get(provider).is_some_and(is_available))
+            .or_else(|| {
+                Provider::ALL
+                    .into_iter()
+                    .find(|provider| self.statuses.get(provider).is_some_and(is_available))
+            });
+        let Some(fallback) = fallback else {
+            return;
+        };
+        let mut changed = false;
+        for job in Job::ALL {
+            let current = self.choices.for_job(job).provider;
+            if self.statuses.get(&current).is_some_and(is_unavailable) {
+                self.choices.set(
+                    job,
+                    Choice {
+                        provider: fallback,
+                        model: String::new(),
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_choices(cx);
+            self.show_choices(window, cx);
+        }
+    }
+
+    fn apply_status(&mut self, provider: Provider, status: Status, window: &mut Window, cx: &mut Context<Self>) {
+        let preferred = is_available(&status).then_some(provider);
+        self.statuses.insert(provider, status);
+        self.auto_assign_jobs(preferred, window, cx);
+        cx.notify();
+    }
+
     /// Shows `status` for `provider` once the background work gives it.
-    fn settle(&mut self, provider: Provider, status: tokio::task::JoinHandle<Status>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn settle(
+        &mut self,
+        provider: Provider,
+        status: tokio::task::JoinHandle<Status>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
             let status = status.await.unwrap_or_else(|error| Status::Failed(error.to_string()));
-            this.update(cx, |this, cx| {
-                this.statuses.insert(provider, status);
-                cx.notify();
+            this.update_in(cx, |this, window, cx| {
+                this.apply_status(provider, status, window, cx);
             })
             .ok();
         })
@@ -118,7 +170,7 @@ impl Models {
     }
 
     /// Runs a real check: a key is tried against the provider, a command answers a tiny question.
-    fn test(&mut self, provider: Provider, cx: &mut Context<Self>) {
+    fn test(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         self.statuses.insert(provider, Status::Present("testing".to_owned()));
         cx.notify();
         let model = Job::ALL
@@ -130,7 +182,7 @@ impl Models {
         let checked = self
             .background
             .spawn(async move { providers::check(provider, &model).await });
-        self.settle(provider, checked, cx);
+        self.settle(provider, checked, window, cx);
     }
 
     fn save_key(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
@@ -151,17 +203,17 @@ impl Models {
                 Err(error) => Status::Failed(error),
             }
         });
-        self.settle(provider, saved, cx);
+        self.settle(provider, saved, window, cx);
     }
 
-    fn forget_key(&mut self, provider: Provider, cx: &mut Context<Self>) {
+    fn forget_key(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         let forgot = self.background.spawn(async move {
             match providers::forget_key(provider).await {
                 Ok(()) => Status::Missing("no key".to_owned()),
                 Err(error) => Status::Failed(error),
             }
         });
-        self.settle(provider, forgot, cx);
+        self.settle(provider, forgot, window, cx);
     }
 
     fn pick(&mut self, job: Job, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
@@ -187,8 +239,8 @@ impl Models {
     }
 
     fn save_choices(&mut self, cx: &mut Context<Self>) {
-        self.problem = match providers::choices_path() {
-            Some(file) => self.choices.save(&file).err(),
+        self.problem = match &self.choices_file {
+            Some(file) => self.choices.save(file).err(),
             None => Some("this system has no application data directory".to_owned()),
         };
         cx.notify();
@@ -207,6 +259,14 @@ impl Models {
         self.show_choices(window, cx);
         cx.notify();
     }
+}
+
+fn is_available(status: &Status) -> bool {
+    matches!(status, Status::Ready(_) | Status::Present(_))
+}
+
+fn is_unavailable(status: &Status) -> bool {
+    matches!(status, Status::Missing(_) | Status::Failed(_))
 }
 
 fn status_of(status: Option<&Status>) -> (String, Signal) {
@@ -320,7 +380,7 @@ impl Models {
                     format!("Test {}", provider.name()),
                     ui::quiet_face("test", palette),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.test(provider, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| this.test(provider, window, cx))),
             );
             if is_api {
                 actions = actions.child(
@@ -329,7 +389,7 @@ impl Models {
                         format!("Remove the {} key", provider.name()),
                         ui::quiet_face("remove", palette),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.forget_key(provider, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.forget_key(provider, window, cx))),
                 );
             }
         }
@@ -429,10 +489,33 @@ mod tests {
     use std::collections::HashMap;
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
     use maverick_core::providers::{Choice, Choices, Job, Provider, Status};
+    use tempfile::TempDir;
 
     use super::Models;
+
+    fn open_models(cx: &mut TestAppContext) -> (tokio::runtime::Runtime, AnyWindowHandle, Entity<Models>, TempDir) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        let dir = TempDir::new().unwrap();
+        let choices_file = dir.path().join("models.json");
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut models = Models::new(background, window, cx);
+                    models.choices_file = Some(choices_file);
+                    models
+                })
+            })
+            .unwrap()
+        });
+        (runtime, window, view, dir)
+    }
 
     #[gpui_kit::test]
     fn providers_show_their_status_and_jobs_their_choice(cx: &mut TestAppContext) {
@@ -495,5 +578,98 @@ mod tests {
             assert!(window.try_find("save-key-Anthropic").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn openai_ready_replaces_missing_claude_code_and_persists(cx: &mut TestAppContext) {
+        let (_runtime, window, view, dir) = open_models(cx);
+        let choices_file = dir.path().join("models.json");
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_status(
+                    Provider::ClaudeCode,
+                    Status::Missing("not installed".into()),
+                    window,
+                    cx,
+                );
+                assert!(!view.all_jobs_ready());
+
+                view.apply_status(Provider::OpenAi, Status::Ready("answered a test".into()), window, cx);
+                assert!(view.all_jobs_ready());
+                for job in Job::ALL {
+                    assert_eq!(view.choices.for_job(job).provider, Provider::OpenAi);
+                }
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("job-Mav").label(),
+                Some("Mav chat uses OpenAI · gpt-5-mini")
+            );
+            assert_eq!(
+                window.find("job-Forms").label(),
+                Some("Form filling uses OpenAI · gpt-5-mini")
+            );
+            assert_eq!(
+                window.find("job-Scoring").label(),
+                Some("Scoring uses OpenAI · gpt-5-mini")
+            );
+        })
+        .unwrap();
+
+        let saved = Choices::load(&choices_file).unwrap();
+        for job in Job::ALL {
+            assert_eq!(saved.for_job(job).provider, Provider::OpenAi);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn codex_present_before_claude_code_missing_switches_all_jobs(cx: &mut TestAppContext) {
+        let (_runtime, window, view, dir) = open_models(cx);
+        let choices_file = dir.path().join("models.json");
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_status(Provider::Codex, Status::Present("installed".into()), window, cx);
+                // ClaudeCode has not settled yet, so jobs remain on the default until it does.
+                for job in Job::ALL {
+                    assert_eq!(view.choices.for_job(job).provider, Provider::ClaudeCode);
+                }
+
+                view.apply_status(
+                    Provider::ClaudeCode,
+                    Status::Missing("not installed".into()),
+                    window,
+                    cx,
+                );
+                assert!(view.all_jobs_ready());
+                for job in Job::ALL {
+                    assert_eq!(view.choices.for_job(job).provider, Provider::Codex);
+                }
+            });
+        })
+        .unwrap();
+
+        let saved = Choices::load(&choices_file).unwrap();
+        for job in Job::ALL {
+            assert_eq!(saved.for_job(job).provider, Provider::Codex);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn openai_ready_keeps_present_claude_code(cx: &mut TestAppContext) {
+        let (_runtime, window, view, dir) = open_models(cx);
+        let choices_file = dir.path().join("models.json");
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_status(Provider::ClaudeCode, Status::Present("installed".into()), window, cx);
+                view.apply_status(Provider::OpenAi, Status::Ready("answered a test".into()), window, cx);
+                assert!(view.all_jobs_ready());
+                for job in Job::ALL {
+                    assert_eq!(view.choices.for_job(job).provider, Provider::ClaudeCode);
+                }
+            });
+        })
+        .unwrap();
+
+        assert!(!choices_file.exists());
     }
 }
