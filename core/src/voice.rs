@@ -18,6 +18,19 @@ pub struct Voice {
     /// Messages the user sent. A draft copies their greeting, length, wording and sign-off.
     #[serde(default)]
     pub examples: Vec<Example>,
+    /// What an application answer holds and how it reads, one rule per entry.
+    #[serde(default)]
+    pub answer_rules: Vec<String>,
+    /// Application questions the user answered themselves. A draft copies their tone, length and phrasing.
+    #[serde(default)]
+    pub answers: Vec<AnswerExample>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerExample {
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -69,6 +82,27 @@ impl Voice {
         }
         told
     }
+
+    /// What the model is told about the user's voice for written application answers. Empty when
+    /// no answer rules or example answers are set.
+    pub fn told_for_answers(&self) -> String {
+        let mut told = String::new();
+        if !self.answer_rules.is_empty() {
+            told.push_str("\nThe applicant's rules for application answers:\n");
+            for rule in &self.answer_rules {
+                let _ = writeln!(told, "- {rule}");
+            }
+        }
+        if !self.answers.is_empty() {
+            told.push_str("\nApplication answers the applicant wrote:\n");
+            for example in &self.answers {
+                told.push_str("---\n");
+                let _ = writeln!(told, "Question: {}", example.question);
+                let _ = writeln!(told, "Answer: {}", example.answer);
+            }
+        }
+        told
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +117,10 @@ mod tests {
                     {"slot": "note", "text": "Hi Bo, saw your post. Would love to connect."},
                     {"slot": "in_mail", "about": "a recruiter", "subject": "Applied: Backend",
                      "text": "Hi Ada,\n\nI applied.\n\nThanks,\nSam"}
+                ],
+                "answer_rules": ["Keep answers under three sentences when possible."],
+                "answers": [
+                    {"question": "What did you build?", "answer": "I built a distributed cache in Rust."}
                 ]
             }"#,
         )
@@ -105,9 +143,19 @@ mod tests {
     }
 
     #[test]
+    fn application_answers_show_answer_rules_and_examples_without_message_rules() {
+        let told = voice().told_for_answers();
+        assert!(told.contains("- Keep answers under three sentences when possible."));
+        assert!(told.contains("Question: What did you build?\nAnswer: I built a distributed cache in Rust."));
+        assert!(!told.contains("End on one ask."));
+        assert!(!told.contains("Hi Bo"));
+    }
+
+    #[test]
     fn no_file_is_no_voice_and_says_nothing() {
         let voice = Voice::load(Path::new("/nonexistent/voice.json")).unwrap();
         assert_eq!(voice, Voice::default());
         assert_eq!(voice.told(Slot::InMail), "");
+        assert_eq!(voice.told_for_answers(), "");
     }
 }

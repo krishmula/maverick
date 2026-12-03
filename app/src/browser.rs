@@ -1058,7 +1058,7 @@ async fn fill_form(
     }
     let answers_file = answers_file.ok_or("This system has no application data directory.")?;
     // Read on every run, so an edit to the file counts at once.
-    let answers = Answers::load(&answers_file)?;
+    let answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let (tab, form, source) = match target {
         Target::Tab(tab) => {

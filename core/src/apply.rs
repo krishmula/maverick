@@ -492,11 +492,16 @@ pub async fn fill_form(page: &Page, answers: &Answers, form: Form, system: &impl
     let requirements = description.clone();
     // Drafting takes the model longest, so it starts first and runs beside everything else.
     let drafting = (!answers.background.is_empty() && !essays.is_empty()).then(|| {
-        let (background, facts, job) = (answers.background.clone(), answers.facts.clone(), job.clone());
+        let (background, facts, voice, job) = (
+            answers.background.clone(),
+            answers.facts.clone(),
+            answers.voice.clone(),
+            job.clone(),
+        );
         let questions: Vec<Question> = essays.iter().map(|&index| fields[index].question.clone()).collect();
         tokio::spawn(async move {
             let questions: Vec<&Question> = questions.iter().collect();
-            model::draft(&background, &facts, &job, &description, &questions).await
+            model::draft(&background, &facts, &voice, &job, &description, &questions).await
         })
     });
     // The model works out the factual answers while the standard answers go in.

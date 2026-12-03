@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::answers::{Kind, Pay, Question, Standing};
 use crate::providers::{self, Job};
+use crate::voice::Voice;
 
 const INSTRUCTIONS: &str = "You fill in a job application for the applicant described in the facts. \
 Answer each question only from the facts. If the facts do not settle a question, the answer is null. \
@@ -76,14 +77,101 @@ pub struct ModelAnswer {
 }
 
 const ESSAY_INSTRUCTIONS: &str = "You draft answers to the written questions on a job application, \
-for the applicant described by the resume and the facts. Write in the first person, as the applicant. \
-Use only what the resume and the facts say. Never invent experience, employers, projects, tools or numbers. \
-Tie the answer to the job where the job description gives a reason to. \
-Write 60 to 130 words unless the question asks for another length. \
-Use plain, specific sentences. No em dashes, no bullet lists, no greeting and no sign-off. \
-Answer null when the resume does not cover what the question asks, \
-or when the field asks no specific question, such as 'Additional information' or 'Cover letter'. \
-In basis, name the part of the resume you used in one short sentence.";
+for the applicant described by the resume and the facts. Write in the first person, as the applicant, \
+in plain direct prose. \
+Use only what the resume, the facts and any example answers say. Never invent experience, employers, \
+projects, tools or numbers. \
+Answer with what the applicant has done, never by listing options they have not used or announcing what \
+you will not claim. No meta-honesty or disclaimers such as 'so I won't claim', 'to be transparent', \
+'to be upfront', 'based on my background' or 'my resume does not'. Put any scope limits or omissions \
+in basis, never in answer. \
+Match the length to the question: 2 to 4 direct sentences for a specific question, up to 120 words \
+only when the question asks for a full story, unless the question asks for another length. \
+Connect the answer to the role only when the question asks why the applicant wants the job or how \
+their background fits it. \
+No em dashes or en dashes, no bullet lists, no greeting, no sign-off, no placeholders and no generic \
+filler such as 'excited to', 'resonates with' or 'not just X, but Y'. \
+When application answers the applicant wrote are given, match their tone, length and plain wording, \
+and reuse their phrasing for a project or fact when it fits, without copying details specific to \
+another company. The applicant's rules for application answers come before these instructions where \
+they differ. \
+Answer null when the resume and facts do not cover the specific experience, tool or platform the \
+question asks about, or when the field asks no specific question, such as 'Additional information' \
+or 'Cover letter'. \
+In basis, name the part of the resume or facts you used, and anything omitted, in one short sentence.";
+
+/// Phrases that leak prompt-compliance voice into an application answer.
+const META_HONESTY: [&str; 15] = [
+    "won't claim",
+    "will not claim",
+    "cannot claim",
+    "can't claim",
+    "my resume",
+    "the resume",
+    "the facts",
+    "based on my background",
+    "my background does not",
+    "to be transparent",
+    "to be upfront",
+    "to be completely honest",
+    "full transparency",
+    "i want to be honest",
+    "i should be upfront",
+];
+
+const GREETINGS: [&str; 3] = ["dear ", "hi ", "hello "];
+const SIGN_OFFS: [&str; 4] = ["best,", "sincerely,", "thanks,", "regards,"];
+
+/// Makes an essay draft safe to type, or says why it needs a rewrite.
+pub fn check_essay(text: &str) -> Result<String, String> {
+    let mut text = text.trim().to_owned();
+    for dash in ['\u{2014}', '\u{2013}'] {
+        text = text.replace(&format!(" {dash} "), " - ").replace(dash, " - ");
+    }
+    let text = text
+        .lines()
+        .map(|line| {
+            line.split(' ')
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return Err("the draft is empty".into());
+    }
+    if text.contains(['[', ']', '{', '}']) {
+        return Err("the draft has a placeholder in brackets".into());
+    }
+    if text
+        .lines()
+        .any(|line| line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• "))
+    {
+        return Err("the draft uses a bullet list; write plain prose".into());
+    }
+    let normalized = text.to_lowercase().replace('\u{2019}', "'");
+    if let Some(phrase) = META_HONESTY.iter().find(|phrase| normalized.contains(*phrase)) {
+        return Err(format!(
+            "the draft sounds like a disclaimer ({phrase:?}); state only what the applicant built or return null"
+        ));
+    }
+    if let Some(first) = normalized.lines().next()
+        && GREETINGS.iter().any(|greeting| first.starts_with(greeting))
+    {
+        return Err("the draft starts with a greeting".into());
+    }
+    if normalized
+        .lines()
+        .rev()
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .any(|line| SIGN_OFFS.iter().any(|sign_off| line.starts_with(sign_off)))
+    {
+        return Err("the draft ends with a sign-off".into());
+    }
+    Ok(text)
+}
 
 /// Answers factual `questions` in order, from the user's facts. `job` says which posting the form
 /// belongs to, and `description` what that job requires. `required` says of each question whether
@@ -104,24 +192,83 @@ pub async fn answer(
     ask(&instructions(standing), asked, questions.len()).await
 }
 
-/// Drafts answers to essay `questions` in order, from the user's resume.
-pub async fn draft(
+fn draft_request(
     background: &[String],
     facts: &[String],
+    voice: &Voice,
     job: &str,
     description: &str,
     questions: &[&Question],
-) -> Result<Vec<ModelAnswer>, String> {
+) -> String {
     let mut asked = String::from("The applicant's resume:\n");
     for line in background {
         let _ = writeln!(asked, "{line}");
     }
+    asked.push_str(&voice.told_for_answers());
     let _ = write!(
         asked,
         "\n{}\nThe job description:\n{description}\n",
         request(facts, job, questions)
     );
-    ask(ESSAY_INSTRUCTIONS, asked, questions.len()).await
+    asked
+}
+
+/// Drafts answers to essay `questions` in order, from the user's resume and voice.
+/// Any draft that fails `check_essay` is asked for once more; if it still fails, it is left
+/// unanswered for the user.
+pub async fn draft(
+    background: &[String],
+    facts: &[String],
+    voice: &Voice,
+    job: &str,
+    description: &str,
+    questions: &[&Question],
+) -> Result<Vec<ModelAnswer>, String> {
+    let asked = draft_request(background, facts, voice, job, description, questions);
+    let mut answers = ask(ESSAY_INSTRUCTIONS, asked, questions.len()).await?;
+    let mut retry: Vec<(usize, String)> = Vec::new();
+    for (index, entry) in answers.iter_mut().enumerate() {
+        let Some(text) = entry.answer.as_deref() else { continue };
+        match check_essay(text) {
+            Ok(clean) => entry.answer = Some(clean),
+            Err(problem) => retry.push((index, problem)),
+        }
+    }
+    if retry.is_empty() {
+        return Ok(answers);
+    }
+    let retry_questions: Vec<&Question> = retry.iter().map(|(index, _)| questions[*index]).collect();
+    let mut retry_asked = draft_request(background, facts, voice, job, description, &retry_questions);
+    retry_asked.push_str(
+        "\nThe previous draft for each question below could not be used. Rewrite it cleanly, \
+         or return null if the resume and facts do not cover it:\n",
+    );
+    for (slot, (_, problem)) in retry.iter().enumerate() {
+        let _ = writeln!(retry_asked, "{}. {problem}", slot + 1);
+    }
+    match ask(ESSAY_INSTRUCTIONS, retry_asked, retry_questions.len()).await {
+        Ok(retried) => {
+            for ((index, _), mut revised) in retry.into_iter().zip(retried) {
+                if let Some(text) = revised.answer.as_deref() {
+                    match check_essay(text) {
+                        Ok(clean) => revised.answer = Some(clean),
+                        Err(problem) => {
+                            revised.answer = None;
+                            revised.basis = format!("draft rejected: {problem}");
+                        }
+                    }
+                }
+                answers[index] = revised;
+            }
+        }
+        Err(_) => {
+            for (index, problem) in retry {
+                answers[index].answer = None;
+                answers[index].basis = format!("draft rejected: {problem}");
+            }
+        }
+    }
+    Ok(answers)
 }
 
 async fn ask(instructions: &str, request: String, questions: usize) -> Result<Vec<ModelAnswer>, String> {
@@ -303,5 +450,53 @@ mod tests {
     #[test]
     fn a_malformed_reply_is_an_error() {
         assert!(answers_in(&json!({ "is_error": false, "result": "plain text" }), 1).is_err());
+    }
+
+    #[test]
+    fn check_essay_rejects_disclaimers_placeholders_bullets_and_greetings() {
+        assert!(check_essay("I haven't shipped on Claude, Gemini or OpenAI, so I won't claim them.").is_err());
+        assert!(check_essay("To be transparent, I have not used Kubernetes in production.").is_err());
+        assert!(check_essay("Based on my resume, I built a search index.").is_err());
+        assert!(check_essay("Based on my background, I built a search index.").is_err());
+        assert!(check_essay("I built [project] in Rust.").is_err());
+        assert!(check_essay("- Built a cache\n- Cut latency by 40%").is_err());
+        assert!(check_essay("Hi team,\nI built a cache in Rust.").is_err());
+        assert!(check_essay("I built a cache in Rust.\nThanks,\nAda").is_err());
+    }
+
+    #[test]
+    fn check_essay_normalizes_dashes_and_keeps_plain_prose() {
+        assert_eq!(
+            check_essay("Open-source self-hosted — specifically Llama 3 on vLLM for document extraction.").unwrap(),
+            "Open-source self-hosted - specifically Llama 3 on vLLM for document extraction."
+        );
+        assert_eq!(
+            check_essay("I built a document extraction pipeline on self-hosted Llama 3 using vLLM.").unwrap(),
+            "I built a document extraction pipeline on self-hosted Llama 3 using vLLM."
+        );
+    }
+
+    #[test]
+    fn draft_request_includes_application_voice_rules_and_examples() {
+        let voice: Voice = serde_json::from_str(
+            r#"{
+                "answer_rules": ["Lead with what you built."],
+                "answers": [
+                    {"question": "Favorite project?", "answer": "A Rust job queue handling 50k jobs/min."}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let prompt = question("Which LLM platforms have you built with?", Kind::LongText);
+        let asked = draft_request(
+            &["Built self-hosted inference on vLLM.".into()],
+            &["Lives in SF.".into()],
+            &voice,
+            "AI Engineer at Example Co",
+            "Build LLM workflows.",
+            &[&prompt],
+        );
+        assert!(asked.contains("The applicant's rules for application answers:\n- Lead with what you built."));
+        assert!(asked.contains("Question: Favorite project?\nAnswer: A Rust job queue handling 50k jobs/min."));
     }
 }
