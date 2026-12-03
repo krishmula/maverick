@@ -101,7 +101,7 @@ or 'Cover letter'. \
 In basis, name the part of the resume or facts you used, and anything omitted, in one short sentence.";
 
 /// Phrases that leak prompt-compliance voice into an application answer.
-const META_HONESTY: [&str; 14] = [
+const META_HONESTY: [&str; 15] = [
     "won't claim",
     "will not claim",
     "cannot claim",
@@ -109,6 +109,7 @@ const META_HONESTY: [&str; 14] = [
     "my resume",
     "the resume",
     "the facts",
+    "based on my background",
     "my background does not",
     "to be transparent",
     "to be upfront",
@@ -245,18 +246,27 @@ pub async fn draft(
     for (slot, (_, problem)) in retry.iter().enumerate() {
         let _ = writeln!(retry_asked, "{}. {problem}", slot + 1);
     }
-    let retried = ask(ESSAY_INSTRUCTIONS, retry_asked, retry_questions.len()).await?;
-    for ((index, _), mut revised) in retry.into_iter().zip(retried) {
-        if let Some(text) = revised.answer.as_deref() {
-            match check_essay(text) {
-                Ok(clean) => revised.answer = Some(clean),
-                Err(problem) => {
-                    revised.answer = None;
-                    revised.basis = format!("draft rejected: {problem}");
+    match ask(ESSAY_INSTRUCTIONS, retry_asked, retry_questions.len()).await {
+        Ok(retried) => {
+            for ((index, _), mut revised) in retry.into_iter().zip(retried) {
+                if let Some(text) = revised.answer.as_deref() {
+                    match check_essay(text) {
+                        Ok(clean) => revised.answer = Some(clean),
+                        Err(problem) => {
+                            revised.answer = None;
+                            revised.basis = format!("draft rejected: {problem}");
+                        }
+                    }
                 }
+                answers[index] = revised;
             }
         }
-        answers[index] = revised;
+        Err(_) => {
+            for (index, problem) in retry {
+                answers[index].answer = None;
+                answers[index].basis = format!("draft rejected: {problem}");
+            }
+        }
     }
     Ok(answers)
 }
@@ -447,6 +457,7 @@ mod tests {
         assert!(check_essay("I haven't shipped on Claude, Gemini or OpenAI, so I won't claim them.").is_err());
         assert!(check_essay("To be transparent, I have not used Kubernetes in production.").is_err());
         assert!(check_essay("Based on my resume, I built a search index.").is_err());
+        assert!(check_essay("Based on my background, I built a search index.").is_err());
         assert!(check_essay("I built [project] in Rust.").is_err());
         assert!(check_essay("- Built a cache\n- Cut latency by 40%").is_err());
         assert!(check_essay("Hi team,\nI built a cache in Rust.").is_err());
