@@ -7,6 +7,7 @@
 //! reach whose profile link is unknown. It opens a profile only to type a draft the user approved,
 //! or to read what an InMail costs when the user asks for a draft.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -612,6 +613,7 @@ const APPLY_WORDS: &[&str] = &["apply", "application", "job description", "jd", 
 /// each with its own link, gives the link next to `role`.
 pub fn apply_link(text: &str, links: &[String], role: &str) -> Option<String> {
     let lines: Vec<String> = text.lines().map(str::to_lowercase).collect();
+    let asks = text.to_lowercase().contains("apply");
     let role_words: Vec<String> = role
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -665,29 +667,38 @@ pub fn apply_link(text: &str, links: &[String], role: &str) -> Option<String> {
             if APPLY_WORDS.iter().any(|phrase| says(phrase)) {
                 score += 2;
             }
-            if !role_words.is_empty() && role_words.iter().all(|word| words.contains(&word.as_str())) {
-                score += 1;
-            }
-            (score, link)
+            let for_role = !role_words.is_empty() && role_words.iter().all(|word| words.contains(&word.as_str()));
+            // A link beside the role's name beats any link beside another role's.
+            ((for_role, score), link)
         })
-        .filter(|(score, _)| *score >= 2)
-        .fold(None::<(u32, &String)>, |best, (score, link)| match best {
-            Some((top, _)) if top >= score => best,
-            _ => Some((score, link)),
+        // Beside the role's name in a post that asks to apply, any link will do.
+        .filter(|((for_role, score), _)| (*for_role && asks) || *score >= 2)
+        .fold(None::<((bool, u32), &String)>, |best, (rank, link)| match best {
+            Some((top, _)) if top >= rank => best,
+            _ => Some((rank, link)),
         });
     if let Some((_, link)) = best {
         return Some(link.clone());
     }
     // "Apply below." with one link and nothing else to go on.
-    let asks = text.to_lowercase().contains("apply");
     match links {
         [only] if asks => Some(only.clone()),
         _ => None,
     }
 }
 
-/// The text of an element, keeping its line breaks and leaving out its buttons.
+/// The text of an element, keeping its line breaks and leaving out its buttons. A link whose words
+/// hide where it leads, such as "Apply here", gets its address written after it.
 fn lines_of(element: ElementRef<'_>) -> String {
+    let addresses: HashMap<_, String> = element
+        .select(&selector("a[href]"))
+        .filter(|link| links_in_text(&link.text().collect::<String>()).is_empty())
+        .filter_map(|link| {
+            let [address] = outside_links(link.attr("href").map(str::to_owned)).try_into().ok()?;
+            let last = link.descendants().filter(|node| node.value().is_text()).last()?;
+            Some((last.id(), format!(" ({address})")))
+        })
+        .collect();
     let mut text = String::new();
     for node in element.descendants() {
         let in_button = node
@@ -696,7 +707,10 @@ fn lines_of(element: ElementRef<'_>) -> String {
             .any(|ancestor| matches!(ancestor.value(), Node::Element(tag) if tag.name() == "button"));
         match node.value() {
             _ if in_button => {}
-            Node::Text(part) => text.push_str(part),
+            Node::Text(part) => {
+                text.push_str(part);
+                text.push_str(addresses.get(&node.id()).map_or("", String::as_str));
+            }
             Node::Element(tag) if tag.name() == "br" => text.push('\n'),
             _ => {}
         }
@@ -1972,8 +1986,8 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
             post.links,
             [
                 "https://lnkd.in/gAbC12",
-                "https://www.example.test/team",
                 "https://example.test/blog",
+                "https://www.example.test/team",
                 "https://www.linkedin.com/jobs/view/123/",
             ]
         );
@@ -1986,11 +2000,29 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
             apply_link(&post.text, &post.links[..3], "Backend Engineer").as_deref(),
             Some("https://lnkd.in/gAbC12")
         );
+        // A link whose words say "Apply here" keeps them, with its address written after.
+        let labeled = html.replace(
+            "Apply here:<br><a href=\"https://lnkd.in/gAbC12\">https://lnkd.in/gAbC12</a>",
+            "<a href=\"https://lnkd.in/gAbC12\">Apply here</a>",
+        );
+        let post = posts_page(&labeled).remove(0);
+        assert!(post.text.contains("Apply here (https://lnkd.in/gAbC12)"));
+        assert!(post.text.contains("our blog (https://example.test/blog)"));
+        assert_eq!(
+            apply_link(&post.text, &post.links[..3], "Backend Engineer").as_deref(),
+            Some("https://lnkd.in/gAbC12")
+        );
     }
 
     #[test]
     fn the_apply_link_is_the_one_for_the_role_or_none_when_the_post_gives_none() {
         let links = |text: &str| links_in_text(text);
+        let mixed = "Frontend Engineer - Apply: https://boards.greenhouse.io/example/jobs/1\n\
+                     Backend Engineer: https://lnkd.in/bAk";
+        assert_eq!(
+            apply_link(mixed, &links(mixed), "Backend Engineer").as_deref(),
+            Some("https://lnkd.in/bAk")
+        );
         let several = "Open roles:\nSoftware Engineer (2-5 years) - Apply here: https://lnkd.in/eXV\n\
                        Senior Software Engineer - Frontend - Apply here: https://lnkd.in/ewK\n\
                        Software Engineer - Infra/DevOps - Apply here: https://lnkd.in/eRJ.";

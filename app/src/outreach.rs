@@ -1551,7 +1551,10 @@ impl OutreachView {
                             paste::Added::Known(posting) => (posting, false),
                         };
                         let role = format!("{} at {}", posting.title, posting.company);
-                        this.added_jobs.insert(post_link.clone(), address_of(&posting));
+                        // The Jobs tab lists an applied posting under its applications, not as a posting.
+                        if posting.stage != Stage::Applied {
+                            this.added_jobs.insert(post_link.clone(), address_of(&posting));
+                        }
                         cx.emit(PostsEvent::JobAdded);
                         RowState::Done(if posting.stage == Stage::Applied {
                             format!("You already applied to {role}. Tell the poster you did.")
