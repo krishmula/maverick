@@ -25,7 +25,7 @@ use crate::connections::Connections;
 use crate::connections::OpenSetup;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
-use crate::outreach::OutreachView;
+use crate::outreach::{OutreachView, PostsEvent};
 use crate::pane_widths::Pane;
 use crate::report;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
@@ -118,6 +118,18 @@ impl MainView {
             // The bar counts what is due and what waits on a decision.
             cx.observe(&mav, |_, _, cx| cx.notify()),
             cx.observe(&outreach, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &outreach,
+                window,
+                |this, _, event: &PostsEvent, window, cx| match event {
+                    PostsEvent::JobAdded => this.board.update(cx, |board, cx| board.reload(window, cx)),
+                    PostsEvent::ShowJob(address) => {
+                        this.show(Showing::Jobs, window, cx);
+                        this.board
+                            .update(cx, |board, cx| board.select_posting(address, window, cx));
+                    }
+                },
+            ),
             cx.observe_in(&browser, window, |this, browser, window, cx| {
                 this.show_current_tabs(window, cx);
                 // A job's cell turns applied once its application went through.

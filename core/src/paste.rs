@@ -9,6 +9,7 @@ use jiff::Timestamp;
 
 use crate::description::{self, Description, Fetched, Source};
 use crate::jobs::{Posting, Stage, posting_address};
+use crate::linkedin;
 use crate::platform::address_of;
 use crate::score::{self, Profile};
 use crate::store::{Store, StoreError};
@@ -45,6 +46,11 @@ pub fn pasted_job_link(text: &str) -> Result<String, String> {
 pub async fn add_job(database: &Path, profile: Option<&Profile>, pasted: &str) -> Result<Added, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
     let link = pasted_job_link(pasted)?;
+    let link = if linkedin::is_short_link(&link) {
+        pasted_job_link(&unshortened(&link).await?)?
+    } else {
+        link
+    };
     if let Some(known) = known(database, &link).map_err(said)? {
         return brought_back(database, known).map_err(said);
     }
@@ -92,6 +98,14 @@ pub async fn add_job(database: &Path, profile: Option<&Profile>, pasted: &str) -
     let mut store = Store::open(database).map_err(said)?;
     store.add_found(std::slice::from_ref(&posting)).map_err(said)?;
     Ok(Added::New(posting))
+}
+
+/// Where a LinkedIn short link, as in a hiring post, leads.
+async fn unshortened(link: &str) -> Result<String, String> {
+    let (_, page) = description::get(link)
+        .await
+        .map_err(|error| format!("Maverick could not open that link: {error}."))?;
+    linkedin::short_link_target(&page).ok_or_else(|| "LinkedIn did not say where that short link leads.".to_owned())
 }
 
 /// The posting at `address` when the store holds it, found by its link or its own address.

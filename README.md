@@ -401,6 +401,8 @@ Every hour while the app is open, Maverick looks on LinkedIn for people at the c
 
 Below the drafts, **found, no draft** lists the newest 100 hiring posts that were not skipped and have no draft. Each card names where the poster works, from their headline, and the role and company they are hiring for. It also shows why the post has no draft, and **open post** opens it in your browser.
 
+Click a post's card to read it in a side pane: the poster, their headline, the full post and its links. When the post gives a link to apply, the pane shows it. A post that lists several roles gives the link next to the role Maverick read. **add to jobs** reads the job and adds it to the jobs tab, where approving it applies; a `lnkd.in` link is followed to the job first. Then tell the poster you applied, or ask them for a referral. A post with no apply link says to ask for a referral. Click the card again, or **close**, to close the pane.
+
 **draft** on a found post writes a message to its author. Maverick opens the post in a background tab to read it and to find the author. A post that the tracker links to a search page has no **draft**, because Maverick cannot tell who posted it.
 
 Maverick picks the form of every draft by who it goes to:

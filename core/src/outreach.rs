@@ -450,11 +450,11 @@ impl Store {
     /// Keeps what a hiring post's page showed, so a draft can be written without loading it again.
     pub fn save_post_reading(&self, post_link: &str, post: &Post, at: Timestamp) -> Result<(), StoreError> {
         self.db.execute(
-            "INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at, links)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (post_link) DO UPDATE SET poster = excluded.poster, poster_url = excluded.poster_url,
                  headline = excluded.headline, degree = excluded.degree, text = excluded.text,
-                 read_at = excluded.read_at",
+                 read_at = excluded.read_at, links = excluded.links",
             params![
                 post_link,
                 post.poster,
@@ -463,36 +463,51 @@ impl Store {
                 post.degree,
                 post.text,
                 at.to_string(),
+                serde_json::to_string(&post.links).expect("links always serialize"),
             ],
         )?;
         Ok(())
     }
 
-    /// The poster's headline on each hiring post Maverick has read, by post link.
-    pub fn poster_headlines(&self) -> Result<HashMap<String, String>, StoreError> {
-        let mut select = self.db.prepare("SELECT post_link, headline FROM post_readings")?;
-        select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
-    }
-
     /// What the hiring post's page showed when Maverick last read it.
     pub fn post_reading(&self, post_link: &str) -> Result<Option<Post>, StoreError> {
-        self.db
-            .query_row(
-                "SELECT poster, poster_url, headline, degree, text FROM post_readings WHERE post_link = ?1",
-                [post_link],
-                |row| {
-                    let text: String = row.get(4)?;
-                    Ok(Post {
-                        poster: row.get(0)?,
-                        poster_url: row.get(1)?,
-                        headline: row.get(2)?,
-                        degree: row.get(3)?,
+        Ok(self.post_readings_where(Some(post_link))?.into_values().next())
+    }
+
+    /// What each hiring post's page showed when Maverick last read it, by post link.
+    pub fn post_readings(&self) -> Result<HashMap<String, Post>, StoreError> {
+        self.post_readings_where(None)
+    }
+
+    fn post_readings_where(&self, post_link: Option<&str>) -> Result<HashMap<String, Post>, StoreError> {
+        let mut select = self.db.prepare(
+            "SELECT post_link, poster, poster_url, headline, degree, text, links FROM post_readings
+             WHERE ?1 IS NULL OR post_link = ?1",
+        )?;
+        select
+            .query_map([post_link], |row| {
+                let text: String = row.get(5)?;
+                let links: Vec<String> = stored(row, 6, |links| serde_json::from_str(links).ok())?;
+                // A post read before links were kept still has the addresses written in its text.
+                let links = if links.is_empty() {
+                    linkedin::links_in_text(&text)
+                } else {
+                    links
+                };
+                Ok((
+                    row.get(0)?,
+                    Post {
+                        poster: row.get(1)?,
+                        poster_url: row.get(2)?,
+                        headline: row.get(3)?,
+                        degree: row.get(4)?,
                         complete: !text.ends_with('…'),
                         text,
-                    })
-                },
-            )
-            .optional()
+                        links,
+                    },
+                ))
+            })?
+            .collect()
     }
 
     /// Keeps the people the model read in a posting's scorer note, with the note it read.
@@ -1507,13 +1522,11 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
         };
         let store = Store::open(database).map_err(said)?;
         store.add_hiring_post(&kept).map_err(said)?;
-        if skip.is_none() {
-            // Kept so the user can ask for a draft later without another page load, and so the
-            // Posts tab can show where the poster works.
-            store
-                .save_post_reading(&kept.post_link, &post, kept.found_at)
-                .map_err(said)?;
-        }
+        // Kept so the user can read the post in the Posts tab and ask for a draft later without
+        // another page load.
+        store
+            .save_post_reading(&kept.post_link, &post, kept.found_at)
+            .map_err(said)?;
         if let Some(draft) = draft {
             store.add_draft(&draft).map_err(said)?;
         }
@@ -2637,18 +2650,27 @@ mod tests {
             poster_url: Some("https://www.linkedin.com/in/sam-poster/".into()),
             headline: "Engineer at Example Co".into(),
             degree: Some("2nd".into()),
-            text: "We are hiring a backend engineer.".into(),
+            text: "We are hiring a backend engineer. Apply: https://jobs.example.test/1".into(),
             complete: true,
+            links: vec!["https://jobs.example.test/1".into()],
         };
         store.save_post_reading(link, &post, at).unwrap();
         assert_eq!(store.post_reading(link).unwrap(), Some(post.clone()));
-        // A later reading replaces the earlier one.
+        // A later reading replaces the earlier one, and its links with it.
         let longer = Post {
-            text: "We are hiring a backend engineer in Seattle.".into(),
+            text: "We are hiring a backend engineer in Seattle. Apply: lnkd.in/abc".into(),
+            links: vec!["https://example.test/form".into()],
             ..post
         };
         store.save_post_reading(link, &longer, at).unwrap();
-        assert_eq!(store.post_reading(link).unwrap(), Some(longer));
+        assert_eq!(store.post_reading(link).unwrap(), Some(longer.clone()));
+        assert_eq!(store.post_readings().unwrap().get(link), Some(&longer));
+        // A post read before links were kept gives the addresses written in its text.
+        store.db.execute("UPDATE post_readings SET links = '[]'", []).unwrap();
+        assert_eq!(
+            store.post_reading(link).unwrap().unwrap().links,
+            ["https://lnkd.in/abc"]
+        );
         assert!(post_without_a_page("https://www.linkedin.com/search/results/content/?keywords=hiring").is_some());
         assert_eq!(post_without_a_page(link), None);
     }

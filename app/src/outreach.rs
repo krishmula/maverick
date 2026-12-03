@@ -12,16 +12,19 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window, div,
-    px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use jiff::Timestamp;
 use maverick_core::bridge::{Bridge, BrowserState};
-use maverick_core::jobs::{HiringPost, Outreach, Posting};
+use maverick_core::jobs::{HiringPost, Outreach, Posting, Stage};
 use maverick_core::linkedin::{self, Person, PosterCheck, Slot};
 use maverick_core::outreach::{self, About, Added, Check, Draft, ScorerPeople, Verdict};
+use maverick_core::paste;
+use maverick_core::platform::address_of;
 use maverick_core::score::Profile;
 use maverick_core::store::Store;
 use tokio::runtime::Handle;
@@ -35,6 +38,16 @@ const FIRST_RUN: Duration = Duration::from_secs(5 * 60);
 const BETWEEN_RUNS: Duration = Duration::from_secs(60 * 60);
 /// The sweep runs on every second run, so every two hours.
 const SWEEP_EVERY: u32 = 2;
+
+/// What the Posts tab asks of the rest of the window.
+pub enum PostsEvent {
+    /// A post's apply link was added to the Jobs tab, so its lists are out of date.
+    JobAdded,
+    /// The user wants to see this posting in the Jobs tab, by its address.
+    ShowJob(String),
+}
+
+impl EventEmitter<PostsEvent> for OutreachView {}
 
 /// A draft with what it is about, as one line.
 #[derive(Clone, Debug)]
@@ -108,7 +121,7 @@ pub fn post_state(status: Outreach) -> (Signal, &'static str) {
 }
 
 /// Where a hiring post's author works, read from their headline, and whether that is the hiring company.
-fn works_at(headline: Option<&String>, company: &str) -> (String, bool) {
+fn works_at(headline: Option<&str>, company: &str) -> (String, bool) {
     let Some(headline) = headline.filter(|headline| !headline.trim().is_empty()) else {
         return ("works at: not read yet".into(), false);
     };
@@ -119,6 +132,12 @@ fn works_at(headline: Option<&String>, company: &str) -> (String, bool) {
     }
     let there = linkedin::poster_check(headline, company) == PosterCheck::WorksThere;
     (format!("works at {}", employers.join(", ")), there)
+}
+
+/// A link as the user reads it: without its scheme or `www.`.
+fn shown_address(link: &str) -> String {
+    let bare = link.split_once("://").map_or(link, |(_, rest)| rest);
+    bare.strip_prefix("www.").unwrap_or(bare).to_owned()
 }
 
 /// Which hiring posts the Posts tab lists. A post with a draft in Maverick is where its draft is.
@@ -233,6 +252,8 @@ pub enum RowKey {
     Post(String),
     /// The box that adds a post by its link.
     Add,
+    /// Adding a hiring post's apply link to the Jobs tab, by the post's link.
+    Job(String),
 }
 
 /// Where a person at a posting came from, which says how a draft to them is made.
@@ -282,8 +303,14 @@ pub struct OutreachView {
     drafts: Vec<DraftRow>,
     /// The hiring posts that have no draft, newest first.
     found: Vec<HiringPost>,
-    /// The poster's headline on each hiring post Maverick has read, by post link.
-    headlines: HashMap<String, String>,
+    /// What each hiring post's page showed when Maverick read it, by post link.
+    readings: HashMap<String, linkedin::Post>,
+    /// Every hiring post, by post link.
+    posts: HashMap<String, HiringPost>,
+    /// The hiring post open in the side pane, by its link.
+    selected: Option<String>,
+    /// The Jobs tab posting each post's apply link became, by post link.
+    added_jobs: HashMap<String, String>,
     section: PostsSection,
     /// The search box over every section, and what it asks for.
     search: Entity<InputState>,
@@ -350,7 +377,10 @@ impl OutreachView {
             scorer_reads: HashMap::new(),
             drafts: Vec::new(),
             found: Vec::new(),
-            headlines: HashMap::new(),
+            readings: HashMap::new(),
+            posts: HashMap::new(),
+            selected: None,
+            added_jobs: HashMap::new(),
             section: PostsSection::Found,
             search,
             query: Search::default(),
@@ -430,7 +460,13 @@ impl OutreachView {
             .and_then(|path| Store::open(path).ok());
         if let Some(store) = store {
             (self.checks, self.drafts, self.found) = rows(&store);
-            self.headlines = store.poster_headlines().unwrap_or_default();
+            self.readings = store.post_readings().unwrap_or_default();
+            self.posts = store
+                .hiring_posts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|post| (post.post_link.clone(), post))
+                .collect();
             self.scorer = store
                 .scorer_people()
                 .unwrap_or_default()
@@ -1313,7 +1349,7 @@ impl OutreachView {
             .found
             .iter()
             .filter(|post| {
-                let works_at = self.headlines.get(&post.post_link).map_or("", String::as_str);
+                let works_at = self.headline(&post.post_link).unwrap_or_default();
                 query.finds(&format!("{} {} {} {works_at}", post.company, post.role, post.poster))
             })
             .collect();
@@ -1464,6 +1500,301 @@ impl OutreachView {
             )
     }
 
+    /// The poster's headline on a hiring post Maverick has read.
+    fn headline(&self, post_link: &str) -> Option<&str> {
+        self.readings.get(post_link).map(|post| post.headline.as_str())
+    }
+
+    /// Opens the post in the side pane, or closes the pane when it already shows it.
+    fn select_post(&mut self, post_link: &str, cx: &mut Context<Self>) {
+        self.selected = match self.selected.as_deref() {
+            Some(open) if open == post_link => None,
+            _ => Some(post_link.to_owned()),
+        };
+        cx.notify();
+    }
+
+    /// The link the selected post gives to apply, when it gives one.
+    fn apply_link_of(&self, post_link: &str) -> Option<String> {
+        let reading = self.readings.get(post_link)?;
+        let role = self.posts.get(post_link).map_or("", |post| post.role.as_str());
+        linkedin::apply_link(&reading.text, &reading.links, role)
+    }
+
+    /// Adds the post's apply link to the Jobs tab, where approving it applies.
+    fn add_job(&mut self, post_link: String, window: &mut Window, cx: &mut Context<Self>) {
+        let key = RowKey::Job(post_link.clone());
+        if matches!(self.row_states.get(&key), Some(RowState::Working(_))) {
+            return;
+        }
+        let Some(link) = self.apply_link_of(&post_link) else {
+            return;
+        };
+        let Some(database) = self.database_for(&key, cx) else {
+            return;
+        };
+        let answers = self.answers.clone();
+        self.row_states
+            .insert(key.clone(), RowState::Working("reading the job…".into()));
+        cx.notify();
+        let done = self.background.spawn(async move {
+            let profile = answers.and_then(|answers| Profile::load_optional(&answers).ok().flatten());
+            paste::add_job(&database, profile.as_ref(), &link).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = done.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
+            this.update(cx, |this, cx| {
+                let state = match outcome {
+                    Ok(added) => {
+                        let (posting, new) = match added {
+                            paste::Added::New(posting) => (posting, true),
+                            paste::Added::Known(posting) => (posting, false),
+                        };
+                        let role = format!("{} at {}", posting.title, posting.company);
+                        // The Jobs tab lists an applied posting under its applications, not as a posting.
+                        if posting.stage != Stage::Applied {
+                            this.added_jobs.insert(post_link.clone(), address_of(&posting));
+                        }
+                        cx.emit(PostsEvent::JobAdded);
+                        RowState::Done(if posting.stage == Stage::Applied {
+                            format!("You already applied to {role}. Tell the poster you did.")
+                        } else if new {
+                            format!("Added {role} to the Jobs tab. Approve it there to apply.")
+                        } else {
+                            format!("The Jobs tab already has {role}.")
+                        })
+                    }
+                    Err(why) => RowState::Failed(why),
+                };
+                this.row_states.insert(RowKey::Job(post_link), state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The selected hiring post in full: who posted it, what they do, the link to apply and the post itself.
+    fn post_pane(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let link = self.selected.clone()?;
+        let post = self.posts.get(&link);
+        let reading = self.readings.get(&link);
+        let poster = reading
+            .map(|reading| reading.poster.clone())
+            .or_else(|| post.map(|post| post.poster.clone()))?;
+        let first_name = poster.split_whitespace().next().unwrap_or(&poster).to_owned();
+        let close = ui::button("close-post", "Close the post", ui::quiet_face("close", palette)).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.selected = None;
+                cx.notify();
+            },
+        ));
+        let open_url = |id: &str, name: String, face: &str, url: String| {
+            ui::button(SharedString::from(id.to_owned()), name, ui::quiet_face(face, palette))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        let profile = reading
+            .and_then(|reading| reading.poster_url.clone())
+            .map(|url| open_url("open-poster", format!("Open {poster}'s profile"), "profile ↗", url));
+        let who = v_flex()
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(ui::boxed("post", palette.muted))
+                    .children(
+                        reading
+                            .and_then(|reading| reading.degree.clone())
+                            .map(|degree| ui::boxed(degree, palette.muted)),
+                    )
+                    .child(div().flex_1())
+                    .child(close),
+            )
+            .child(
+                div()
+                    .id("post-poster")
+                    .test_support()
+                    .aria_label(poster.clone())
+                    .font_family(ui::SERIF)
+                    .text_size(px(24.))
+                    .line_height(px(28.))
+                    .text_color(palette.ink)
+                    .child(SharedString::from(poster.clone())),
+            )
+            .children(
+                reading
+                    .map(|reading| reading.headline.clone())
+                    .filter(|headline| !headline.is_empty())
+                    .map(|headline| {
+                        div()
+                            .id("post-headline")
+                            .test_support()
+                            .aria_label(headline.clone())
+                            .text_size(px(13.))
+                            .text_color(palette.muted)
+                            .child(ui::selectable("post-headline-text", &headline))
+                    }),
+            );
+        let facts = post.map(|post| {
+            ui::facts(
+                &[
+                    ("hiring for", format!("{} at {}", post.role, post.company)),
+                    ("score", post.score.to_string()),
+                    ("found", post.found_at.strftime("%b %-d, %Y").to_string()),
+                ],
+                palette,
+            )
+        });
+        let apply = self.apply_section(&link, &first_name, palette, cx);
+        let others: Vec<String> = reading.map_or_else(Vec::new, |reading| {
+            let apply = self.apply_link_of(&link);
+            reading
+                .links
+                .iter()
+                .filter(|other| Some(*other) != apply.as_ref())
+                .cloned()
+                .collect()
+        });
+        let others = (!others.is_empty()).then(|| {
+            v_flex()
+                .gap(px(4.))
+                .child(ui::caps("other links").text_color(palette.muted))
+                .children(others.into_iter().enumerate().map(|(at, url)| {
+                    ui::button(
+                        SharedString::from(format!("post-link-{at}")),
+                        format!("Open {url}"),
+                        div()
+                            .font_family(ui::MONO)
+                            .text_size(px(12.))
+                            .text_color(palette.ink)
+                            .truncate()
+                            .child(SharedString::from(shown_address(&url))),
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                }))
+        });
+        let text: AnyElement = match reading {
+            Some(reading) => div()
+                .id("post-text")
+                .test_support()
+                .aria_label(reading.text.clone())
+                .font_family(ui::SERIF)
+                .text_size(px(14.))
+                .line_height(px(21.))
+                .text_color(palette.ink)
+                .child(ui::selectable("post-text-body", &reading.text))
+                .into_any_element(),
+            None => ui::serif("Maverick did not keep this post's text. Open the post to read it.")
+                .text_size(px(13.))
+                .text_color(palette.muted)
+                .into_any_element(),
+        };
+        Some(
+            v_flex()
+                .id("post-pane")
+                .test_support()
+                .role(gpui_kit::Role::Region)
+                .aria_label(format!("The post by {poster}"))
+                .flex_none()
+                .w(px(440.))
+                .h_full()
+                .overflow_y_scroll()
+                .border_l_1()
+                .border_color(palette.line)
+                .px(px(18.))
+                .py(px(16.))
+                .gap(px(16.))
+                .child(who)
+                .child(h_flex().gap(px(8.)).children(profile).child(open_url(
+                    "open-selected-post",
+                    format!("Open the post by {poster}"),
+                    "open post ↗",
+                    link.clone(),
+                )))
+                .children(facts)
+                .child(apply)
+                .child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(ui::caps("post").text_color(palette.muted))
+                        .child(text),
+                )
+                .children(others)
+                .into_any_element(),
+        )
+    }
+
+    /// The link a post gives to apply, with what Maverick can do with it, or the referral to ask for.
+    fn apply_section(&self, link: &str, first_name: &str, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let section = v_flex()
+            .id("post-apply")
+            .test_support()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(2.))
+            .border_1()
+            .border_color(palette.line)
+            .bg(palette.surface);
+        let Some(apply) = self.apply_link_of(link) else {
+            let said = format!("The post gives no link to apply. Ask {first_name} for a referral instead.");
+            return section
+                .aria_label(said.clone())
+                .child(ui::caps("no apply link").text_color(palette.muted))
+                .child(ui::serif(said).text_size(px(13.)).text_color(palette.ink))
+                .into_any_element();
+        };
+        let key = RowKey::Job(link.to_owned());
+        let shown = self.added_jobs.get(link).cloned();
+        let action: AnyElement = match (self.row_states.get(&key), shown) {
+            (Some(RowState::Working(doing)), _) => {
+                Self::pending("adding-job".into(), doing, palette).into_any_element()
+            }
+            (_, Some(address)) => ui::button(
+                "show-job",
+                "Show it in the Jobs tab",
+                ui::primary_face("show in jobs", None, palette),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PostsEvent::ShowJob(address.clone()))))
+            .into_any_element(),
+            _ => {
+                let post_link = link.to_owned();
+                ui::button(
+                    "add-job",
+                    "Add the job to the Jobs tab",
+                    ui::primary_face("add to jobs", None, palette),
+                )
+                .tip("Maverick reads the job and adds it to the Jobs tab, where approving it applies.")
+                .on_click(cx.listener(move |this, _, window, cx| this.add_job(post_link.clone(), window, cx)))
+                .into_any_element()
+            }
+        };
+        let open = {
+            let apply = apply.clone();
+            ui::button("open-apply", "Open the apply link", ui::quiet_face("open ↗", palette))
+                .on_click(move |_, _, cx| cx.open_url(&apply))
+        };
+        section
+            .aria_label(format!("apply link {apply}"))
+            .child(ui::caps("apply link").text_color(palette.signal(Signal::Done)))
+            .child(
+                div()
+                    .font_family(ui::MONO)
+                    .text_size(px(12.))
+                    .text_color(palette.ink)
+                    .child(ui::selectable("apply-link-text", &shown_address(&apply))),
+            )
+            .child(
+                ui::serif(format!(
+                    "Apply, then tell {first_name} you did. Or ask {first_name} for a referral first."
+                ))
+                .text_size(px(13.))
+                .text_color(palette.muted),
+            )
+            .child(h_flex().gap(px(8.)).child(action).child(open))
+            .children(self.row_said(&key, "said-job".into(), palette))
+            .into_any_element()
+    }
+
     fn show_section(&mut self, section: PostsSection, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
@@ -1479,7 +1810,7 @@ impl OutreachView {
     ) -> impl IntoElement + use<> {
         let (signal, state) = post_state(post.outreach);
         let about = format!("{} at {}", post.role, post.company);
-        let (works_at, works_there) = works_at(self.headlines.get(&post.post_link), &post.company);
+        let (works_at, works_there) = works_at(self.headline(&post.post_link), &post.company);
         let link = post.post_link.clone();
         let key = RowKey::Post(link.clone());
         let draft = match self.row_states.get(&key) {
@@ -1548,16 +1879,20 @@ impl OutreachView {
             PostsSection::Sent => None,
         };
         let said = self.row_said(&key, format!("said-post-{at}"), palette);
+        let selected = self.selected.as_deref() == Some(link.as_str());
+        let select = link.clone();
         v_flex()
             .id(SharedString::from(format!("post-{at}")))
             .test_support()
             .role(gpui_kit::Role::Group)
             .aria_label(format!("{} · {about} · {state}", post.poster))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.select_post(&select, cx)))
             .gap(px(6.))
             .p(px(13.))
             .rounded(px(2.))
             .border_1()
-            .border_color(palette.line)
+            .border_color(if selected { palette.ink } else { palette.line })
             .bg(palette.surface)
             .child(
                 h_flex()
@@ -1769,6 +2104,11 @@ impl OutreachView {
         }
         let said = self.row_said(&key, format!("said-draft-{id}"), palette);
         let outlined = self.outlined == Some(id);
+        let post_link = match &draft.about {
+            About::Post(link) => Some(link.clone()),
+            About::Posting(_) => None,
+        };
+        let selected = post_link.is_some() && self.selected == post_link;
         if let About::Post(link) = &draft.about {
             let link = link.clone();
             actions = actions.child(
@@ -1788,8 +2128,14 @@ impl OutreachView {
             .border_1()
             .border_color(if outlined {
                 palette.signal(Signal::Model)
+            } else if selected {
+                palette.ink
             } else {
                 palette.line
+            })
+            .when_some(post_link, |card, link| {
+                card.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_post(&link, cx)))
             })
             .bg(palette.surface)
             .children(
@@ -1834,10 +2180,12 @@ impl OutreachView {
 impl Render for OutreachView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
+        let pane = self.post_pane(&palette, cx);
         h_flex()
             .size_full()
             .items_start()
-            .child(self.posts_column(&palette, cx))
+            .child(div().flex_1().min_w_0().h_full().child(self.posts_column(&palette, cx)))
+            .children(pane)
     }
 }
 
@@ -2501,8 +2849,9 @@ mod tests {
             poster_url: Some("https://www.linkedin.com/in/fay-newer/".into()),
             headline: "Engineering Manager at Example Co | Hiring".into(),
             degree: Some("2nd".into()),
-            text: "My team is hiring a backend engineer.".into(),
+            text: "My team is hiring a backend engineer.\nApply here:\nhttps://lnkd.in/gFay1".into(),
             complete: true,
+            links: vec!["https://lnkd.in/gFay1".into()],
         };
         store.save_post_reading(&format!("{update}:3/"), &fay, at).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -2584,6 +2933,47 @@ mod tests {
             assert_eq!(window.find("post-1-works-at").label(), Some("works at: not read yet"));
             assert!(window.try_find("draft-post-1").is_none());
             assert!(window.try_find("post-2").is_none());
+
+            // A card opens its post in the side pane: the poster, their headline, the post and
+            // the link it gives to apply.
+            assert!(window.try_find("post-pane").is_none());
+            window.click("post-0", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("post-pane").label(), Some("The post by Fay Newer"));
+            assert_eq!(window.find("post-poster").label(), Some("Fay Newer"));
+            assert_eq!(
+                window.find("post-headline").label(),
+                Some("Engineering Manager at Example Co | Hiring")
+            );
+            assert_eq!(
+                window.find("post-text").label(),
+                Some("My team is hiring a backend engineer.\nApply here:\nhttps://lnkd.in/gFay1")
+            );
+            assert_eq!(
+                window.find("post-apply").label(),
+                Some("apply link https://lnkd.in/gFay1")
+            );
+            assert!(window.try_find("add-job").is_some());
+            assert!(window.try_find("open-poster").is_some());
+            // A post Maverick never read has no text to show and no link, so the referral is the way in.
+            window.click("post-1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("post-pane").label(), Some("The post by Hal Searched"));
+            assert!(window.try_find("post-text").is_none());
+            assert_eq!(
+                window.find("post-apply").label(),
+                Some("The post gives no link to apply. Ask Hal for a referral instead.")
+            );
+            assert!(window.try_find("add-job").is_none());
+            // A second click on the open card closes the pane, and so does close.
+            window.click("post-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("post-pane").is_none());
+            window.click("post-0", cx);
+            window.render_frame(cx);
+            window.click("close-post", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("post-pane").is_none());
 
             // A rejected post leaves the queue for rejected, and restore brings it back.
             window.click("reject-post-0", cx);
