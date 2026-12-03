@@ -54,7 +54,7 @@ impl From<&Answers> for Profile {
             background: answers.background.clone(),
             facts: answers.facts.clone(),
             target: answers.target.clone(),
-            voice: Voice::default(),
+            voice: answers.voice.clone(),
         }
     }
 }

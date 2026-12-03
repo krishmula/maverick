@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::voice::Voice;
+
 /// The standard answers file. It holds personal details, so it lives outside the repository.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +66,9 @@ pub struct Answers {
     /// The answers the user gave once for every form.
     #[serde(default, skip_serializing_if = "Standing::is_default")]
     pub standing: Standing,
+    /// How the user writes, loaded from `voice.json` beside the answers file when present.
+    #[serde(skip)]
+    pub voice: Voice,
 }
 
 /// The name on the user's papers.
@@ -341,6 +346,13 @@ impl Answers {
     pub fn load(file: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(file).map_err(|error| format!("could not read {}: {error}", file.display()))?;
         serde_json::from_str(&text).map_err(|error| format!("{} is not a valid answers file: {error}", file.display()))
+    }
+
+    /// Loads the answers file and `voice.json` beside it when present.
+    pub fn load_with_voice(file: &Path) -> Result<Self, String> {
+        let mut answers = Self::load(file)?;
+        answers.voice = Voice::load(&file.with_file_name("voice.json"))?;
+        Ok(answers)
     }
 
     pub fn load_optional(file: &Path) -> Result<Option<Self>, String> {
@@ -1249,5 +1261,23 @@ mod tests {
         saved.save(&file).unwrap();
         assert_eq!(Answers::load(&file), Ok(saved.clone()));
         assert_eq!(Answers::load_optional(&file), Ok(Some(saved)));
+    }
+
+    #[test]
+    fn load_with_voice_reads_sibling_voice_file_when_present() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("answers.json");
+        answers().save(&file).unwrap();
+
+        let without_voice = Answers::load_with_voice(&file).unwrap();
+        assert_eq!(without_voice.voice, Voice::default());
+
+        fs::write(
+            scratch.path().join("voice.json"),
+            r#"{ "answer_rules": ["Keep it brief."] }"#,
+        )
+        .unwrap();
+        let with_voice = Answers::load_with_voice(&file).unwrap();
+        assert_eq!(with_voice.voice.answer_rules, vec!["Keep it brief."]);
     }
 }

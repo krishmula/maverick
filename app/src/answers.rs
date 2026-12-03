@@ -1697,6 +1697,7 @@ mod tests {
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),
             },
+            voice: Default::default(),
         };
 
         let saved = Answers::load(&answers_file).unwrap();
