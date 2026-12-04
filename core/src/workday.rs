@@ -1413,6 +1413,7 @@ fn role_of(id: &str) -> Option<Role> {
         "country--country" => Role::Country,
         "phoneNumber--phoneType" => Role::PhoneKind,
         "phoneNumber--countryPhoneCode" => Role::PhoneCode,
+        "skills--skills" => Role::Skills,
         "selfIdentifiedDisabilityData--name" => Role::Name,
         "selfIdentifiedDisabilityData--dateSignedOn" => Role::Today,
         _ => return None,
@@ -1640,6 +1641,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             }
             Err(Problem::Shows(text_of(page, &button).await?))
         }
+        (Answer::Choices(skills), Kind::Search) => search_each(page, id, skills).await,
         (Answer::Choices(options), _) => {
             for option in options {
                 tick(page, &option_input(id, "checkbox", option), true).await?;
@@ -1819,6 +1821,29 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     }
 }
 
+/// How many times `choose` counts the rows again and presses the keys left.
+const CHOOSE_ROUNDS: usize = 4;
+
+/// How many skills go into a skills list. Each one waits on Workday's server for a second or two.
+const MOST_SKILLS: usize = 10;
+
+/// Adds each of `wanted` to a search list that holds many picks, such as Workday's skills, and
+/// returns the labels it added. A skill the list does not spell the same way is skipped.
+async fn search_each(page: &Page, id: &str, wanted: &[String]) -> Result<String, Problem> {
+    let mut added = Vec::new();
+    for skill in wanted.iter().take(MOST_SKILLS) {
+        match search(page, id, skill).await {
+            Ok(label) => added.push(label),
+            Err(Problem::Mismatch(_) | Problem::Shows(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    match added.is_empty() {
+        true => Err(Problem::Mismatch("the list spelled none of the resume's skills the way the resume does")),
+        false => Ok(added.join(", ")),
+    }
+}
+
 /// How many rows below the list's active row an option is. Negative when it is above, and null
 /// when the list names no active row or has no such option.
 const ROWS_AWAY: &str = r#"((button, wanted) => {
@@ -1836,18 +1861,25 @@ const ROWS_AWAY: &str = r#"((button, wanted) => {
 async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Problem> {
     let away = format!("{ROWS_AWAY}({}, {})", button.as_script(), quoted(option));
     settles(page, &format!("{away} !== null")).await?;
-    let rows = page.evaluate(&away).await?.as_i64();
-    for _ in 0..rows.unwrap_or_default().unsigned_abs() {
-        let key = if rows > Some(0) { Key::ArrowDown } else { Key::ArrowUp };
-        page.press(key).await?;
+    // Workday can drop a key press while it draws the list, so the keys go in rounds, each
+    // counted from the row the list calls active after the last round.
+    for _ in 0..CHOOSE_ROUNDS {
+        let Some(rows) = page.evaluate(&away).await?.as_i64() else {
+            break;
+        };
+        if rows == 0 {
+            page.press(Key::Enter).await?;
+            return Ok(());
+        }
+        let key = if rows > 0 { Key::ArrowDown } else { Key::ArrowUp };
+        for _ in 0..rows.unsigned_abs() {
+            page.press(key).await?;
+        }
+        settles(page, &format!("{away} === 0")).await?;
     }
-    if rows.is_none() || !settles(page, &format!("{away} === 0")).await? {
-        // Escape closes the list and leaves the field as it was.
-        page.press(Key::Escape).await?;
-        return Err(Problem::Mismatch("the list did not move to the option"));
-    }
-    page.press(Key::Enter).await?;
-    Ok(())
+    // Escape closes the list and leaves the field as it was.
+    page.press(Key::Escape).await?;
+    Err(Problem::Mismatch("the list did not move to the option"))
 }
 
 /// The phone number as Workday wants it typed: without the country code, which has its own field.
@@ -2170,6 +2202,18 @@ mod tests {
                 (unsupported("repeated entry"), None),
             ]
         );
+    }
+
+    #[test]
+    fn the_skills_list_takes_the_resumes_skills() {
+        let seen = json!({
+            "page": "applyFlowMyExpPage",
+            "step": "My Experience",
+            "fields": [seen_field("skills--skills", "Type to Add Skills", "prompt")],
+        });
+        let fields = fields(&seen, false).unwrap();
+        assert_eq!(fields[0].question.kind, Kind::Search);
+        assert_eq!(fields[0].question.role, Some(Role::Skills));
     }
 
     #[test]

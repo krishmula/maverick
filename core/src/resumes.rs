@@ -346,6 +346,41 @@ fn is_heading(line: &str) -> bool {
     shouting || named
 }
 
+/// The skills the resume lists under its skills heading, in order, such as `Python` and `Go` from
+/// `Languages: Python, Go`. A note in parentheses, as in `PyTorch (CUDA)`, is left out.
+pub fn skills(lines: &[String]) -> Vec<String> {
+    let Some(heading) = lines
+        .iter()
+        .position(|line| is_heading(line) && line.to_lowercase().contains("skill"))
+    else {
+        return Vec::new();
+    };
+    let mut skills: Vec<String> = Vec::new();
+    for line in lines[heading + 1..].iter().take_while(|line| !is_heading(line)) {
+        let listed = line.split_once(':').map_or(line.as_str(), |(_, listed)| listed);
+        let mut depth = 0_u32;
+        let bare: String = listed
+            .chars()
+            .filter(|&c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => return depth == 0,
+                }
+                false
+            })
+            .collect();
+        for skill in bare.split([',', ';', '|', '•', '·']) {
+            let skill = skill.split_whitespace().collect::<Vec<_>>().join(" ");
+            let skill = skill.trim_start_matches(['-', '–', '*']).trim_end_matches('.').trim();
+            if !skill.is_empty() && !skills.iter().any(|known| known.eq_ignore_ascii_case(skill)) {
+                skills.push(skill.to_owned());
+            }
+        }
+    }
+    skills
+}
+
 /// A job's dates, such as `Jun 2026 – Present` or `08/2022 - 07/2025`.
 fn is_dates(line: &str) -> bool {
     const MONTHS: [&str; 12] = [
@@ -533,6 +568,27 @@ mod tests {
             .into_iter()
             .map(|resume| (resume.name, resume.is_default))
             .collect()
+    }
+
+    #[test]
+    fn the_skills_come_from_the_skills_section_alone() {
+        let resume = [
+            "Ada Example",
+            "Skills in teamwork were not listed here",
+            "Technical Skills:",
+            "Languages: Python, C++, TypeScript",
+            "ML & Inference: PyTorch (CUDA, Triton), vLLM; python",
+            "Docker, Kubernetes,",
+            "Terraform.",
+            "EDUCATION",
+            "Coursework: Operating Systems, Compilers",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            skills(&resume),
+            ["Python", "C++", "TypeScript", "PyTorch", "vLLM", "Docker", "Kubernetes", "Terraform"]
+        );
+        assert!(skills(&resume[..2]).is_empty());
     }
 
     #[test]
