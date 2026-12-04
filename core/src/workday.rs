@@ -1413,6 +1413,7 @@ fn role_of(id: &str) -> Option<Role> {
         "country--country" => Role::Country,
         "phoneNumber--phoneType" => Role::PhoneKind,
         "phoneNumber--countryPhoneCode" => Role::PhoneCode,
+        "skills--skills" => Role::Skills,
         "selfIdentifiedDisabilityData--name" => Role::Name,
         "selfIdentifiedDisabilityData--dateSignedOn" => Role::Today,
         _ => return None,
@@ -1640,6 +1641,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             }
             Err(Problem::Shows(text_of(page, &button).await?))
         }
+        (Answer::Choices(skills), Kind::Search) => search_each(page, id, skills).await,
         (Answer::Choices(options), _) => {
             for option in options {
                 tick(page, &option_input(id, "checkbox", option), true).await?;
@@ -1768,7 +1770,9 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
         })
     };
     let before = seen(page.evaluate(&look).await?).picked;
-    if let Some(label) = before.iter().find(|label| same(label) == same(wanted)) {
+    // A list that holds many picks refuses the same option twice.
+    let held = |label: &&String| same(label) == same(wanted) || unqualified(label) == same(wanted);
+    if let Some(label) = before.iter().find(held) {
         return Ok(label.clone());
     }
     page.fill(&input, wanted).await?;
@@ -1792,7 +1796,12 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     if let (true, [label]) = (now.rows.is_empty() && now.typed.is_empty(), now.picked.as_slice()) {
         return Ok(label.clone());
     }
-    let spelled = (0..now.rows.len()).find(|&row| now.rows[row].leaf && same(&now.rows[row].label) == same(wanted));
+    // A row spelled like the answer goes first, then one that only adds what it is, as Workday's
+    // skills list does with "Python (Programming Language)" and "C++ Programming Language".
+    let leaves = || (0..now.rows.len()).filter(|&row| now.rows[row].leaf);
+    let spelled = leaves()
+        .find(|&row| same(&now.rows[row].label) == same(wanted))
+        .or_else(|| leaves().find(|&row| unqualified(&now.rows[row].label) == same(wanted)));
     let Some(row) = spelled else {
         // Tab closes the list and leaves the field as it was.
         page.press(Key::Tab).await?;
@@ -1800,11 +1809,14 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
             "the search found no option, or several options and none of them spelled like the answer",
         ));
     };
+    // The row is found by its label when it is clicked: the list can still reorder its rows
+    // after the look, and on a live page a click by place then missed the option.
     let option = Locator::script(
         format!("the option {:?}", now.rows[row].label),
         format!(
-            "document.querySelectorAll('[data-automation-id=\"activeListContainer\"] [data-automation-id=\"menuItem\"]')[{row}]\
-             ?.querySelector('[data-automation-id=\"promptOption\"]') ?? null"
+            "[...document.querySelectorAll('[data-automation-id=\"activeListContainer\"] [data-automation-id=\"promptOption\"]')]\
+             .find((option) => (option.getAttribute('data-automation-label') ?? option.textContent).replace(/\\s+/g, ' ').trim() === {}) ?? null",
+            quoted(&now.rows[row].label)
         ),
     );
     page.click(&option).await?;
@@ -1817,6 +1829,50 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
         let shown = seen(page.evaluate(&look).await?).picked;
         Err(Problem::Shows(shown.join(", ")))
     }
+}
+
+/// How many times `choose` counts the rows again and presses the keys left.
+const CHOOSE_ROUNDS: usize = 4;
+
+/// How many skills go into a skills list, and how many searches it may take to find them.
+/// Each search waits on Workday's server for a second or two.
+const MOST_SKILLS: usize = 10;
+const MOST_SKILL_SEARCHES: usize = 16;
+
+/// Adds each of `wanted` to a search list that holds many picks, such as Workday's skills, and
+/// returns the labels it added. A skill the list does not spell the same way is skipped.
+async fn search_each(page: &Page, id: &str, wanted: &[String]) -> Result<String, Problem> {
+    let mut added = Vec::new();
+    for skill in wanted.iter().take(MOST_SKILL_SEARCHES) {
+        if added.len() == MOST_SKILLS {
+            break;
+        }
+        // A pick that did not take is tried once more from a new search.
+        let picked = match search(page, id, skill).await {
+            Err(Problem::Shows(_)) => search(page, id, skill).await,
+            picked => picked,
+        };
+        match picked {
+            Ok(label) => added.push(label),
+            Err(Problem::Mismatch(_) | Problem::Shows(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    match added.is_empty() {
+        true => Err(Problem::Mismatch("the list spelled none of the resume's skills the way the resume does")),
+        false => Ok(added.join(", ")),
+    }
+}
+
+/// A search row's label without what it adds about the kind of thing it names, such as
+/// "python" for "Python (Programming Language)" and "c++" for "C++ Programming Language".
+fn unqualified(label: &str) -> String {
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let label = match label.rsplit_once(" (") {
+        Some((name, _)) if label.ends_with(')') => name,
+        _ => label.as_str(),
+    };
+    label.strip_suffix(" programming language").unwrap_or(label).to_owned()
 }
 
 /// How many rows below the list's active row an option is. Negative when it is above, and null
@@ -1836,18 +1892,25 @@ const ROWS_AWAY: &str = r#"((button, wanted) => {
 async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Problem> {
     let away = format!("{ROWS_AWAY}({}, {})", button.as_script(), quoted(option));
     settles(page, &format!("{away} !== null")).await?;
-    let rows = page.evaluate(&away).await?.as_i64();
-    for _ in 0..rows.unwrap_or_default().unsigned_abs() {
-        let key = if rows > Some(0) { Key::ArrowDown } else { Key::ArrowUp };
-        page.press(key).await?;
+    // Workday can drop a key press while it draws the list, so the keys go in rounds, each
+    // counted from the row the list calls active after the last round.
+    for _ in 0..CHOOSE_ROUNDS {
+        let Some(rows) = page.evaluate(&away).await?.as_i64() else {
+            break;
+        };
+        if rows == 0 {
+            page.press(Key::Enter).await?;
+            return Ok(());
+        }
+        let key = if rows > 0 { Key::ArrowDown } else { Key::ArrowUp };
+        for _ in 0..rows.unsigned_abs() {
+            page.press(key).await?;
+        }
+        settles(page, &format!("{away} === 0")).await?;
     }
-    if rows.is_none() || !settles(page, &format!("{away} === 0")).await? {
-        // Escape closes the list and leaves the field as it was.
-        page.press(Key::Escape).await?;
-        return Err(Problem::Mismatch("the list did not move to the option"));
-    }
-    page.press(Key::Enter).await?;
-    Ok(())
+    // Escape closes the list and leaves the field as it was.
+    page.press(Key::Escape).await?;
+    Err(Problem::Mismatch("the list did not move to the option"))
 }
 
 /// The phone number as Workday wants it typed: without the country code, which has its own field.
@@ -2170,6 +2233,28 @@ mod tests {
                 (unsupported("repeated entry"), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_search_row_matches_an_answer_without_its_qualifier() {
+        // Labels from NVIDIA's live skills list.
+        assert_eq!(unqualified("Python (Programming Language)"), "python");
+        assert_eq!(unqualified("C++ Programming Language"), "c++");
+        assert_eq!(unqualified("Docker (Software)"), "docker");
+        assert_eq!(unqualified("Azure Kubernetes Service (AKS)"), "azure kubernetes service");
+        assert_eq!(unqualified("Python Numpy"), "python numpy");
+    }
+
+    #[test]
+    fn the_skills_list_takes_the_resumes_skills() {
+        let seen = json!({
+            "page": "applyFlowMyExpPage",
+            "step": "My Experience",
+            "fields": [seen_field("skills--skills", "Type to Add Skills", "prompt")],
+        });
+        let fields = fields(&seen, false).unwrap();
+        assert_eq!(fields[0].question.kind, Kind::Search);
+        assert_eq!(fields[0].question.role, Some(Role::Skills));
     }
 
     #[test]

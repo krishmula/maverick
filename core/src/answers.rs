@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::resumes;
 use crate::voice::Voice;
 
 /// The standard answers file. It holds personal details, so it lives outside the repository.
@@ -224,6 +225,8 @@ pub enum Role {
     PhoneKind,
     /// The country code of the phone number, in a field of its own.
     PhoneCode,
+    /// The skills on the user's resume, for a list that takes each one on its own.
+    Skills,
     /// The day the form is filled, where the user signs a statement.
     Today,
     /// A part of the job at this place in the user's list of jobs.
@@ -242,6 +245,7 @@ impl Role {
                 | Self::HasPreferredName
                 | Self::PhoneKind
                 | Self::PhoneCode
+                | Self::Skills
                 | Self::Today
                 | Self::Work(..)
                 | Self::School(..)
@@ -385,7 +389,15 @@ impl Answers {
             (Kind::Phone, _) => return Ok(Answer::Text(self.phone.clone())),
             (Kind::Unsupported(kind), _) => return Err(Unanswered::Unsupported(kind.clone())),
             // A rule about the phone number must not answer these two.
-            (kind, Some(Role::PhoneKind)) => return kind.answer_from("Mobile"),
+            (kind, Some(Role::PhoneKind)) => return phone_kind(kind),
+            (kind, Some(Role::Skills)) => {
+                let skills = resumes::skills(&self.background);
+                return match kind {
+                    _ if skills.is_empty() => Err(Unanswered::NoRule),
+                    Kind::Search => Ok(Answer::Choices(skills)),
+                    kind => kind.answer_from(&skills.join(", ")),
+                };
+            }
             (_, Some(Role::PhoneCode)) => return Err(Unanswered::NoRule),
             (kind, Some(Role::Today)) => return kind.answer_from(&today()),
             (kind, Some(Role::HasPreferredName)) => {
@@ -695,6 +707,29 @@ impl Address {
     }
 }
 
+/// The option that means a mobile phone. Each site words it its own way, such as "Mobile",
+/// "Cell Phone" or "Home Cellular", and a personal one goes before a work one.
+fn phone_kind(kind: &Kind) -> Result<Answer, Unanswered> {
+    let Kind::Choice { options } = kind else {
+        return kind.answer_from("Mobile");
+    };
+    let says = |option: &str, words: &[&str]| {
+        normalized(option)
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| words.contains(&word))
+    };
+    let mobile = |option: &&String| says(option, &["mobile", "cell", "cellular", "cellphone", "smartphone"]);
+    let work = |option: &&String| says(option, &["work", "business", "office"]);
+    let mut mobiles = options.iter().filter(mobile);
+    let first = mobiles.clone().next();
+    mobiles
+        .find(|option| !work(option))
+        .or(first)
+        .cloned()
+        .map(Answer::Choice)
+        .ok_or_else(|| Unanswered::NoSuchOption("Mobile".to_owned()))
+}
+
 fn option(options: &[String], stated: &str) -> Result<String, Unanswered> {
     options
         .iter()
@@ -875,6 +910,55 @@ mod tests {
         };
         assert_eq!(ask(kinds, Role::PhoneKind), Ok(Answer::Choice("Mobile".into())));
         assert_eq!(ask(Kind::Search, Role::PhoneCode), Err(Unanswered::NoRule));
+        // A resume without a skills section gives no skills.
+        assert_eq!(ask(Kind::Search, Role::Skills), Err(Unanswered::NoRule));
+    }
+
+    #[test]
+    fn the_kind_of_phone_is_the_option_that_means_a_mobile_phone() {
+        let pick = |options: &[&str]| {
+            let kind = Kind::Choice {
+                options: options.iter().map(|option| (*option).to_owned()).collect(),
+            };
+            Answers::default().answer(&Question {
+                title: "Phone Device Type".into(),
+                kind,
+                role: Some(Role::PhoneKind),
+            })
+        };
+        let chose = |option: &str| Ok(Answer::Choice(option.into()));
+        // The options of two live Workday sites.
+        assert_eq!(pick(&["Home", "Home Cellular"]), chose("Home Cellular"));
+        assert_eq!(pick(&["Fax", "Landline", "Mobile", "Pager"]), chose("Mobile"));
+        assert_eq!(pick(&["Home", "Cell Phone"]), chose("Cell Phone"));
+        assert_eq!(pick(&["Work Mobile", "Personal Mobile"]), chose("Personal Mobile"));
+        assert_eq!(pick(&["Work Mobile", "Landline"]), chose("Work Mobile"));
+        assert_eq!(
+            pick(&["Home", "Landline"]),
+            Err(Unanswered::NoSuchOption("Mobile".into()))
+        );
+    }
+
+    #[test]
+    fn a_skills_list_gets_each_skill_on_the_resume() {
+        let answers = Answers {
+            background: ["Ada Example", "TECHNICAL SKILLS", "Languages: Python, Go", "EDUCATION"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Answers::default()
+        };
+        let ask = |kind: Kind| {
+            answers.answer(&Question {
+                title: "Type to Add Skills".into(),
+                kind,
+                role: Some(Role::Skills),
+            })
+        };
+        assert_eq!(
+            ask(Kind::Search),
+            Ok(Answer::Choices(vec!["Python".into(), "Go".into()]))
+        );
+        assert_eq!(ask(Kind::Text), Ok(Answer::Text("Python, Go".into())));
     }
 
     #[test]
