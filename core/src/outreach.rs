@@ -17,12 +17,14 @@ use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
 use crate::description::{self, Fetched};
+use crate::email::{self, CompanyDomain, EmailRecord, EmailSource, EmailStatus};
 use crate::jobs::{Application, HiringPost, Outreach, Posting, Stage, posting_address, stored_enum};
 use crate::linkedin::{
     self, Connection, First, INMAIL_BODY_LIMIT, INMAIL_SUBJECT_LIMIT, InMailCost, NOTE_LIMIT, Person, Post,
     PosterCheck, Reader, Slot, Stop, Typed, company_key, company_slug, people_address, people_page,
     post_search_address, posts_page, same_company,
 };
+use crate::mail::{self, EmailDraft, SavedDraft};
 use crate::providers::{self, Job};
 use crate::resumes;
 use crate::score::{self, APPLY_READY, Decision, Profile, Reading};
@@ -125,7 +127,7 @@ impl Check {
 }
 
 /// What a draft is about.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum About {
     /// A posting the user applies to, by its link.
     Posting(String),
@@ -148,7 +150,7 @@ impl About {
     }
 }
 
-/// A note or message for one person, written for the user to approve.
+/// A note, message, InMail, or email for one person, written for the user to approve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     /// 0 until the store saves it.
@@ -158,13 +160,19 @@ pub struct Draft {
     pub headline: String,
     pub profile_url: String,
     pub slot: Slot,
-    /// The InMail subject; `None` for a note or a message.
+    /// The InMail or email subject; `None` for a note or a message.
     pub subject: Option<String>,
-    /// The note, the message, or the InMail body.
+    /// The note, the message, the InMail body, or the email body.
     pub text: String,
     pub status: Outreach,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// The recipient email address for `Slot::Email` drafts.
+    pub recipient_email: Option<String>,
+    /// The Gmail draft id once Maverick saves an email draft into Gmail.
+    pub gmail_draft_id: Option<String>,
+    /// The connected Google account holding `gmail_draft_id`.
+    pub gmail_account: Option<String>,
 }
 
 fn people_json(people: &[Person]) -> String {
@@ -195,6 +203,7 @@ impl Store {
             }
         }
         write.commit()?;
+        let _ = self.sync_local_emails(Timestamp::now());
         Ok(connections.len())
     }
 
@@ -326,13 +335,13 @@ impl Store {
         Ok(())
     }
 
-    /// Saves a new draft and gives its id. `None` when the person already has a draft about the same thing.
+    /// Saves a new draft and gives its id. `None` when the person already has a draft on that channel about the same thing.
     pub fn add_draft(&self, draft: &Draft) -> Result<Option<i64>, StoreError> {
         let added = self.db.execute(
-            "INSERT INTO outreach_drafts
-                 (about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT (about, profile_url) DO NOTHING",
+            "INSERT OR IGNORE INTO outreach_drafts
+                 (about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at,
+                  subject, recipient_email, gmail_draft_id, gmail_account)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 draft.about.kind(),
                 draft.about.link(),
@@ -345,6 +354,9 @@ impl Store {
                 draft.created_at.to_string(),
                 draft.updated_at.to_string(),
                 draft.subject,
+                draft.recipient_email,
+                draft.gmail_draft_id,
+                draft.gmail_account,
             ],
         )?;
         Ok((added == 1).then(|| self.db.last_insert_rowid()))
@@ -354,7 +366,7 @@ impl Store {
     pub fn drafts(&self) -> Result<Vec<Draft>, StoreError> {
         let mut select = self.db.prepare(
             "SELECT id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at,
-                 subject
+                 subject, recipient_email, gmail_draft_id, gmail_account
              FROM outreach_drafts ORDER BY created_at DESC, id DESC",
         )?;
         select
@@ -376,9 +388,44 @@ impl Store {
                     status: stored(row, 8, Outreach::parse)?,
                     created_at: stored(row, 9, |text| text.parse().ok())?,
                     updated_at: stored(row, 10, |text| text.parse().ok())?,
+                    recipient_email: row.get(12)?,
+                    gmail_draft_id: row.get(13)?,
+                    gmail_account: row.get(14)?,
                 })
             })?
             .collect()
+    }
+
+    /// Records the Gmail draft created for an email draft and marks it waiting on the user's Send click.
+    pub fn save_gmail_draft(
+        &mut self,
+        id: i64,
+        gmail_draft_id: &str,
+        gmail_account: &str,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        let write = self.db.transaction()?;
+        write.execute(
+            "UPDATE outreach_drafts
+             SET status = 'typed', gmail_draft_id = ?2, gmail_account = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, gmail_draft_id, gmail_account, at.to_string()],
+        )?;
+        let post: Option<String> = write
+            .query_row(
+                "SELECT about FROM outreach_drafts WHERE id = ?1 AND about_kind = 'post'",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(post) = post {
+            write.execute(
+                "UPDATE hiring_posts SET outreach = 'typed'
+                 WHERE post_link = ?1 AND outreach NOT IN ('sent', 'replied')",
+                [post],
+            )?;
+        }
+        write.commit()
     }
 
     pub fn draft(&self, id: i64) -> Result<Option<Draft>, StoreError> {
@@ -847,8 +894,9 @@ fn named_schema() -> Value {
     })
 }
 
-/// Reads the posting for its team and the people it names. A posting that cannot be read names nobody.
-async fn named_in(posting: &Posting) -> Result<Named, String> {
+/// Reads the posting for its team and the people it names, returning the description text alongside
+/// so free local email/domain extraction can reuse it without another fetch.
+async fn named_in(posting: &Posting) -> Result<(Named, String), String> {
     let address = posting
         .address
         .clone()
@@ -862,7 +910,9 @@ async fn named_in(posting: &Posting) -> Result<Named, String> {
         posting.company, posting.title, description.text
     );
     let reply = providers::run(Job::Scoring, NAMED_INSTRUCTIONS, request, &named_schema()).await?;
-    serde_json::from_value(reply).map_err(|error| format!("the model's reply was not in the agreed form: {error}"))
+    let named = serde_json::from_value(reply)
+        .map_err(|error| format!("the model's reply was not in the agreed form: {error}"))?;
+    Ok((named, description.text))
 }
 
 /// What one check run did.
@@ -941,11 +991,12 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
         if only.is_empty() && waits && !can_look_up {
             continue;
         }
-        let (named, mut note) = match named_in(&posting).await {
-            Ok(named) => (named, None),
-            Err(error) => (Named::default(), Some(format!("posting not read: {error}"))),
+        let (named, description_text, mut note) = match named_in(&posting).await {
+            Ok((named, text)) => (named, Some(text), None),
+            Err(error) => (Named::default(), None, Some(format!("posting not read: {error}"))),
         };
         let linked = connections_at(&posting.company, named.team.as_deref(), &connections);
+        let mut discovered_website: Option<String> = None;
         let lookup = if linked.is_empty() {
             Some(match lookups.as_mut() {
                 None => Lookup::Deferred("Chrome is not connected".into()),
@@ -957,10 +1008,14 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
                     // Only a slug some page links is kept: a guess can land on another company of the same name.
                     let (slug, linked) = match pages.get(&key) {
                         Some(slug) => (slug.clone(), false),
-                        None => match found_page(&posting).await {
-                            Some(slug) => (slug, true),
-                            None => (company_slug(&posting.company), false),
-                        },
+                        None => {
+                            let (found_slug, website) = found_page(&posting).await;
+                            discovered_website = website;
+                            match found_slug {
+                                Some(slug) => (slug, true),
+                                None => (company_slug(&posting.company), false),
+                            }
+                        }
                     };
                     match look_up(&mut reader, bridge, &posting.company, &slug).await {
                         Ok(Lookup::Found(people)) => {
@@ -1006,9 +1061,35 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             note,
             checked_at: Timestamp::now(),
         };
-        Store::open(database)
-            .and_then(|store| store.save_check(&check))
-            .map_err(said)?;
+        let store = Store::open(database).map_err(said)?;
+        store.save_check(&check).map_err(said)?;
+        if let Some(domain) = discovered_website
+            .as_deref()
+            .and_then(email::domain_from_url)
+            .or_else(|| posting.address.as_deref().and_then(email::domain_from_url))
+        {
+            let _ = store.save_company_domain(&CompanyDomain {
+                company: posting.company.clone(),
+                domain,
+                pattern: None,
+                found_at: check.checked_at,
+            });
+        }
+        if let Some(text) = description_text.as_deref() {
+            for person in &check.people {
+                if let Some(found) = email::best_email_in_text(text, &person.name, &posting.company, false) {
+                    let key = email::person_key(person.profile_url.as_deref(), &person.name, &posting.company);
+                    let _ = store.save_person_email(&EmailRecord {
+                        person_key: key,
+                        email: Some(found.clone()),
+                        status: EmailStatus::Verified,
+                        source: EmailSource::PostingText,
+                        checked_at: check.checked_at,
+                    });
+                    let _ = store.learn_company_from_email(&posting.company, &person.name, &found, check.checked_at);
+                }
+            }
+        }
         run.checked.push(check);
     }
     if let Some(reader) = reader {
@@ -1018,10 +1099,10 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
     Ok(run)
 }
 
-/// Finds the company's LinkedIn page without loading LinkedIn: in the page that listed the posting
-/// (Simplify names the company's page), in the posting's own page, or in the company website a
-/// posting page names. `None` when none links one.
-async fn found_page(posting: &Posting) -> Option<String> {
+/// Finds the company's LinkedIn page (and any public company website) without loading LinkedIn:
+/// in the page that listed the posting, in the posting's own page, or in the company website a
+/// posting page names.
+async fn found_page(posting: &Posting) -> (Option<String>, Option<String>) {
     let mut pages = vec![posting_address(&posting.link)];
     if let Some(address) = posting.address.clone().filter(|address| !pages.contains(address)) {
         pages.push(address);
@@ -1031,13 +1112,19 @@ async fn found_page(posting: &Posting) -> Option<String> {
         let Ok((_, page)) = description::get(&address).await else {
             continue;
         };
-        if let Some(slug) = linkedin::company_pages_in(&page).into_iter().next() {
-            return Some(slug);
-        }
         website = website.or_else(|| linkedin::company_website_in(&page));
+        if let Some(slug) = linkedin::company_pages_in(&page).into_iter().next() {
+            return (Some(slug), website);
+        }
     }
-    let (_, site) = description::get(&website?).await.ok()?;
-    linkedin::company_pages_in(&site).into_iter().next()
+    let slug = match website.as_deref() {
+        Some(site_url) => description::get(site_url)
+            .await
+            .ok()
+            .and_then(|(_, site)| linkedin::company_pages_in(&site).into_iter().next()),
+        None => None,
+    };
+    (slug, website)
 }
 
 /// Loads the company's People page at `slug`, opening the reader on the first lookup of the run.
@@ -1201,16 +1288,32 @@ pub struct Written {
     pub text: String,
 }
 
-/// Checks a whole draft for its slot. An InMail needs a subject; nothing else has one.
+/// Checks a whole draft for its slot. An InMail or email needs a subject; nothing else has one.
 pub fn check_written(subject: Option<&str>, text: &str, slot: Slot) -> Result<Written, String> {
     let text = check_draft(text, slot)?;
     let subject = match (slot, subject.map(str::trim).filter(|subject| !subject.is_empty())) {
-        (Slot::InMail, Some(subject)) => Some(check_subject(subject)?),
+        (Slot::InMail | Slot::Email, Some(subject)) => Some(check_subject(subject)?),
         (Slot::InMail, None) => return Err("the InMail has no subject".into()),
+        (Slot::Email, None) => return Err("the email has no subject".into()),
         _ => None,
     };
     Ok(Written { subject, text })
 }
+
+const EMAIL_DRAFT_INSTRUCTIONS: &str = "You draft one short cold outreach email from the applicant to one person, \
+for the applicant to review in Gmail and send. Write in the first person, as the applicant, plainly and specifically. \
+Refer to the exact role, team or post it is about. \
+Every claim about the applicant must match the resume or the facts exactly: \
+the same titles, employers, dates and projects, with nothing inflated. \
+Never invent experience, skills, dates, numbers, links or email addresses, \
+and never describe work the resume does not list as built work. \
+Never use em dashes or en dashes; use commas, hyphens or separate sentences. \
+No placeholders and no bullet lists. Put the email subject line in subject, and never repeat the subject in text. \
+When messages the applicant wrote are given, match their direct, plain voice and greeting/sign-off style. \
+Copy nothing about the person or role from example messages. \
+The applicant's rules for a message come before these instructions where they differ. \
+Say the applicant applied only when told they have. \
+If the resume and the facts lack something the email needs, text is null and missing says what is missing.";
 
 const DRAFT_INSTRUCTIONS: &str = "You draft one short LinkedIn message from the applicant to one person, \
 for the applicant to approve and send. Write in the first person, as the applicant, plainly and specifically. \
@@ -1266,6 +1369,11 @@ pub fn form_of(slot: Slot) -> String {
              {INMAIL_SUBJECT_LIMIT} characters that names the role, and a body of 50 to 100 words. \
              It may say the resume is attached."
         ),
+        Slot::Email => format!(
+            "This is a direct outreach email: a concise subject of at most {INMAIL_SUBJECT_LIMIT} characters \
+             that names the role, and a plain-text email body of 60 to 130 words. \
+             It may mention that the resume is attached."
+        ),
     }
 }
 
@@ -1279,13 +1387,18 @@ pub async fn write_draft(profile: &Profile, ask: &Ask<'_>) -> Result<Written, St
         "\n{form}\nIt goes to {} ({}).\n\n{}\n",
         ask.person, ask.headline, ask.context
     );
+    let instructions = if ask.slot == Slot::Email {
+        EMAIL_DRAFT_INSTRUCTIONS
+    } else {
+        DRAFT_INSTRUCTIONS
+    };
     let mut problem = None;
     for _ in 0..2 {
         let asked = match &problem {
             Some(problem) => format!("{request}\nThe last draft could not be used: {problem}. Fix that.\n"),
             None => request.clone(),
         };
-        let reply = providers::run(Job::Forms, DRAFT_INSTRUCTIONS, asked, &draft_schema()).await?;
+        let reply = providers::run(Job::Forms, instructions, asked, &draft_schema()).await?;
         let text = match (reply["text"].as_str(), reply["missing"].as_str()) {
             (Some(text), _) if !text.trim().is_empty() => text.to_owned(),
             (_, Some(missing)) => return Err(format!("missing to draft: {missing}")),
@@ -1306,6 +1419,9 @@ pub async fn write_draft(profile: &Profile, ask: &Ask<'_>) -> Result<Written, St
 pub fn messaged(drafts: &[Draft]) -> HashMap<String, &Draft> {
     let mut messaged: HashMap<String, &Draft> = HashMap::new();
     for draft in drafts {
+        if draft.slot == Slot::Email || draft.profile_url.trim().is_empty() {
+            continue;
+        }
         if !matches!(draft.status, Outreach::Typed | Outreach::Sent | Outreach::Replied) {
             continue;
         }
@@ -1511,6 +1627,9 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
                         status: Outreach::Drafted,
                         created_at: now,
                         updated_at: now,
+                        recipient_email: None,
+                        gmail_draft_id: None,
+                        gmail_account: None,
                     })
                 }
                 Err(why) => {
@@ -1531,6 +1650,7 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
             store.add_draft(&draft).map_err(said)?;
         }
     }
+    let _ = Store::open(database).and_then(|store| store.sync_local_emails(Timestamp::now()));
     Ok(run)
 }
 
@@ -1786,6 +1906,9 @@ pub async fn draft_for_post(
         status: Outreach::Drafted,
         created_at: now,
         updated_at: now,
+        recipient_email: None,
+        gmail_draft_id: None,
+        gmail_account: None,
     };
     let mut store = Store::open(database).map_err(said)?;
     draft.id = store
@@ -1885,6 +2008,7 @@ pub async fn add_post(
     let store = Store::open(database).map_err(said)?;
     store.add_hiring_post(&kept).map_err(said)?;
     store.save_post_reading(&kept.post_link, &post, now).map_err(said)?;
+    let _ = store.sync_local_emails(now);
     Ok(Added::New(kept))
 }
 
@@ -1960,6 +2084,9 @@ async fn draft_to(
         status: Outreach::Drafted,
         created_at: now,
         updated_at: now,
+        recipient_email: None,
+        gmail_draft_id: None,
+        gmail_account: None,
     };
     let store = Store::open(database).map_err(said)?;
     draft.id = match store.add_draft(&draft).map_err(said)? {
@@ -2232,6 +2359,157 @@ pub async fn type_approved(
         })
         .map_err(said)?;
     Ok(typed)
+}
+
+/// Who an email draft is for and what posting or hiring post it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailDraftTarget {
+    pub about: About,
+    pub person: String,
+    pub headline: String,
+    pub profile_url: Option<String>,
+    pub recipient_email: String,
+    pub team: Option<String>,
+}
+
+/// Writes an outreach email draft in the user's voice and stores it for review before saving to Gmail.
+pub async fn draft_email(database: &Path, profile: &Profile, target: &EmailDraftTarget) -> Result<Draft, String> {
+    let said = |error: StoreError| format!("the database failed: {error}");
+    let recipient = target.recipient_email.trim().to_ascii_lowercase();
+    if !email::is_valid_email(&recipient) {
+        return Err(format!("{:?} is not a valid email address", target.recipient_email));
+    }
+    let (context, headline) = {
+        let store = Store::open(database).map_err(said)?;
+        if store.drafts().map_err(said)?.iter().any(|draft| {
+            draft.slot == Slot::Email
+                && draft.about == target.about
+                && draft.recipient_email.as_deref() == Some(recipient.as_str())
+        }) {
+            return Err(format!("{} already has an email draft for this", target.person));
+        }
+        match &target.about {
+            About::Posting(link) => {
+                let posting = store
+                    .postings()
+                    .map_err(said)?
+                    .into_iter()
+                    .find(|posting| &posting.link == link)
+                    .ok_or("the posting is no longer in the database")?;
+                let applications = store.applications().unwrap_or_default();
+                let applied = applied_line(&applications, &posting.company);
+                let team = target
+                    .team
+                    .as_deref()
+                    .map(|team| format!(" on the {team} team"))
+                    .unwrap_or_default();
+                let role_note = if target.headline.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" {} works there as {}.", target.person, target.headline)
+                };
+                (
+                    format!(
+                        "The applicant is reaching out about the {} role{team} at {}.{role_note}\n\n{applied}",
+                        posting.title, posting.company
+                    ),
+                    target.headline.clone(),
+                )
+            }
+            About::Post(link) => {
+                let found = store
+                    .hiring_posts()
+                    .map_err(said)?
+                    .into_iter()
+                    .find(|post| &post.post_link == link)
+                    .ok_or("the post is no longer in the database")?;
+                let reading = store.post_reading(link).map_err(said)?;
+                let headline = if !target.headline.trim().is_empty() {
+                    target.headline.clone()
+                } else {
+                    reading.as_ref().map(|post| post.headline.clone()).unwrap_or_default()
+                };
+                let text = reading
+                    .as_ref()
+                    .map(|post| post.text.as_str())
+                    .unwrap_or("Hiring post on LinkedIn.");
+                (post_context(database, &found.role, &found.company, text), headline)
+            }
+        }
+    };
+    let ask = Ask {
+        slot: Slot::Email,
+        person: &target.person,
+        headline: &headline,
+        context,
+    };
+    let written = write_draft(&profile.for_message(database, &target.about)?, &ask).await?;
+    let now = Timestamp::now();
+    let mut draft = Draft {
+        id: 0,
+        about: target.about.clone(),
+        person: target.person.clone(),
+        headline,
+        profile_url: target
+            .profile_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(linkedin::profile_address)
+            .unwrap_or_default(),
+        slot: Slot::Email,
+        subject: written.subject,
+        text: written.text,
+        status: Outreach::Drafted,
+        created_at: now,
+        updated_at: now,
+        recipient_email: Some(recipient),
+        gmail_draft_id: None,
+        gmail_account: None,
+    };
+    let mut store = Store::open(database).map_err(said)?;
+    draft.id = store
+        .add_draft(&draft)
+        .map_err(said)?
+        .ok_or_else(|| format!("{} already has an email draft for this", target.person))?;
+    if matches!(draft.about, About::Post(_)) {
+        store.set_draft_status(draft.id, Outreach::Drafted, now).map_err(said)?;
+    }
+    Ok(draft)
+}
+
+/// Creates a real Gmail draft (with the matching resume PDF attached) for an approved `Slot::Email`
+/// draft, and marks it waiting in Gmail Drafts for the user to review and click Send.
+pub async fn save_to_gmail(database: &Path, id: i64, answers_resume: Option<&Path>) -> Result<SavedDraft, String> {
+    let said = |error: StoreError| format!("the database failed: {error}");
+    let draft = Store::open(database)
+        .and_then(|store| store.draft(id))
+        .map_err(said)?
+        .ok_or("the draft is no longer in the database")?;
+    if draft.slot != Slot::Email {
+        return Err("only an email draft can be saved to Gmail".into());
+    }
+    let to = draft
+        .recipient_email
+        .as_deref()
+        .filter(|email| email::is_valid_email(email))
+        .ok_or("this email draft has no valid recipient address")?;
+    let written = check_written(draft.subject.as_deref(), &draft.text, Slot::Email)?;
+    let subject = written.subject.as_deref().ok_or("the email has no subject")?;
+    let resume = answers_resume
+        .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+        .transpose()?;
+    let saved = mail::create_draft(&EmailDraft {
+        to,
+        subject,
+        body: &written.text,
+        attachment: resume.as_deref(),
+    })
+    .await?;
+    let now = Timestamp::now();
+    Store::open(database)
+        .and_then(|mut store| store.save_gmail_draft(id, &saved.id, &saved.account, now))
+        .map_err(said)?;
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -2576,6 +2854,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at.parse().unwrap(),
             updated_at: at.parse().unwrap(),
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let post = || About::Post("https://www.linkedin.com/feed/update/urn:li:activity:1/".into());
         let drafts = [
@@ -2617,6 +2898,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: read,
             updated_at: read,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let first = store.add_draft(&inmail("one")).unwrap().unwrap();
         let second = store.add_draft(&inmail("two")).unwrap().unwrap();
@@ -2771,6 +3055,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let id = store.add_draft(&draft).unwrap().unwrap();
         assert_eq!(store.add_draft(&draft).unwrap(), None);
@@ -2880,6 +3167,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let context = redraft_context("the Backend Engineer role at Example Co", &draft);
         assert!(context.contains("Backend Engineer role at Example Co"));
@@ -2904,6 +3194,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let mut store = Store::open(&database).unwrap();
         let first = store
@@ -2932,5 +3225,61 @@ mod tests {
             Store::open(&database).unwrap().draft(second).unwrap().unwrap().status,
             Outreach::Drafted
         );
+    }
+
+    #[test]
+    fn email_drafts_coexist_with_linkedin_drafts_and_save_gmail_metadata() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let at: Timestamp = "2026-12-03T18:00:00Z".parse().unwrap();
+        let posting = "https://simplify.jobs/p/1";
+        let linkedin_draft = Draft {
+            id: 0,
+            about: About::Posting(posting.into()),
+            person: "Bo Sample".into(),
+            headline: "Storage Engineer".into(),
+            profile_url: "https://www.linkedin.com/in/bo-sample/".into(),
+            slot: Slot::Note,
+            subject: None,
+            text: "Hi Bo, saw the storage role.".into(),
+            status: Outreach::Drafted,
+            created_at: at,
+            updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
+        };
+        let email_draft = Draft {
+            id: 0,
+            about: About::Posting(posting.into()),
+            person: "Bo Sample".into(),
+            headline: "Storage Engineer".into(),
+            profile_url: "https://www.linkedin.com/in/bo-sample/".into(),
+            slot: Slot::Email,
+            subject: Some("Backend Engineer - Storage".into()),
+            text: "Hi Bo,\n\nI applied to the backend role and attached my resume.".into(),
+            status: Outreach::Drafted,
+            created_at: at,
+            updated_at: at,
+            recipient_email: Some("bo.sample@example.com".into()),
+            gmail_draft_id: None,
+            gmail_account: None,
+        };
+        let li_id = store.add_draft(&linkedin_draft).unwrap().unwrap();
+        let em_id = store.add_draft(&email_draft).unwrap().unwrap();
+        assert_ne!(li_id, em_id);
+        // Duplicate email draft for the same posting + email is ignored.
+        assert_eq!(store.add_draft(&email_draft).unwrap(), None);
+
+        store.save_gmail_draft(em_id, "r-12345", "me@gmail.com", at).unwrap();
+        let saved = store.draft(em_id).unwrap().unwrap();
+        assert_eq!(saved.status, Outreach::Typed);
+        assert_eq!(saved.gmail_draft_id.as_deref(), Some("r-12345"));
+        assert_eq!(saved.gmail_account.as_deref(), Some("me@gmail.com"));
+        // Saving a Gmail draft does not mark the LinkedIn profile as messaged.
+        assert!(messaged(&store.drafts().unwrap()).is_empty());
+        // Email drafts require a subject and do not switch forms.
+        assert!(check_written(None, "Hi Bo.", Slot::Email).is_err());
+        assert_eq!(Slot::Email.switched(), None);
     }
 }

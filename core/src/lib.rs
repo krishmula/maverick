@@ -11,6 +11,7 @@ pub mod chats;
 pub mod credentials;
 pub mod description;
 pub mod eightfold;
+pub mod email;
 pub mod extension;
 pub mod funnel;
 pub mod google;

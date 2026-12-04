@@ -15,6 +15,7 @@ use maverick_core::auto::{self, Scope};
 use maverick_core::bridge::BrowserState;
 use maverick_core::calendar::{self, Calendar};
 use maverick_core::credentials::Password;
+use maverick_core::email::{self, EnrichmentProvider, ProviderStatus};
 use maverick_core::google::{self, Account, Client, MOST_ACCOUNTS};
 use maverick_core::platform::Platform;
 use maverick_core::stats::{DayStats, QuietSource};
@@ -126,6 +127,9 @@ pub struct Connections {
     client_secret: Entity<InputState>,
     /// The box that finds a company to leave out of auto-apply.
     company_search: Entity<InputState>,
+    /// Optional Apollo / Hunter API key statuses and inputs for the email finder.
+    email_statuses: HashMap<EnrichmentProvider, ProviderStatus>,
+    email_keys: HashMap<EnrichmentProvider, Entity<InputState>>,
     /// Shows one section alone, for the first-run guide. `None` shows them all.
     only: Option<Section>,
     panel: Panel,
@@ -150,7 +154,7 @@ impl Connections {
         let answers_file = browser.read(cx).answers_file();
         let database = browser.read(cx).database();
         let answers = cx.new(|cx| AnswersEditor::new(answers_file, database, window, cx));
-        let _subscriptions = vec![
+        let mut _subscriptions = vec![
             cx.subscribe_in(&label, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let name = input.read(cx).value().trim().to_owned();
@@ -166,6 +170,19 @@ impl Connections {
             cx.observe(&answers, |_, _, cx| cx.notify()),
             cx.subscribe(&company_search, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
+        let mut email_keys = HashMap::new();
+        for provider in EnrichmentProvider::ALL {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(format!("Paste your {} API key", provider.name())));
+            _subscriptions.push(
+                cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.save_email_key(provider, window, cx);
+                    }
+                }),
+            );
+            email_keys.insert(provider, input);
+        }
         Self {
             browser,
             background,
@@ -189,6 +206,8 @@ impl Connections {
             client_id,
             client_secret,
             company_search,
+            email_statuses: HashMap::new(),
+            email_keys,
             only: None,
             panel: Panel::Connections,
             detail_open: false,
@@ -257,6 +276,10 @@ impl Connections {
         self.reload_stats(cx);
         self.models.update(cx, |models, cx| models.refresh(window, cx));
         self.answers.update(cx, |answers, cx| answers.refresh(window, cx));
+        for provider in EnrichmentProvider::ALL {
+            let looked = self.background.spawn(email::look(provider));
+            self.settle_email_provider(provider, looked, window, cx);
+        }
         let client = self.background.spawn(Client::stored());
         let lists = self.background.spawn(async {
             match ticktick::stored_token().await? {
@@ -613,6 +636,188 @@ impl Connections {
         .detach();
     }
 
+    fn settle_email_provider(
+        &mut self,
+        provider: EnrichmentProvider,
+        status: tokio::task::JoinHandle<ProviderStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let status = status
+                .await
+                .unwrap_or_else(|error| ProviderStatus::Failed(error.to_string()));
+            this.update(cx, |this, cx| {
+                this.email_statuses.insert(provider, status);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_email_key(&mut self, provider: EnrichmentProvider, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.email_keys.get(&provider) else {
+            return;
+        };
+        let key = input.read(cx).value().trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.email_statuses
+            .insert(provider, ProviderStatus::Present("checking the key".to_owned()));
+        cx.notify();
+        let saved = self.background.spawn(async move {
+            match email::save_key(provider, &Password::new(key)).await {
+                Ok(()) => email::check(provider).await,
+                Err(error) => ProviderStatus::Failed(error),
+            }
+        });
+        self.settle_email_provider(provider, saved, window, cx);
+    }
+
+    fn test_email_key(&mut self, provider: EnrichmentProvider, window: &mut Window, cx: &mut Context<Self>) {
+        self.email_statuses
+            .insert(provider, ProviderStatus::Present("testing".to_owned()));
+        cx.notify();
+        let checked = self.background.spawn(email::check(provider));
+        self.settle_email_provider(provider, checked, window, cx);
+    }
+
+    fn forget_email_key(&mut self, provider: EnrichmentProvider, window: &mut Window, cx: &mut Context<Self>) {
+        let forgot = self.background.spawn(async move {
+            match email::forget_key(provider).await {
+                Ok(()) => ProviderStatus::Missing("no key".to_owned()),
+                Err(error) => ProviderStatus::Failed(error),
+            }
+        });
+        self.settle_email_provider(provider, forgot, window, cx);
+    }
+
+    fn email_finder(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let ready = EnrichmentProvider::ALL
+            .iter()
+            .filter(|provider| {
+                matches!(
+                    self.email_statuses.get(provider),
+                    Some(ProviderStatus::Ready(_) | ProviderStatus::Present(_))
+                )
+            })
+            .count();
+        let mut section = v_flex()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(heading(
+                        "email-finder-heading",
+                        format!("email finder · {ready} API key{}", if ready == 1 { "" } else { "s" }),
+                        palette.muted,
+                    ))
+                    .child(ui::caps("keys stay in the keychain").text_color(palette.faint)),
+            )
+            .child(
+                ui::serif(
+                    "Free sources (hiring-post text, LinkedIn Connections.csv, LinkedIn Contact Info, GitHub, and \
+                     company patterns) run without a key. Add an optional Apollo or Hunter API key for higher-accuracy \
+                     verified work emails.",
+                )
+                .text_color(palette.muted)
+                .max_w(px(620.)),
+            );
+        for provider in EnrichmentProvider::ALL {
+            let status = self.email_statuses.get(&provider);
+            let (label, signal) = match status {
+                None => ("looking".to_owned(), Signal::Model),
+                Some(ProviderStatus::Ready(detail)) => (detail.clone(), Signal::Done),
+                Some(ProviderStatus::Present(detail)) => (detail.clone(), Signal::Model),
+                Some(ProviderStatus::Missing(detail)) => (detail.clone(), Signal::Yours),
+                Some(ProviderStatus::Failed(detail)) => (detail.clone(), Signal::Failed),
+            };
+            let has_key = matches!(status, Some(ProviderStatus::Ready(_) | ProviderStatus::Present(_)));
+            let id = provider.id();
+            let mut row = v_flex()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(palette.line)
+                .bg(palette.surface)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(ui::serif(provider.name()).text_color(palette.ink))
+                        .child(status_line(
+                            match provider {
+                                EnrichmentProvider::Apollo => "apollo-status",
+                                EnrichmentProvider::Hunter => "hunter-status",
+                            },
+                            &label,
+                            palette.signal(signal),
+                        )),
+                );
+            if has_key {
+                row = row.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            ui::button(
+                                SharedString::from(format!("test-{id}-key")),
+                                format!("Test {} API key", provider.name()),
+                                ui::quiet_face("test", palette),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.test_email_key(provider, window, cx)),
+                            ),
+                        )
+                        .child(
+                            ui::button(
+                                SharedString::from(format!("forget-{id}-key")),
+                                format!("Forget {} API key", provider.name()),
+                                ui::quiet_face("forget", palette),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.forget_email_key(provider, window, cx)),
+                            ),
+                        ),
+                );
+            } else if let Some(input) = self.email_keys.get(&provider) {
+                row = row
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(input)
+                                        .id(SharedString::from(format!("{id}-key-input")))
+                                        .mask_toggle(),
+                                ),
+                            )
+                            .child(
+                                ui::button(
+                                    SharedString::from(format!("save-{id}-key")),
+                                    format!("Save {} API key", provider.name()),
+                                    ui::quiet_face("save", palette),
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, window, cx| this.save_email_key(provider, window, cx)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.faint)
+                            .child(provider.help()),
+                    );
+            }
+            section = section.child(row);
+        }
+        section
+    }
+
     fn connect_ticktick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let token = self.token.read(cx).value().trim().to_owned();
         if token.is_empty() {
@@ -747,7 +952,7 @@ impl Render for Connections {
                     }
                     page = page.child(self.section(part, &palette, cx));
                 }
-                page
+                page.child(rule(&palette)).child(self.email_finder(&palette, cx))
             }
             Panel::Models => content("models-page")
                 .child(status)
@@ -1376,6 +1581,22 @@ impl Connections {
             )
             .child(ui::serif("New blocks go to this profile").text_size(px(14.)))
             .children((!can_add).then(|| ui::caps("needs sign in").text_color(palette.signal(Signal::Yours))));
+        let can_compose = account.can(google::GMAIL_COMPOSE);
+        let marked_email = email.clone();
+        let gmail_drafts = h_flex()
+            .gap(px(10.))
+            .child(
+                ui::button(
+                    "sends-email",
+                    "Gmail drafts go to this profile",
+                    radio(account.sends_email, palette),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change(&marked_email, |account| account.sends_email = true, cx)
+                })),
+            )
+            .child(ui::serif("Gmail drafts go to this profile").text_size(px(14.)))
+            .children((!can_compose).then(|| ui::caps("needs sign in").text_color(palette.signal(Signal::Yours))));
         let (again, gone) = (email.clone(), email.clone());
         pane.child(ui::caps("profile").text_color(palette.muted))
             .child(Input::new(&self.label).id("profile-name").aria_label("Profile name"))
@@ -1384,22 +1605,36 @@ impl Connections {
             .child(ui::caps("calendars mav reads").text_color(palette.muted))
             .child(calendars)
             .child(blocks)
+            .child(gmail_drafts)
             .child(rule(palette))
             .children(account.needs_sign_in().then(|| {
-                ui::serif("Maverick now asks for more than this account granted, such as adding events. Sign in again to grant it.")
-                    .text_size(px(13.))
-                    .text_color(palette.signal(Signal::Yours))
+                ui::serif(
+                    "Maverick now asks for more than this account granted, such as adding blocks or creating Gmail \
+                     drafts. Sign in again to grant it.",
+                )
+                .text_size(px(13.))
+                .text_color(palette.signal(Signal::Yours))
             }))
             .child(
                 h_flex()
                     .gap(px(8.))
                     .child(
-                        ui::button("sign-in-again", "Sign in again", ui::quiet_face("sign in again", palette))
-                            .on_click(cx.listener(move |this, _, window, cx| this.sign_in(Some(again.clone()), window, cx))),
+                        ui::button(
+                            "sign-in-again",
+                            "Sign in again",
+                            ui::quiet_face("sign in again", palette),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.sign_in(Some(again.clone()), window, cx)),
+                        ),
                     )
                     .child(
-                        ui::button("disconnect", "Disconnect", ui::boxed("disconnect", palette.signal(Signal::Failed)).py(px(1.)))
-                            .on_click(cx.listener(move |this, _, window, cx| this.disconnect(gone.clone(), window, cx))),
+                        ui::button(
+                            "disconnect",
+                            "Disconnect",
+                            ui::boxed("disconnect", palette.signal(Signal::Failed)).py(px(1.)),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| this.disconnect(gone.clone(), window, cx))),
                     ),
             )
     }
@@ -1801,6 +2036,12 @@ mod tests {
                 window.find("settings-extension-error").label(),
                 Some("No Chromium browser profile folder was found.")
             );
+            assert_eq!(
+                window.find("email-finder-heading").label(),
+                Some("email finder · 0 API keys")
+            );
+            assert!(window.try_find("apollo-status").is_some());
+            assert!(window.try_find("hunter-status").is_some());
         })
         .unwrap();
     }

@@ -172,7 +172,9 @@ pub fn to_reach(
     let sent_today = drafts
         .iter()
         .filter(|draft| {
-            draft.status == Outreach::Sent && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
+            draft.slot != linkedin::Slot::Email
+                && draft.status == Outreach::Sent
+                && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
         })
         .count();
     let room = SENDS_PER_DAY.saturating_sub(sent_today).min(SENDS_PER_RUN);
@@ -184,7 +186,8 @@ pub fn to_reach(
     };
     let mut company_sends: HashMap<String, usize> = HashMap::new();
     for draft in drafts {
-        if let About::Posting(link) = &draft.about
+        if draft.slot != linkedin::Slot::Email
+            && let About::Posting(link) = &draft.about
             && draft.status == Outreach::Sent
             && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
             && let Some(company) = company_of(link)
@@ -206,7 +209,8 @@ pub fn to_reach(
     let reached = |profile: &str| {
         let profile = linkedin::profile_address(profile);
         drafts.iter().any(|draft| {
-            linkedin::profile_address(&draft.profile_url) == profile
+            draft.slot != linkedin::Slot::Email
+                && linkedin::profile_address(&draft.profile_url) == profile
                 && !matches!(draft.status, Outreach::Drafted | Outreach::NotStarted)
         })
     };
@@ -234,7 +238,8 @@ pub fn to_reach(
             }
             *sends += 1;
             let waiting = drafts.iter().find(|draft| {
-                draft.profile_url == profile
+                draft.slot != linkedin::Slot::Email
+                    && draft.profile_url == profile
                     && draft.status == Outreach::Drafted
                     && draft.about == About::Posting(posting.link.clone())
             });
@@ -247,7 +252,11 @@ pub fn to_reach(
     }
     let mut posts: Vec<&Draft> = drafts
         .iter()
-        .filter(|draft| matches!(draft.about, About::Post(_)) && draft.status == Outreach::Drafted)
+        .filter(|draft| {
+            draft.slot != linkedin::Slot::Email
+                && matches!(draft.about, About::Post(_))
+                && draft.status == Outreach::Drafted
+        })
         .collect();
     posts.sort_by_key(|draft| std::cmp::Reverse(draft.created_at));
     let mut post_picks: Vec<Pick> = Vec::new();
@@ -481,6 +490,9 @@ mod tests {
             status,
             created_at: at.parse().unwrap(),
             updated_at: at.parse().unwrap(),
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         }
     }
 

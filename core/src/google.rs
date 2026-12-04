@@ -36,6 +36,8 @@ const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 pub const SHEETS: &str = "https://www.googleapis.com/auth/spreadsheets";
 pub const DRIVE_READ: &str = "https://www.googleapis.com/auth/drive.readonly";
 pub const GMAIL_READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+/// Create Gmail drafts without sending mail.
+pub const GMAIL_COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
 pub const CALENDAR_READ: &str = "https://www.googleapis.com/auth/calendar.readonly";
 /// Read and change events, which adding a planned block needs.
 pub const CALENDAR_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
@@ -47,6 +49,7 @@ pub const SCOPES: &[&str] = &[
     SHEETS,
     DRIVE_READ,
     GMAIL_READ,
+    GMAIL_COMPOSE,
     CALENDAR_READ,
     CALENDAR_EVENTS,
 ];
@@ -104,6 +107,9 @@ pub struct Account {
     /// True for the one account new calendar blocks go to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_blocks: bool,
+    /// True for the one account new Gmail drafts go to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sends_email: bool,
 }
 
 impl Account {
@@ -133,11 +139,17 @@ pub fn update(file: &Path, email: &str, change: impl FnOnce(&mut Account)) -> Re
         .iter()
         .position(|account| account.email == email)
         .ok_or_else(|| format!("{email} is not connected"))?;
-    let before = all[index].adds_blocks;
+    let before_blocks = all[index].adds_blocks;
+    let before_email = all[index].sends_email;
     change(&mut all[index]);
-    if all[index].adds_blocks && !before {
+    if all[index].adds_blocks && !before_blocks {
         for (other, account) in all.iter_mut().enumerate() {
             account.adds_blocks = other == index;
+        }
+    }
+    if all[index].sends_email && !before_email {
+        for (other, account) in all.iter_mut().enumerate() {
+            account.sends_email = other == index;
         }
     }
     let changed = all[index].clone();
