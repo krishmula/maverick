@@ -134,6 +134,34 @@ pub fn profile_address(link: &str) -> String {
     }
 }
 
+/// The Contact Info overlay address for a LinkedIn profile.
+pub fn contact_info_address(profile_url: &str) -> Option<String> {
+    let profile = profile_address(profile_url);
+    profile
+        .contains("/in/")
+        .then(|| format!("{profile}overlay/contact-info/"))
+}
+
+/// Reads an email address out of a LinkedIn Contact Info page/overlay HTML, if one is shown.
+pub fn contact_info_email(html: &str) -> Option<String> {
+    let page = Html::parse_document(html);
+    for link in page.select(&selector("a[href^=\"mailto:\"]")) {
+        let Some(href) = link.attr("href") else { continue };
+        let address = href
+            .strip_prefix("mailto:")
+            .unwrap_or(href)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if address.contains('@') && !address.ends_with("@linkedin.com") {
+            return Some(address);
+        }
+    }
+    None
+}
+
 /// A company name reduced to what identifies it: lower case, no punctuation, no "Inc." or "LLC".
 pub fn company_key(name: &str) -> String {
     const SUFFIXES: &[&str] = &[
@@ -928,6 +956,15 @@ impl Reader {
         Ok(inmail_cost(&self.message_window(profile_url).await?))
     }
 
+    /// Loads a profile's Contact Info overlay and reads its public email, if shown.
+    pub async fn contact_email(&mut self, profile_url: &str) -> Result<Option<String>, Stop> {
+        let Some(address) = contact_info_address(profile_url) else {
+            return Ok(None);
+        };
+        let html = self.load(&address, First::Nothing).await?;
+        Ok(contact_info_email(&html))
+    }
+
     /// Opens the profile and its message window, and gives the window's text. Nothing is typed there.
     pub async fn message_window(&mut self, profile_url: &str) -> Result<String, Stop> {
         self.load(profile_url, First::Nothing).await?;
@@ -979,7 +1016,7 @@ fn opened_tab(connection: crate::bridge::ConnectionId, opened: &Value, active: b
     })
 }
 
-/// Where on LinkedIn a draft goes.
+/// Where an outreach draft goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Slot {
@@ -990,6 +1027,8 @@ pub enum Slot {
     /// A Premium InMail to someone outside the network: a subject and a body. Sending one uses a credit.
     #[serde(alias = "inmail")]
     InMail,
+    /// A cold email saved into Gmail's Drafts folder: a subject, body, and resume attachment.
+    Email,
 }
 
 impl Slot {
@@ -998,6 +1037,7 @@ impl Slot {
             Self::Note => "note",
             Self::Message => "message",
             Self::InMail => "inmail",
+            Self::Email => "email",
         }
     }
 
@@ -1006,17 +1046,18 @@ impl Slot {
             "note" => Some(Self::Note),
             "message" => Some(Self::Message),
             "inmail" => Some(Self::InMail),
+            "email" => Some(Self::Email),
             _ => None,
         }
     }
 
     /// The other way to reach someone outside the network: a note becomes an InMail and back.
-    /// A connection gets a message, which has no other form.
+    /// A connection message and an email have no other form.
     pub fn switched(self) -> Option<Self> {
         match self {
             Self::Note => Some(Self::InMail),
             Self::InMail => Some(Self::Note),
-            Self::Message => None,
+            Self::Message | Self::Email => None,
         }
     }
 
@@ -1338,7 +1379,7 @@ fn send_button(slot: Slot) -> Locator {
                         .test((button.getAttribute("aria-label") || button.innerText).trim())) || null"#
             ),
         ),
-        Slot::Message | Slot::InMail => Locator::script(
+        Slot::Message | Slot::InMail | Slot::Email => Locator::script(
             "the message window's Send button",
             in_message_form(&format!(
                 r#"[...form.querySelectorAll("button")]
@@ -1368,7 +1409,7 @@ fn sent_check(slot: Slot, text: &str) -> String {
                 return {NOTE_FIELD} ? "waiting" : "sent";
             }})()"#
         ),
-        Slot::Message | Slot::InMail => {
+        Slot::Message | Slot::InMail | Slot::Email => {
             let opening = serde_json::to_string(&opening(text)).expect("a string is plain JSON");
             format!(
                 r#"(() => {{
@@ -1592,6 +1633,9 @@ async fn type_in(
             .map_err(said)
     };
     let field = match slot {
+        Slot::Email => {
+            return Err("an email draft goes to Gmail, not LinkedIn".into());
+        }
         Slot::Message => {
             let message = found(Control::Message)
                 .await
@@ -2138,5 +2182,22 @@ Cy,Nolink,,,Other LLC,Engineer,\n";
         assert_eq!(Slot::Note.switched(), Some(Slot::InMail));
         assert_eq!(Slot::InMail.switched(), Some(Slot::Note));
         assert_eq!(Slot::Message.switched(), None);
+    }
+
+    #[test]
+    fn contact_info_extracts_mailto_and_skips_linkedin_addresses() {
+        assert_eq!(
+            contact_info_address("https://www.linkedin.com/in/ada-lovelace/?trk=foo").as_deref(),
+            Some("https://www.linkedin.com/in/ada-lovelace/overlay/contact-info/")
+        );
+        assert_eq!(contact_info_address("https://www.linkedin.com/company/acme/"), None);
+        let html = r#"
+            <html><body>
+                <a href="mailto:support@linkedin.com">Help</a>
+                <a href="mailto:Ada.Lovelace@Example.io?subject=Hi">Ada.Lovelace@Example.io</a>
+            </body></html>
+        "#;
+        assert_eq!(contact_info_email(html).as_deref(), Some("ada.lovelace@example.io"));
+        assert_eq!(contact_info_email("<html><body>No email here</body></html>"), None);
     }
 }

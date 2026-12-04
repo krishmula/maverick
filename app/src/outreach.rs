@@ -14,15 +14,17 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, px,
 };
 use jiff::Timestamp;
 use maverick_core::bridge::{Bridge, BrowserState};
+use maverick_core::email::{self, EmailRecord, EmailStatus, LookupTarget};
 use maverick_core::jobs::{HiringPost, Outreach, Posting, Stage};
 use maverick_core::linkedin::{self, Person, PosterCheck, Slot};
-use maverick_core::outreach::{self, About, Added, Check, Draft, ScorerPeople, Verdict};
+use maverick_core::mail;
+use maverick_core::outreach::{self, About, Added, Check, Draft, EmailDraftTarget, ScorerPeople, Verdict};
 use maverick_core::paste;
 use maverick_core::platform::address_of;
 use maverick_core::score::Profile;
@@ -54,6 +56,8 @@ impl EventEmitter<PostsEvent> for OutreachView {}
 pub struct DraftRow {
     pub draft: Draft,
     pub about: String,
+    pub company: String,
+    pub posting_address: Option<String>,
     pub score: Option<u8>,
 }
 
@@ -63,6 +67,7 @@ fn slot_name(slot: Slot) -> &'static str {
         Slot::Note => "connection note",
         Slot::Message => "message",
         Slot::InMail => "InMail",
+        Slot::Email => "email",
     }
 }
 
@@ -72,6 +77,7 @@ pub fn slot_label(draft: &Draft) -> String {
         Slot::Note => format!("connection note · {} chars", draft.text.chars().count()),
         Slot::Message => "message".to_owned(),
         Slot::InMail => format!("inmail · subject: {}", draft.subject.as_deref().unwrap_or("none")),
+        Slot::Email => format!("email · subject: {}", draft.subject.as_deref().unwrap_or("none")),
     }
 }
 
@@ -212,17 +218,33 @@ pub fn rows(store: &Store) -> (Vec<Check>, Vec<DraftRow>, Vec<HiringPost>) {
         .unwrap_or_default()
         .into_iter()
         .map(|draft| {
-            let (about, score) = match &draft.about {
+            let (about, company, posting_address, score) = match &draft.about {
                 About::Posting(link) => match posting_of(link) {
-                    Some(posting) => (format!("{} at {}", posting.title, posting.company), posting.score),
-                    None => (link.clone(), None),
+                    Some(posting) => (
+                        format!("{} at {}", posting.title, posting.company),
+                        posting.company.clone(),
+                        posting.address.clone(),
+                        posting.score,
+                    ),
+                    None => (link.clone(), String::new(), None, None),
                 },
                 About::Post(link) => match posts.iter().find(|post| &post.post_link == link) {
-                    Some(post) => (format!("{} at {} · post", post.role, post.company), Some(post.score)),
-                    None => (link.clone(), None),
+                    Some(post) => (
+                        format!("{} at {} · post", post.role, post.company),
+                        post.company.clone(),
+                        None,
+                        Some(post.score),
+                    ),
+                    None => (link.clone(), String::new(), None, None),
                 },
             };
-            DraftRow { draft, about, score }
+            DraftRow {
+                draft,
+                about,
+                company,
+                posting_address,
+                score,
+            }
         })
         .collect();
     let drafted: HashSet<&str> = drafts
@@ -250,10 +272,20 @@ pub enum RowKey {
     Draft(i64),
     /// A hiring post with no draft, by its link.
     Post(String),
+    /// Drafting an email to a person about a posting or post: `(about link, recipient email)`.
+    EmailDraft(String, String),
     /// The box that adds a post by its link.
     Add,
     /// Adding a hiring post's apply link to the Jobs tab, by the post's link.
     Job(String),
+}
+
+/// Extra context needed to draft an email right from an `email_badge`.
+#[derive(Clone, Debug)]
+struct EmailDraftContext {
+    about: About,
+    headline: String,
+    team: Option<String>,
 }
 
 /// Where a person at a posting came from, which says how a draft to them is made.
@@ -311,6 +343,18 @@ pub struct OutreachView {
     selected: Option<String>,
     /// The Jobs tab posting each post's apply link became, by post link.
     added_jobs: HashMap<String, String>,
+    /// Each posting's `(company, address)` by posting link, for email lookups.
+    posting_meta: HashMap<String, (String, Option<String>)>,
+    /// Cached email lookups for every tracked person, keyed by `email::person_key`.
+    emails: HashMap<String, EmailRecord>,
+    /// Person keys whose email lookup is currently running.
+    email_finding: HashSet<String>,
+    /// Last email lookup failure by person key, cleared on retry or success.
+    email_errors: HashMap<String, String>,
+    /// Posting links whose bulk email lookup is currently running.
+    posting_email_finding: HashSet<String>,
+    /// The email address most recently copied to the clipboard, for brief button feedback.
+    copied_email: Option<String>,
     section: PostsSection,
     /// The search box over every section, and what it asks for.
     search: Entity<InputState>,
@@ -381,6 +425,12 @@ impl OutreachView {
             posts: HashMap::new(),
             selected: None,
             added_jobs: HashMap::new(),
+            posting_meta: HashMap::new(),
+            emails: HashMap::new(),
+            email_finding: HashSet::new(),
+            email_errors: HashMap::new(),
+            posting_email_finding: HashSet::new(),
+            copied_email: None,
             section: PostsSection::Found,
             search,
             query: Search::default(),
@@ -396,6 +446,24 @@ impl OutreachView {
             _subscriptions,
         };
         view.reload();
+        // Sync free local emails (Connections.csv + read hiring posts) once off the UI thread.
+        if let Some(database) = view.database.clone() {
+            let sync = view.background.spawn(async move {
+                let store = Store::open(&database).ok()?;
+                let added = store.sync_local_emails(Timestamp::now()).ok()?;
+                (added > 0).then(|| store.person_emails().ok()).flatten()
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(emails)) = sync.await {
+                    this.update(cx, |this, cx| {
+                        this.emails = emails;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         // Drafts waiting on the user's approval or Send come first; with none, the queue of found posts.
         let drafted = view.drafts.iter().any(|row| {
             matches!(row.draft.about, About::Post(_)) && PostsSection::of(row.draft.status) == PostsSection::Drafted
@@ -467,6 +535,13 @@ impl OutreachView {
                 .into_iter()
                 .map(|post| (post.post_link.clone(), post))
                 .collect();
+            self.posting_meta = store
+                .postings()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|posting| (posting.link, (posting.company, posting.address)))
+                .collect();
+            self.emails = store.person_emails().unwrap_or_default();
             self.scorer = store
                 .scorer_people()
                 .unwrap_or_default()
@@ -964,6 +1039,7 @@ impl OutreachView {
                     Slot::InMail => "an InMail",
                     Slot::Note => "a connection note",
                     Slot::Message => "a message",
+                    Slot::Email => "an email",
                 };
                 let mut said = format!("Drafted {form} to {}.", made.draft.person);
                 if let Some(why) = made.credits_unread {
@@ -1178,6 +1254,47 @@ impl OutreachView {
             .iter()
             .map(|row| self.draft_card(row, palette, cx).into_any_element())
             .collect();
+        let (company, posting_address) = self
+            .posting_meta
+            .get(link)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), None));
+        let missing_targets: Vec<LookupTarget> = check
+            .people
+            .iter()
+            .filter(|person| {
+                !self
+                    .email_for(person.profile_url.as_deref(), &person.name, &company)
+                    .is_some_and(|record| record.status == EmailStatus::Verified && record.has_email())
+            })
+            .map(|person| LookupTarget {
+                name: person.name.clone(),
+                company: company.clone(),
+                profile_url: person.profile_url.clone(),
+                post_link: None,
+                posting_address: posting_address.clone(),
+                extra_text: None,
+            })
+            .collect();
+        let bulk_email: Option<AnyElement> = if self.posting_email_finding.contains(link) {
+            Some(Self::pending(format!("finding-emails-{link}"), "finding emails…", palette).into_any_element())
+        } else if !missing_targets.is_empty() {
+            let posting_link = link.to_owned();
+            Some(
+                ui::button(
+                    SharedString::from(format!("find-emails-{link}")),
+                    "Find emails for all people listed",
+                    ui::quiet_face("find emails", palette),
+                )
+                .tip("Search Connections, Apollo/Hunter, LinkedIn Contact Info, GitHub, and company patterns.")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.find_emails_for_posting(posting_link.clone(), missing_targets.clone(), window, cx)
+                }))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
         section
             .child(
                 h_flex()
@@ -1187,7 +1304,9 @@ impl OutreachView {
                     .aria_label(check.summary())
                     .gap(px(6.))
                     .child(ui::chip(signal, label, palette))
-                    .children(check.team.as_ref().map(|team| ui::boxed(team, palette.faint))),
+                    .children(check.team.as_ref().map(|team| ui::boxed(team, palette.faint)))
+                    .child(div().flex_1())
+                    .children(bulk_email),
             )
             .children(
                 check
@@ -1215,8 +1334,357 @@ impl OutreachView {
             .max_by_key(|row| row.draft.updated_at)
     }
 
+    /// Looks up a cached email record for a person by LinkedIn profile URL or `(name, company)`.
+    pub fn email_for(&self, profile_url: Option<&str>, name: &str, company: &str) -> Option<&EmailRecord> {
+        if let Some(url) = profile_url.filter(|url| url.contains("/in/")) {
+            let key = linkedin::profile_address(url);
+            if let Some(record) = self.emails.get(&key) {
+                return Some(record);
+            }
+        }
+        let fallback = email::named_key(name, company);
+        self.emails.get(&fallback)
+    }
+
+    fn copy_email(&mut self, address: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+        self.copied_email = Some(address);
+        cx.notify();
+    }
+
+    fn find_email(&mut self, target: LookupTarget, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let key = target.key();
+        if !self.email_finding.insert(key.clone()) {
+            return;
+        }
+        self.email_errors.remove(&key);
+        let bridge = self.bridge(cx);
+        cx.notify();
+        let done = self
+            .background
+            .spawn(async move { email::find_email(&database, bridge, &target, force).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = done.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
+            this.update(cx, |this, cx| {
+                this.email_finding.remove(&key);
+                match outcome {
+                    Ok(record) => {
+                        this.email_errors.remove(&key);
+                        this.emails.insert(record.person_key.clone(), record);
+                    }
+                    Err(why) => {
+                        this.email_errors.insert(key, why);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn find_emails_for_posting(
+        &mut self,
+        link: String,
+        targets: Vec<LookupTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        if targets.is_empty() || !self.posting_email_finding.insert(link.clone()) {
+            return;
+        }
+        let bridge = self.bridge(cx);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            for target in targets {
+                let key = target.key();
+                let _ = this.update(cx, |this, cx| {
+                    this.email_finding.insert(key.clone());
+                    this.email_errors.remove(&key);
+                    cx.notify();
+                });
+                let db = database.clone();
+                let br = bridge.clone();
+                let work = this
+                    .update(cx, |this, _| {
+                        this.background
+                            .spawn(async move { email::find_email(&db, br, &target, true).await })
+                    })
+                    .ok();
+                let outcome = match work {
+                    Some(handle) => handle.await.unwrap_or_else(|stopped| Err(stopped.to_string())),
+                    None => break,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.email_finding.remove(&key);
+                    match outcome {
+                        Ok(record) => {
+                            this.email_errors.remove(&key);
+                            this.emails.insert(record.person_key.clone(), record);
+                        }
+                        Err(why) => {
+                            this.email_errors.insert(key, why);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.posting_email_finding.remove(&link);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn draft_email(&mut self, target: EmailDraftTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let key = RowKey::EmailDraft(target.about.link().to_owned(), target.recipient_email.clone());
+        let Some(database) = self.database_for(&key, cx) else {
+            return;
+        };
+        let Some(profile) = self.profile_for(&key, cx) else {
+            return;
+        };
+        let is_post = matches!(target.about, About::Post(_));
+        self.run_row(
+            key,
+            "drafting email…",
+            async move {
+                let draft = outreach::draft_email(&database, &profile, &target).await?;
+                Ok(Finished {
+                    said: format!(
+                        "Drafted an email to {} ({}). Review it below, then click Save to Gmail.",
+                        draft.person,
+                        draft.recipient_email.as_deref().unwrap_or("")
+                    ),
+                    draft: Some(draft.id),
+                })
+            },
+            window,
+            cx,
+        );
+        if is_post {
+            self.section = PostsSection::Drafted;
+        }
+    }
+
+    fn save_to_gmail(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let key = RowKey::Draft(id);
+        let Some(database) = self.database_for(&key, cx) else {
+            return;
+        };
+        let answers_resume = match self.answers.as_deref().map(maverick_core::resumes::answers_resume) {
+            Some(Err(error)) => {
+                self.row_failed(key, format!("{error} Nothing was saved to Gmail."), cx);
+                return;
+            }
+            Some(Ok(resume)) => resume,
+            None => None,
+        };
+        self.run_row(
+            key,
+            "saving to gmail…",
+            async move {
+                let saved = outreach::save_to_gmail(&database, id, answers_resume.as_deref()).await?;
+                Ok(Finished::said(format!(
+                    "Saved to Gmail drafts in {}. Open Gmail to review and click Send.",
+                    saved.account
+                )))
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Compact email display + click-to-copy + find/retry + draft-email control shared across Jobs and Posts tabs.
+    fn email_badge(
+        &self,
+        id_prefix: String,
+        target: LookupTarget,
+        draft_context: Option<EmailDraftContext>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = target.key();
+        if self.email_finding.contains(&key) {
+            return Self::pending(format!("{id_prefix}-finding"), "finding email…", palette).into_any_element();
+        }
+        let email_error = self.email_errors.get(&key).cloned().map(|why| {
+            div()
+                .text_size(px(11.))
+                .text_color(palette.signal(Signal::Failed))
+                .child(SharedString::from(format!("Email search failed: {why}")))
+        });
+        let record = self.email_for(target.profile_url.as_deref(), &target.name, &target.company);
+        match record {
+            Some(record) if record.has_email() => {
+                let address = record.email.clone().unwrap_or_default();
+                let signal = match record.status {
+                    EmailStatus::Verified => Signal::Done,
+                    EmailStatus::Likely | EmailStatus::NotFound => Signal::Model,
+                };
+                let color = palette.signal(signal);
+                let copied = self.copied_email.as_deref() == Some(address.as_str());
+                let meta = if copied {
+                    "copied".to_owned()
+                } else {
+                    format!("{} · {}", record.status.label(), record.source.label())
+                };
+                let tip = format!(
+                    "{} via {}. Click to copy.",
+                    match record.status {
+                        EmailStatus::Verified => "Verified email",
+                        EmailStatus::Likely => "Likely email (unverified)",
+                        EmailStatus::NotFound => "No email",
+                    },
+                    record.source.label()
+                );
+                let face = div()
+                    .flex_none()
+                    .font_family(ui::MONO)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(color.opacity(0.65))
+                    .bg(color.opacity(0.09))
+                    .text_color(color)
+                    .child(SharedString::from(address.clone()));
+                let copy_addr = address.clone();
+                let copy_btn = ui::button(
+                    SharedString::from(format!("{id_prefix}-email")),
+                    format!("Copy email {address}"),
+                    face,
+                )
+                .tip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| this.copy_email(copy_addr.clone(), cx)));
+                let retry = (record.status == EmailStatus::Likely).then(|| {
+                    let target = target.clone();
+                    ui::button(
+                        SharedString::from(format!("{id_prefix}-retry-email")),
+                        format!("Re-check email for {}", target.name),
+                        ui::quiet_face("recheck", palette),
+                    )
+                    .tip("Search again (e.g. after adding an Apollo/Hunter key or connecting Chrome).")
+                    .on_click(cx.listener(move |this, _, window, cx| this.find_email(target.clone(), true, window, cx)))
+                });
+                let email_draft_key = draft_context
+                    .as_ref()
+                    .map(|ctx| RowKey::EmailDraft(ctx.about.link().to_owned(), address.clone()));
+                let draft_action: Option<AnyElement> = draft_context.map(|ctx| {
+                    let existing = self.drafts.iter().find(|row| {
+                        row.draft.slot == Slot::Email
+                            && row.draft.about == ctx.about
+                            && row.draft.recipient_email.as_deref() == Some(address.as_str())
+                    });
+                    if let Some(row) = existing {
+                        let (sig, word) = match row.draft.status {
+                            Outreach::Typed => (Signal::Yours, "in gmail"),
+                            other => draft_state(other),
+                        };
+                        ui::chip(sig, format!("email {word}"), palette).into_any_element()
+                    } else if let Some(RowState::Working(doing)) =
+                        email_draft_key.as_ref().and_then(|key| self.row_states.get(key))
+                    {
+                        Self::pending(format!("{id_prefix}-drafting-email"), doing, palette).into_any_element()
+                    } else {
+                        let draft_target = EmailDraftTarget {
+                            about: ctx.about,
+                            person: target.name.clone(),
+                            headline: ctx.headline,
+                            profile_url: target.profile_url.clone(),
+                            recipient_email: address.clone(),
+                            team: ctx.team,
+                        };
+                        ui::button(
+                            SharedString::from(format!("{id_prefix}-draft-email")),
+                            format!("Draft email to {}", target.name),
+                            ui::quiet_face("draft email", palette),
+                        )
+                        .tip("Write an outreach email draft in your voice; review it before saving to Gmail.")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.draft_email(draft_target.clone(), window, cx)),
+                        )
+                        .into_any_element()
+                    }
+                });
+                let draft_said = email_draft_key
+                    .as_ref()
+                    .and_then(|key| self.row_said(key, format!("{id_prefix}-email-draft-said"), palette));
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(copy_btn)
+                            .child(ui::caps(meta).text_color(if copied {
+                                palette.signal(Signal::Done)
+                            } else {
+                                palette.faint
+                            }))
+                            .children(draft_action)
+                            .children(retry),
+                    )
+                    .children(draft_said)
+                    .children(email_error)
+                    .into_any_element()
+            }
+            Some(record) if record.status == EmailStatus::NotFound => {
+                let target_name = target.name.clone();
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(ui::caps("no email found").text_color(palette.faint))
+                            .child(
+                                ui::button(
+                                    SharedString::from(format!("{id_prefix}-retry-email")),
+                                    format!("Retry email search for {target_name}"),
+                                    ui::quiet_face("retry email", palette),
+                                )
+                                .tip("Try finding their email again.")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.find_email(target.clone(), true, window, cx)
+                                })),
+                            ),
+                    )
+                    .children(email_error)
+                    .into_any_element()
+            }
+            _ => {
+                let target_name = target.name.clone();
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("{id_prefix}-find-email")),
+                            format!("Find email for {target_name}"),
+                            ui::quiet_face("find email", palette),
+                        )
+                        .tip("Search Connections, post text, Apollo/Hunter, LinkedIn Contact Info, GitHub, and company patterns.")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.find_email(target.clone(), false, window, cx)
+                        })),
+                    )
+                    .children(email_error)
+                    .into_any_element()
+            }
+        }
+    }
+
     /// One person at a posting, with their own ways to reach them: a draft to them, or where their
-    /// draft stands, and their LinkedIn profile.
+    /// draft stands, their email, and their LinkedIn profile.
     #[expect(clippy::too_many_arguments, reason = "each is what one row shows")]
     fn person_row(
         &self,
@@ -1236,13 +1704,40 @@ impl OutreachView {
                 .text_color(palette.ink.opacity(0.9))
                 .child(SharedString::from(person_line(person))),
         );
+        let (company, posting_address) = self
+            .posting_meta
+            .get(link)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), None));
+        let email_target = LookupTarget {
+            name: person.name.clone(),
+            company,
+            profile_url: person.profile_url.clone(),
+            post_link: None,
+            posting_address,
+            extra_text: None,
+        };
+        let email_draft_ctx = EmailDraftContext {
+            about: About::Posting(link.to_owned()),
+            headline: person.title.clone(),
+            team: self.check(link).and_then(|check| check.team.clone()),
+        };
         let profile = person.profile_url.clone();
         let key = match (source, &profile) {
             (Source::Check, Some(profile)) => RowKey::Person(link.to_owned(), profile.clone()),
             (Source::Scorer, _) => RowKey::Named(link.to_owned(), person.name.clone()),
             (Source::Check, None) => {
-                return line
-                    .child(ui::caps("no profile").flex_none().text_color(palette.faint))
+                let badge = self.email_badge(
+                    format!("person-email-{link}|named|{}", person.name),
+                    email_target,
+                    Some(email_draft_ctx),
+                    palette,
+                    cx,
+                );
+                return v_flex()
+                    .gap(px(4.))
+                    .child(line.child(ui::caps("no profile").flex_none().text_color(palette.faint)))
+                    .child(div().pl(px(14.)).child(badge))
                     .into_any_element();
             }
         };
@@ -1254,7 +1749,7 @@ impl OutreachView {
         };
         let draft = drafts
             .iter()
-            .find(|row| Some(&row.draft.profile_url) == profile.as_ref());
+            .find(|row| row.draft.slot != Slot::Email && Some(&row.draft.profile_url) == profile.as_ref());
         let reach: AnyElement = match (self.row_states.get(&key), draft) {
             (Some(RowState::Working(doing)), _) => {
                 Self::pending(id("draft").to_string(), doing, palette).into_any_element()
@@ -1270,6 +1765,7 @@ impl OutreachView {
                     Slot::InMail => "inmail",
                     Slot::Note => "note",
                     Slot::Message => "message",
+                    Slot::Email => "email",
                 };
                 ui::chip(signal, format!("{form} {word}"), palette).into_any_element()
             }
@@ -1327,9 +1823,17 @@ impl OutreachView {
                 .tip("Open their LinkedIn profile in your browser.")
                 .on_click(move |_, _, cx| cx.open_url(&open))
         });
+        let email = self.email_badge(
+            id("person-email").to_string(),
+            email_target,
+            Some(email_draft_ctx),
+            palette,
+            cx,
+        );
         v_flex()
             .gap(px(4.))
             .child(line.child(reach).children(open))
+            .child(div().pl(px(14.)).child(email))
             .children(said)
             .into_any_element()
     }
@@ -1881,6 +2385,25 @@ impl OutreachView {
         let said = self.row_said(&key, format!("said-post-{at}"), palette);
         let selected = self.selected.as_deref() == Some(link.as_str());
         let select = link.clone();
+        let reading = self.readings.get(&post.post_link);
+        let email = self.email_badge(
+            format!("post-{at}"),
+            LookupTarget {
+                name: post.poster.clone(),
+                company: post.company.clone(),
+                profile_url: reading.and_then(|post| post.poster_url.clone()),
+                post_link: Some(post.post_link.clone()),
+                posting_address: None,
+                extra_text: None,
+            },
+            Some(EmailDraftContext {
+                about: About::Post(post.post_link.clone()),
+                headline: reading.map(|post| post.headline.clone()).unwrap_or_default(),
+                team: None,
+            }),
+            palette,
+            cx,
+        );
         v_flex()
             .id(SharedString::from(format!("post-{at}")))
             .test_support()
@@ -1933,7 +2456,8 @@ impl OutreachView {
                                     .text_color(palette.muted)
                                     .truncate()
                                     .child(SharedString::from(format!("hiring for {about}"))),
-                            ),
+                            )
+                            .child(div().pt(px(2.)).child(email)),
                     )
                     .child(ui::score(Some(post.score), 22.).text_color(palette.muted)),
             )
@@ -1961,8 +2485,10 @@ impl OutreachView {
         let id = draft.id;
         // A hiring post's draft is rejected and restored; a posting's, on a Jobs card, skipped and reset.
         let for_post = matches!(draft.about, About::Post(_));
+        let is_email = draft.slot == Slot::Email;
         let (signal, state) = match draft_state(draft.status) {
             (signal, "skipped") if for_post => (signal, "rejected"),
+            (signal, _) if is_email && draft.status == Outreach::Typed => (signal, "in gmail drafts, click send"),
             state => state,
         };
         let slot = slot_label(draft);
@@ -1994,12 +2520,17 @@ impl OutreachView {
                 .text_color(palette.ink)
                 .into_any_element()
         };
-        let credit = (draft.slot == Slot::InMail && draft.status == Outreach::Drafted).then(|| {
-            div().text_size(px(11.)).text_color(palette.muted).child(
-                "Sending an InMail uses one of your InMail credits, unless LinkedIn's window says Free message. \
-                 Maverick fills the box and attaches your resume; you click Send.",
-            )
-        });
+        let credit =
+            match (draft.slot, draft.status) {
+                (Slot::InMail, Outreach::Drafted) => Some(div().text_size(px(11.)).text_color(palette.muted).child(
+                    "Sending an InMail uses one of your InMail credits, unless LinkedIn's window says Free message. \
+                     Maverick fills the box and attaches your resume; you click Send.",
+                )),
+                (Slot::Email, Outreach::Drafted) => Some(div().text_size(px(11.)).text_color(palette.muted).child(
+                    "Maverick creates a Gmail draft with your resume attached. Review it in Gmail and click Send.",
+                )),
+                _ => None,
+            };
         let mut actions = h_flex().gap(px(8.)).flex_wrap();
         let quiet = |key: &str, name: String, text: &str| {
             ui::button(
@@ -2040,12 +2571,23 @@ impl OutreachView {
             Outreach::Drafted if !editing => {
                 actions = actions
                     .children((!busy).then(|| {
-                        ui::button(
-                            SharedString::from(format!("approve-{id}")),
-                            format!("Approve and type the draft to {}", draft.person),
-                            ui::primary_face("approve, type it", None, palette),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| this.approve(id, window, cx)))
+                        if is_email {
+                            ui::button(
+                                SharedString::from(format!("save-gmail-{id}")),
+                                format!("Save email draft to {} in Gmail", draft.person),
+                                ui::primary_face("save to gmail", None, palette),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| this.save_to_gmail(id, window, cx)))
+                            .into_any_element()
+                        } else {
+                            ui::button(
+                                SharedString::from(format!("approve-{id}")),
+                                format!("Approve and type the draft to {}", draft.person),
+                                ui::primary_face("approve, type it", None, palette),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| this.approve(id, window, cx)))
+                            .into_any_element()
+                        }
                     }))
                     .child(
                         quiet("edit", format!("Edit the draft to {}", draft.person), "edit")
@@ -2068,18 +2610,44 @@ impl OutreachView {
                     }));
             }
             Outreach::Typed => {
+                if is_email {
+                    let open_url = draft
+                        .gmail_account
+                        .as_deref()
+                        .map(mail::gmail_drafts_url)
+                        .unwrap_or_else(|| "https://mail.google.com/mail/#drafts".to_owned());
+                    actions = actions.child(
+                        ui::button(
+                            SharedString::from(format!("open-gmail-{id}")),
+                            format!("Open Gmail drafts for {}", draft.person),
+                            ui::primary_face("open gmail ↗", None, palette),
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                    );
+                }
                 actions = actions
                     .child(
                         quiet("sent", format!("Mark the note to {} sent", draft.person), "mark sent")
                             .on_click(cx.listener(move |this, _, _, cx| this.set_status(id, Outreach::Sent, cx))),
                     )
                     .children((!busy).then(|| {
-                        quiet(
-                            "retype",
-                            format!("Type the draft to {} again", draft.person),
-                            "type again",
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| this.approve(id, window, cx)))
+                        if is_email {
+                            quiet(
+                                "resave-gmail",
+                                format!("Save the email draft to {} to Gmail again", draft.person),
+                                "save again",
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| this.save_to_gmail(id, window, cx)))
+                            .into_any_element()
+                        } else {
+                            quiet(
+                                "retype",
+                                format!("Type the draft to {} again", draft.person),
+                                "type again",
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| this.approve(id, window, cx)))
+                            .into_any_element()
+                        }
                     }))
                     .child(reset())
                     .children(for_post.then(reject));
@@ -2110,12 +2678,100 @@ impl OutreachView {
         };
         let selected = post_link.is_some() && self.selected == post_link;
         if let About::Post(link) = &draft.about {
+            if is_email && outreach::post_without_a_page(link).is_none() {
+                let has_linkedin = self
+                    .drafts
+                    .iter()
+                    .any(|row| row.draft.slot != Slot::Email && row.draft.about == draft.about);
+                if !has_linkedin {
+                    let post_key = RowKey::Post(link.clone());
+                    let linkedin_action: AnyElement = match self.row_states.get(&post_key) {
+                        Some(RowState::Working(doing)) => {
+                            Self::pending(format!("pending-linkedin-{id}"), doing, palette).into_any_element()
+                        }
+                        _ => {
+                            let post_link = link.clone();
+                            quiet(
+                                "draft-linkedin",
+                                format!("Draft a LinkedIn message to {}", draft.person),
+                                "draft on linkedin",
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.draft_post(post_link.clone(), window, cx)),
+                            )
+                            .into_any_element()
+                        }
+                    };
+                    actions = actions.child(linkedin_action);
+                }
+            }
             let link = link.clone();
             actions = actions.child(
                 quiet("open-post", format!("Open the post by {}", draft.person), "open post")
                     .on_click(move |_, _, cx| cx.open_url(&link)),
             );
         }
+        let email: AnyElement = if is_email {
+            if let Some(recipient) = draft.recipient_email.clone() {
+                let color = palette.signal(Signal::Done);
+                let copied = self.copied_email.as_deref() == Some(recipient.as_str());
+                let face = div()
+                    .flex_none()
+                    .font_family(ui::MONO)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(color.opacity(0.65))
+                    .bg(color.opacity(0.09))
+                    .text_color(color)
+                    .child(SharedString::from(format!("to {recipient}")));
+                let copy_addr = recipient.clone();
+                h_flex()
+                    .gap(px(6.))
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("draft-{id}-recipient")),
+                            format!("Copy email {recipient}"),
+                            face,
+                        )
+                        .tip("Recipient email address. Click to copy.")
+                        .on_click(cx.listener(move |this, _, _, cx| this.copy_email(copy_addr.clone(), cx))),
+                    )
+                    .children(copied.then(|| ui::caps("copied").text_color(palette.signal(Signal::Done))))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        } else {
+            self.email_badge(
+                format!("draft-{id}"),
+                LookupTarget {
+                    name: draft.person.clone(),
+                    company: row.company.clone(),
+                    profile_url: (!draft.profile_url.is_empty()).then(|| draft.profile_url.clone()),
+                    post_link: match &draft.about {
+                        About::Post(link) => Some(link.clone()),
+                        About::Posting(_) => None,
+                    },
+                    posting_address: row.posting_address.clone(),
+                    extra_text: None,
+                },
+                Some(EmailDraftContext {
+                    about: draft.about.clone(),
+                    headline: draft.headline.clone(),
+                    team: match &draft.about {
+                        About::Posting(link) => self.check(link).and_then(|check| check.team.clone()),
+                        About::Post(_) => None,
+                    },
+                }),
+                palette,
+                cx,
+            )
+        };
         v_flex()
             .id(SharedString::from(format!("draft-{id}")))
             .test_support()
@@ -2166,7 +2822,8 @@ impl OutreachView {
                                     .text_color(palette.muted)
                                     .truncate()
                                     .child(SharedString::from(row.about.clone())),
-                            ),
+                            )
+                            .child(div().pt(px(2.)).child(email)),
                     )
                     .child(ui::score(row.score, 22.).text_color(palette.muted)),
             )
@@ -2261,6 +2918,9 @@ mod tests {
                 status: Outreach::Drafted,
                 created_at: at,
                 updated_at: at,
+                recipient_email: None,
+                gmail_draft_id: None,
+                gmail_account: None,
             })
             .unwrap()
             .unwrap()
@@ -2281,6 +2941,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         assert_eq!(slot_label(&draft), "connection note · 6 chars");
         draft.slot = Slot::InMail;
@@ -2786,6 +3449,9 @@ mod tests {
                 status: Outreach::Drafted,
                 created_at: at,
                 updated_at: at,
+                recipient_email: None,
+                gmail_draft_id: None,
+                gmail_account: None,
             })
             .unwrap()
             .unwrap();
@@ -3102,6 +3768,9 @@ mod tests {
                 status: Outreach::Typed,
                 created_at: at,
                 updated_at: at,
+                recipient_email: None,
+                gmail_draft_id: None,
+                gmail_account: None,
             })
             .unwrap()
             .unwrap();
@@ -3143,6 +3812,189 @@ mod tests {
             );
             // Its note is out, so the post offers no draft.
             assert!(window.try_find("draft-post-0").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn emails_show_on_posts_and_people_rows_and_copy_to_clipboard(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let at: Timestamp = "2026-11-23T17:00:00Z".parse().unwrap();
+        let store = Store::open(&database).unwrap();
+        store
+            .add_hiring_post(&HiringPost {
+                post_link: "https://www.linkedin.com/posts/ada_hiring/".into(),
+                role: "Systems Engineer".into(),
+                found_at: at,
+                poster: "Ada Lovelace".into(),
+                company: "Analytical".into(),
+                score: 90,
+                variant: "Backend".into(),
+                outreach: Outreach::NotStarted,
+                notes: None,
+            })
+            .unwrap();
+        store
+            .save_post_reading(
+                "https://www.linkedin.com/posts/ada_hiring/",
+                &maverick_core::linkedin::Post {
+                    poster: "Ada Lovelace".into(),
+                    poster_url: Some("https://www.linkedin.com/in/ada-lovelace/".into()),
+                    headline: "Staff Engineer at Analytical".into(),
+                    degree: Some("2nd".into()),
+                    text: "We are hiring! Email me at ada.lovelace@analytical.io.".into(),
+                    complete: true,
+                    links: Vec::new(),
+                },
+                at,
+            )
+            .unwrap();
+        store.sync_local_emails(at).unwrap();
+        store
+            .add_hiring_post(&HiringPost {
+                post_link: "https://www.linkedin.com/posts/bo_hiring/".into(),
+                role: "Infra Engineer".into(),
+                found_at: at,
+                poster: "Bo NoEmail".into(),
+                company: "QuietCo".into(),
+                score: 82,
+                variant: "Backend".into(),
+                outreach: Outreach::NotStarted,
+                notes: None,
+            })
+            .unwrap();
+        drop(store);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| Browser::new(Bridge::new(), background, Ok("/x".into()), None, Some(database), cx))
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| OutreachView::new(browser, None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Bo (newer id) has no email yet -> offers "find email"; Ada has an extracted email -> click copies it + offers "draft email".
+            assert!(window.try_find("post-0-find-email").is_some());
+            assert_eq!(
+                window.find("post-1-email").label(),
+                Some("Copy email ada.lovelace@analytical.io")
+            );
+            assert!(window.try_find("post-1-draft-email").is_some());
+            view.update(cx, |view, cx| view.copy_email("ada.lovelace@analytical.io".into(), cx));
+        })
+        .unwrap();
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("ada.lovelace@analytical.io"));
+    }
+
+    #[gpui_kit::test]
+    fn email_draft_cards_show_save_to_gmail_and_open_gmail_after_saving(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let at: Timestamp = "2026-12-03T18:00:00Z".parse().unwrap();
+        let post_link = "https://www.linkedin.com/posts/ada_hiring/";
+        let store = Store::open(&database).unwrap();
+        store
+            .add_hiring_post(&HiringPost {
+                post_link: post_link.into(),
+                role: "Systems Engineer".into(),
+                found_at: at,
+                poster: "Ada Lovelace".into(),
+                company: "Analytical".into(),
+                score: 90,
+                variant: "Backend".into(),
+                outreach: Outreach::Drafted,
+                notes: None,
+            })
+            .unwrap();
+        let id = store
+            .add_draft(&Draft {
+                id: 0,
+                about: About::Post(post_link.into()),
+                person: "Ada Lovelace".into(),
+                headline: "Staff Engineer at Analytical".into(),
+                profile_url: "https://www.linkedin.com/in/ada-lovelace/".into(),
+                slot: Slot::Email,
+                subject: Some("Systems Engineer role at Analytical".into()),
+                text: "Hi Ada,\n\nI saw your post about the Systems Engineer role and attached my resume.".into(),
+                status: Outreach::Drafted,
+                created_at: at,
+                updated_at: at,
+                recipient_email: Some("ada.lovelace@analytical.io".into()),
+                gmail_draft_id: None,
+                gmail_account: None,
+            })
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    Bridge::new(),
+                    background,
+                    Ok("/x".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| OutreachView::new(browser, None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("save-gmail-{id}")))
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("draft-linkedin-{id}")))
+                    .is_some()
+            );
+            assert!(window.try_find(SharedString::from(format!("approve-{id}"))).is_none());
+            assert!(window.try_find(SharedString::from(format!("switch-{id}"))).is_none());
+
+            let mut store = Store::open(&database).unwrap();
+            store.save_gmail_draft(id, "r-99", "me@gmail.com", at).unwrap();
+            drop(store);
+            view.update(cx, |view, cx| {
+                view.reload();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("open-gmail-{id}")))
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("resave-gmail-{id}")))
+                    .is_some()
+            );
         })
         .unwrap();
     }

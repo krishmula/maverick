@@ -262,6 +262,53 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE post_readings ADD COLUMN links TEXT NOT NULL DEFAULT '[]';
 ",
+    "
+    CREATE TABLE person_emails (
+        person_key TEXT PRIMARY KEY,
+        email TEXT,
+        status TEXT NOT NULL CHECK (status IN ('verified', 'likely', 'not_found')),
+        source TEXT NOT NULL
+            CHECK (source IN ('post_text', 'posting_text', 'connections', 'linkedin', 'github', 'apollo', 'hunter', 'pattern')),
+        checked_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE company_domains (
+        company TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        pattern TEXT,
+        found_at TEXT NOT NULL
+    ) STRICT;
+",
+    "
+    CREATE TABLE outreach_drafts_email (
+        id INTEGER PRIMARY KEY,
+        about_kind TEXT NOT NULL CHECK (about_kind IN ('posting', 'post')),
+        about TEXT NOT NULL,
+        person TEXT NOT NULL,
+        headline TEXT NOT NULL,
+        profile_url TEXT NOT NULL,
+        slot TEXT NOT NULL CHECK (slot IN ('note', 'message', 'inmail', 'email')),
+        text TEXT NOT NULL,
+        status TEXT NOT NULL
+            CHECK (status IN ('not_started', 'skipped', 'drafted', 'typed', 'sent', 'replied')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        subject TEXT,
+        recipient_email TEXT,
+        gmail_draft_id TEXT,
+        gmail_account TEXT
+    ) STRICT;
+    INSERT INTO outreach_drafts_email
+        (id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject)
+        SELECT id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject
+        FROM outreach_drafts;
+    DROP TABLE outreach_drafts;
+    ALTER TABLE outreach_drafts_email RENAME TO outreach_drafts;
+    CREATE UNIQUE INDEX outreach_drafts_linkedin
+        ON outreach_drafts (about, profile_url) WHERE slot != 'email';
+    CREATE UNIQUE INDEX outreach_drafts_email_unique
+        ON outreach_drafts (about, recipient_email) WHERE slot = 'email';
+",
 ];
 
 pub struct Store {

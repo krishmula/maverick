@@ -1031,3 +1031,129 @@ pub fn gaps(limit: usize, show_answers: bool) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// Finds, syncs, lists, drafts, or saves outreach email drafts to Gmail.
+pub fn email(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    use maverick_core::email::{self, EnrichmentProvider, LookupTarget};
+    use maverick_core::outreach::{self, About, EmailDraftTarget};
+
+    const USAGE: &str = "usage: maverick email <sync|list|keys|find <name> <company> [--profile <url>] [--force]|draft-post <post link> <to>|save-gmail <draft id>>";
+    let database = maverick_core::database_path().ok_or("this system has no application data directory")?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    match arguments.first().map(String::as_str) {
+        Some("sync") => {
+            let store = Store::open(&database)?;
+            let added = store.sync_local_emails(jiff::Timestamp::now())?;
+            let total = store.person_emails()?.values().filter(|r| r.has_email()).count();
+            println!("Synced local emails: {added} updated ({total} total emails cached).");
+        }
+        Some("list") => {
+            let store = Store::open(&database)?;
+            let mut rows: Vec<_> = store.person_emails()?.into_values().collect();
+            rows.sort_by_key(|record| std::cmp::Reverse(record.checked_at));
+            for record in rows {
+                let addr = record.email.as_deref().unwrap_or("-");
+                println!(
+                    "{:9} {:11} {:38} {}",
+                    record.status.label(),
+                    record.source.label(),
+                    addr,
+                    record.person_key
+                );
+            }
+        }
+        Some("keys") => {
+            runtime.block_on(async {
+                for provider in EnrichmentProvider::ALL {
+                    let status = email::look(provider).await;
+                    println!("  {:8} {status:?}", provider.name());
+                }
+            });
+        }
+        Some("find") => {
+            let Some(name) = arguments.get(1) else {
+                return Err(USAGE.into());
+            };
+            let Some(company) = arguments.get(2) else {
+                return Err(USAGE.into());
+            };
+            let mut profile_url = None;
+            let mut force = false;
+            let mut index = 3;
+            while index < arguments.len() {
+                match arguments[index].as_str() {
+                    "--profile" => {
+                        profile_url = Some(arguments.get(index + 1).ok_or(USAGE)?.clone());
+                        index += 2;
+                    }
+                    "--force" => {
+                        force = true;
+                        index += 1;
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            let target = LookupTarget {
+                name: name.clone(),
+                company: company.clone(),
+                profile_url,
+                post_link: None,
+                posting_address: None,
+                extra_text: None,
+            };
+            let record = runtime.block_on(email::find_email(&database, None, &target, force))?;
+            match record.email {
+                Some(address) => println!("{address} ({}, via {})", record.status.label(), record.source.label()),
+                None => println!("no email found for {name} at {company}"),
+            }
+        }
+        Some("draft-post") => {
+            let Some(post_link) = arguments.get(1) else {
+                return Err(USAGE.into());
+            };
+            let Some(recipient_email) = arguments.get(2) else {
+                return Err(USAGE.into());
+            };
+            let answers = maverick_core::answers_path().ok_or("this system has no application data directory")?;
+            let profile = Profile::load(&answers)?;
+            let store = Store::open(&database)?;
+            let post = store
+                .hiring_posts()?
+                .into_iter()
+                .find(|post| &post.post_link == post_link)
+                .ok_or("no such hiring post in the database")?;
+            let reading = store.post_reading(post_link)?;
+            let target = EmailDraftTarget {
+                about: About::Post(post_link.clone()),
+                person: post.poster,
+                headline: reading.as_ref().map(|r| r.headline.clone()).unwrap_or_default(),
+                profile_url: reading.and_then(|r| r.poster_url),
+                recipient_email: recipient_email.clone(),
+                team: None,
+            };
+            let draft = runtime.block_on(outreach::draft_email(&database, &profile, &target))?;
+            println!("Draft #{} to {} ({}):", draft.id, draft.person, recipient_email);
+            if let Some(subject) = &draft.subject {
+                println!("Subject: {subject}");
+            }
+            println!("\n{}", draft.text);
+        }
+        Some("save-gmail") => {
+            let id: i64 = arguments.get(1).and_then(|id| id.parse().ok()).ok_or(USAGE)?;
+            let answers_resume = maverick_core::answers_path()
+                .as_deref()
+                .map(maverick_core::resumes::answers_resume)
+                .transpose()?
+                .flatten();
+            let saved = runtime.block_on(outreach::save_to_gmail(&database, id, answers_resume.as_deref()))?;
+            println!(
+                "Saved draft #{id} to Gmail ({}) as {}: {}",
+                saved.account,
+                saved.id,
+                saved.drafts_url()
+            );
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
