@@ -8,8 +8,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 use maverick_core::auto::{self, Scope};
 use maverick_core::bridge::BrowserState;
@@ -95,6 +95,30 @@ pub enum TickTick {
     Failed(String),
     Ready(Vec<Project>),
 }
+
+/// The Google Cloud console steps that make the OAuth client Maverick signs in with, each with its page.
+const GOOGLE_CLIENT_STEPS: &[(&str, &str)] = &[
+    (
+        "Create a project. Any name works, such as Maverick.",
+        "https://console.cloud.google.com/projectcreate",
+    ),
+    (
+        "Enable the Calendar, Gmail, Sheets and Drive APIs. Check that your new project is selected at the top first.",
+        "https://console.cloud.google.com/flows/enableapi?apiid=calendar-json.googleapis.com,gmail.googleapis.com,sheets.googleapis.com,drive.googleapis.com",
+    ),
+    (
+        "Click Get started. Name the app Maverick, pick your email for support and contact, and choose External.",
+        "https://console.cloud.google.com/auth/branding",
+    ),
+    (
+        "Click Publish app. Without it, each sign-in expires after 7 days.",
+        "https://console.cloud.google.com/auth/audience",
+    ),
+    (
+        "Click Create client, choose Desktop app, and click Download JSON in the dialog that follows.",
+        "https://console.cloud.google.com/auth/clients",
+    ),
+];
 
 pub struct Connections {
     browser: Entity<Browser>,
@@ -229,9 +253,53 @@ impl Connections {
         }
         self.client_secret
             .update(cx, |input, cx| input.set_value("", window, cx));
-        let saved = self
-            .background
-            .spawn(async move { Client::new(id, Password::new(secret)).save().await });
+        self.store_client(Client::new(id, Password::new(secret)), cx);
+    }
+
+    /// Stores the client in the file the Google Cloud console downloaded: the newest one in
+    /// Downloads, or one the user picks when Downloads has none.
+    fn use_client_file(&mut self, cx: &mut Context<Self>) {
+        let found = self.background.spawn(async { google::downloaded_client_file() });
+        cx.spawn(async move |this, cx| {
+            let path = match found.await.ok().flatten() {
+                Some(path) => Some(path),
+                None => {
+                    let chosen = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Use".into()),
+                        })
+                    });
+                    match chosen {
+                        Ok(chosen) => chosen
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                            .and_then(|paths| paths.into_iter().next()),
+                        Err(_) => None,
+                    }
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            this.update(cx, |this, cx| match Client::from_file(&path) {
+                Ok(client) => this.store_client(client, cx),
+                Err(error) => {
+                    this.problem = Some(error);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn store_client(&mut self, client: Client, cx: &mut Context<Self>) {
+        let saved = self.background.spawn(async move { client.save().await });
         cx.spawn(async move |this, cx| {
             let saved = saved.await.map_err(|error| error.to_string()).and_then(|saved| saved);
             this.update(cx, |this, cx| {
@@ -852,6 +920,79 @@ impl Connections {
             )
     }
 
+    /// The steps to make an OAuth client in the Google Cloud console, each with a link to its page.
+    fn google_client_guide(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let steps = GOOGLE_CLIENT_STEPS.iter().enumerate().map(|(index, (text, url))| {
+            h_flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    ui::caps(format!("{}", index + 1))
+                        .w(px(14.))
+                        .pt(px(2.))
+                        .text_color(palette.faint),
+                )
+                .child(ui::serif(*text).flex_1().min_w_0().text_color(palette.muted))
+                .child(
+                    ui::button(
+                        ("google-step", index),
+                        format!("Open step {}", index + 1),
+                        ui::quiet_face("open", palette),
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(url)),
+                )
+        });
+        v_flex()
+            .gap(px(10.))
+            .max_w(px(680.))
+            .child(
+                ui::serif(
+                    "Google needs an OAuth client of your own before the first profile. It takes about five \
+                     minutes in the Google Cloud console, signed in as any Google account.",
+                )
+                .text_color(palette.muted),
+            )
+            .children(steps)
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        ui::button(
+                            "use-client-file",
+                            "Use the downloaded client file",
+                            ui::primary_face("use downloaded file", None, palette),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.use_client_file(cx))),
+                    )
+                    .child(
+                        ui::caps("the newest client_secret file in Downloads; you can delete it after")
+                            .text_color(palette.faint),
+                    ),
+            )
+            .child(ui::caps("or paste the client ID and secret").text_color(palette.faint))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.client_id).id("client-id")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.client_secret).id("client-secret").mask_toggle()),
+                    )
+                    .child(
+                        ui::button("save-client", "Save the Google client", ui::quiet_face("save", palette))
+                            .on_click(cx.listener(|this, _, window, cx| this.save_client(window, cx))),
+                    ),
+            )
+    }
+
     fn google(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let count = self.accounts.len();
         let full = count >= MOST_ACCOUNTS;
@@ -874,26 +1015,7 @@ impl Connections {
                 .children(add),
         );
         if self.client_stored == Some(false) {
-            section = section
-                .child(
-                    ui::serif(
-                        "Google needs an OAuth client first. In the Google Cloud console, create a project, enable \
-                         the Google Calendar, Gmail, Sheets and Drive APIs, set up the OAuth consent screen and add \
-                         yourself as a test user, then create a client of type Desktop app. Paste its ID and secret here.",
-                    )
-                    .text_color(palette.muted)
-                    .max_w(px(620.)),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.client_id).id("client-id")))
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.client_secret).id("client-secret").mask_toggle()))
-                        .child(
-                            ui::button("save-client", "Save the Google client", ui::primary_face("save", None, palette))
-                                .on_click(cx.listener(|this, _, window, cx| this.save_client(window, cx))),
-                        ),
-                );
+            section = section.child(self.google_client_guide(palette, cx));
         }
         for account in &self.accounts {
             section = section.child(self.profile_row(account, palette, cx));
@@ -1589,6 +1711,57 @@ mod tests {
             assert!(window.try_find("add-account").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn without_a_google_client_each_setup_step_opens_its_console_page(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let bridge = maverick_core::bridge::Bridge::new();
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| crate::browser::Browser::new(bridge, background, Ok("/x".into()), None, None, cx))
+        });
+        let (window, view) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                    Default::default(),
+                    gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(3000.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Connections::new(browser, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, _| view.client_stored = Some(false));
+            window.render_frame(cx);
+            assert!(window.try_find("add-account").is_none());
+            assert_eq!(
+                window.find("use-client-file").label(),
+                Some("Use the downloaded client file")
+            );
+            window.click(("google-step", 1usize), cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(
+                "https://console.cloud.google.com/flows/enableapi?apiid=calendar-json.googleapis.com,\
+                 gmail.googleapis.com,sheets.googleapis.com,drive.googleapis.com"
+            )
+        );
+        cx.update_window(window, |_, window, cx| window.click(("google-step", 4usize), cx))
+            .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://console.cloud.google.com/auth/clients")
+        );
     }
 
     #[gpui_kit::test]

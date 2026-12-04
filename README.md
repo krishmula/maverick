@@ -14,9 +14,9 @@ Today it lists every open Chrome tab, updates the list as tabs change, and switc
 
 ## Install
 
-1. Download the `.dmg` for the latest version from [Releases](https://github.com/krishmula/maverick/releases). Builds are for Apple silicon.
+1. Download the `.dmg` for the latest version from [Releases](https://github.com/krishmula/maverick/releases). One build runs on Apple silicon and Intel Macs.
 2. Open it and drag **Maverick** into **Applications**. Start it from there, not from the disk image: Chrome stores the app's path when it first runs.
-3. The app is not notarized by Apple, so macOS blocks the first launch. Open **System Settings > Privacy & Security** and click **Open Anyway**, or run:
+3. The app is not notarized by Apple, so macOS blocks the first launch with "Maverick Not Opened". Click **Done**, open **System Settings > Privacy & Security**, and click **Open Anyway** next to "Maverick was blocked". Or run:
 
    ```sh
    xattr -dr com.apple.quarantine /Applications/Maverick.app
@@ -205,16 +205,18 @@ The report counts what the rules would skip and lists each posting where the rul
 
 ## Connect Google accounts
 
-Maverick can connect any number of Google accounts and use Sheets, Drive, Gmail and Calendar for each one. Calendar access includes adding events, which Mav uses for planned blocks. It signs in with your own OAuth client, so first create one:
+Maverick can connect any number of Google accounts and use Sheets, Drive, Gmail and Calendar for each one. Calendar access includes adding events, which Mav uses for planned blocks. It signs in with your own OAuth client. **settings** walks through making one, with a link to each page of the [Google Cloud console](https://console.cloud.google.com/):
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the Google Sheets, Google Drive, Gmail and Google Calendar APIs.
-2. Set up the OAuth consent screen as **External**, add each account you will connect as a test user, and publish the app. Sign-ins to an app that stays in testing expire after 7 days.
-3. Create a client of type **Desktop app**.
+1. [Create a project](https://console.cloud.google.com/projectcreate).
+2. [Enable the Calendar, Gmail, Sheets and Drive APIs](https://console.cloud.google.com/flows/enableapi?apiid=calendar-json.googleapis.com,gmail.googleapis.com,sheets.googleapis.com,drive.googleapis.com) for it.
+3. In [Branding](https://console.cloud.google.com/auth/branding), click **Get started**, name the app, and choose **External**.
+4. In [Audience](https://console.cloud.google.com/auth/audience), click **Publish app**. Sign-ins to an app that stays in testing expire after 7 days.
+5. In [Clients](https://console.cloud.google.com/auth/clients), create a client of type **Desktop app** and click **Download JSON**.
 
-Then store the client and connect each account:
+Then click **use downloaded file** in **settings**. It reads the newest `client_secret_*.json` in Downloads, or asks for the file when there is none. You can also paste the client ID and secret. From the command line:
 
 ```sh
-maverick google client <client id> < file-with-the-client-secret
+maverick google client ~/Downloads/client_secret_….json   # or: maverick google client <client id> < file-with-the-client-secret
 maverick google add      # opens the Google sign-in in your browser; repeat for each account
 maverick google list
 maverick google check    # proves that each account still signs in
@@ -263,7 +265,7 @@ The first time Maverick opens, a guide walks through four steps: choose a model,
 
 **connections** shows everything Maverick is linked to. Setup steps show only for something that is not connected yet. Click a profile to open its pane, and click it again or **close** to shut the pane:
 
-- **Google profiles.** Before the first account, paste the ID and secret of your Google OAuth client (a Desktop app client from the Google Cloud console; see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
+- **Google profiles.** Before the first account, Maverick needs your Google OAuth client. Five numbered steps, each with an **open** button for its Google Cloud console page, end with **use downloaded file**, which stores the client from the file the console downloads (see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
 - **Chrome.** Whether Chrome is connected.
 
@@ -527,7 +529,7 @@ That test reads the job, opens the application and expects the sign-in stop. It 
    git tag v0.2.0 && git push origin v0.2.0
    ```
 
-The `Release` workflow builds `Maverick.app` and attaches a `.dmg` and a `.zip` to a new GitHub release. The tag must match the version. To build the same files locally, run `scripts/bundle.sh`; they land in `target/dist`.
+The `Release` workflow builds a universal `Maverick.app` (Apple silicon and Intel) and attaches a `.dmg` and a `.zip` to a new GitHub release, with first-launch steps from `scripts/first-launch.txt` above the generated notes. The tag must match the version. To build the same files locally, run `scripts/bundle.sh`; they land in `target/dist`.
 
 Each icon is an SVG in `assets/icon`. After editing one, run `assets/icon/build.sh` (needs `brew install librsvg`) and commit the PNGs and `Maverick.icns` it writes. Sunset is the bundle icon.
 

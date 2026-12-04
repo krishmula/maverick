@@ -83,6 +83,43 @@ impl Client {
         }
         credentials::store(CLIENT_SERVICE, &self.id, &self.secret).await
     }
+
+    /// The client in a file that the Google Cloud console downloads for a Desktop app client.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let file: Value =
+            serde_json::from_str(&text).map_err(|_| format!("{} is not a Google client file", path.display()))?;
+        if file.get("web").is_some() {
+            return Err("that client is a Web application; Maverick needs a client of type Desktop app".to_owned());
+        }
+        let installed = &file["installed"];
+        match (installed["client_id"].as_str(), installed["client_secret"].as_str()) {
+            (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+                Ok(Self::new(id, Password::new(secret)))
+            }
+            _ => Err(format!("{} has no Desktop app client ID and secret", path.display())),
+        }
+    }
+}
+
+/// The newest client file the Google Cloud console saved to the Downloads folder.
+pub fn downloaded_client_file() -> Option<PathBuf> {
+    newest_client_file(&dirs::download_dir()?)
+}
+
+fn newest_client_file(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("client_secret_") && name.ends_with(".json")
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
 }
 
 /// The most Google accounts Maverick connects at once.
@@ -545,5 +582,52 @@ mod tests {
             ..Account::default()
         };
         assert!(!current.needs_sign_in());
+    }
+
+    #[test]
+    fn a_downloaded_desktop_client_file_gives_the_client() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("client_secret_1.json");
+        std::fs::write(
+            &path,
+            r#"{"installed":{"client_id":"1-abc.apps.googleusercontent.com","project_id":"p","client_secret":"GOCSPX-x","redirect_uris":["http://localhost"]}}"#,
+        )
+        .unwrap();
+        let client = Client::from_file(&path).unwrap();
+        assert_eq!(client.id, "1-abc.apps.googleusercontent.com");
+        assert_eq!(client.secret.reveal(), "GOCSPX-x");
+    }
+
+    #[test]
+    fn a_web_client_file_is_refused_by_name() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("client_secret_1.json");
+        std::fs::write(&path, r#"{"web":{"client_id":"1","client_secret":"s"}}"#).unwrap();
+        assert!(Client::from_file(&path).unwrap_err().contains("Desktop app"));
+        std::fs::write(&path, r#"{"installed":{"client_id":"1"}}"#).unwrap();
+        assert!(
+            Client::from_file(&path)
+                .unwrap_err()
+                .contains("no Desktop app client ID and secret")
+        );
+    }
+
+    #[test]
+    fn the_newest_client_file_in_a_folder_is_found() {
+        let scratch = tempfile::tempdir().unwrap();
+        assert_eq!(newest_client_file(scratch.path()), None);
+        let old = scratch.path().join("client_secret_old.json");
+        let new = scratch.path().join("client_secret_new.json");
+        std::fs::write(&old, "{}").unwrap();
+        std::fs::write(scratch.path().join("resume.json"), "{}").unwrap();
+        std::fs::write(&new, "{}").unwrap();
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        assert_eq!(newest_client_file(scratch.path()), Some(new));
     }
 }
