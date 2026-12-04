@@ -1868,7 +1868,12 @@ pub async fn draft_for_post(
     let about = About::Post(post_link.to_owned());
     let found = {
         let store = Store::open(database).map_err(said)?;
-        if store.drafts().map_err(said)?.iter().any(|draft| draft.about == about) {
+        if store
+            .drafts()
+            .map_err(said)?
+            .iter()
+            .any(|draft| draft.slot != Slot::Email && draft.about == about)
+        {
             return Err("this post already has a draft".into());
         }
         store

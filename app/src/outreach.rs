@@ -349,6 +349,8 @@ pub struct OutreachView {
     emails: HashMap<String, EmailRecord>,
     /// Person keys whose email lookup is currently running.
     email_finding: HashSet<String>,
+    /// Last email lookup failure by person key, cleared on retry or success.
+    email_errors: HashMap<String, String>,
     /// Posting links whose bulk email lookup is currently running.
     posting_email_finding: HashSet<String>,
     /// The email address most recently copied to the clipboard, for brief button feedback.
@@ -426,6 +428,7 @@ impl OutreachView {
             posting_meta: HashMap::new(),
             emails: HashMap::new(),
             email_finding: HashSet::new(),
+            email_errors: HashMap::new(),
             posting_email_finding: HashSet::new(),
             copied_email: None,
             section: PostsSection::Found,
@@ -443,6 +446,24 @@ impl OutreachView {
             _subscriptions,
         };
         view.reload();
+        // Sync free local emails (Connections.csv + read hiring posts) once off the UI thread.
+        if let Some(database) = view.database.clone() {
+            let sync = view.background.spawn(async move {
+                let store = Store::open(&database).ok()?;
+                let added = store.sync_local_emails(Timestamp::now()).ok()?;
+                (added > 0).then(|| store.person_emails().ok()).flatten()
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(emails)) = sync.await {
+                    this.update(cx, |this, cx| {
+                        this.emails = emails;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         // Drafts waiting on the user's approval or Send come first; with none, the queue of found posts.
         let drafted = view.drafts.iter().any(|row| {
             matches!(row.draft.about, About::Post(_)) && PostsSection::of(row.draft.status) == PostsSection::Drafted
@@ -506,7 +527,6 @@ impl OutreachView {
             .filter(|path| path.is_file())
             .and_then(|path| Store::open(path).ok());
         if let Some(store) = store {
-            let _ = store.sync_local_emails(Timestamp::now());
             (self.checks, self.drafts, self.found) = rows(&store);
             self.readings = store.post_readings().unwrap_or_default();
             self.posts = store
@@ -1340,16 +1360,25 @@ impl OutreachView {
         if !self.email_finding.insert(key.clone()) {
             return;
         }
+        self.email_errors.remove(&key);
         let bridge = self.bridge(cx);
         cx.notify();
         let done = self
             .background
             .spawn(async move { email::find_email(&database, bridge, &target, force).await });
         cx.spawn_in(window, async move |this, cx| {
-            let _ = done.await;
+            let outcome = done.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
             this.update(cx, |this, cx| {
                 this.email_finding.remove(&key);
-                this.reload();
+                match outcome {
+                    Ok(record) => {
+                        this.email_errors.remove(&key);
+                        this.emails.insert(record.person_key.clone(), record);
+                    }
+                    Err(why) => {
+                        this.email_errors.insert(key, why);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -1377,6 +1406,7 @@ impl OutreachView {
                 let key = target.key();
                 let _ = this.update(cx, |this, cx| {
                     this.email_finding.insert(key.clone());
+                    this.email_errors.remove(&key);
                     cx.notify();
                 });
                 let db = database.clone();
@@ -1384,15 +1414,24 @@ impl OutreachView {
                 let work = this
                     .update(cx, |this, _| {
                         this.background
-                            .spawn(async move { email::find_email(&db, br, &target, false).await })
+                            .spawn(async move { email::find_email(&db, br, &target, true).await })
                     })
                     .ok();
-                if let Some(handle) = work {
-                    let _ = handle.await;
-                }
+                let outcome = match work {
+                    Some(handle) => handle.await.unwrap_or_else(|stopped| Err(stopped.to_string())),
+                    None => break,
+                };
                 let _ = this.update(cx, |this, cx| {
                     this.email_finding.remove(&key);
-                    this.reload();
+                    match outcome {
+                        Ok(record) => {
+                            this.email_errors.remove(&key);
+                            this.emails.insert(record.person_key.clone(), record);
+                        }
+                        Err(why) => {
+                            this.email_errors.insert(key, why);
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -1476,6 +1515,12 @@ impl OutreachView {
         if self.email_finding.contains(&key) {
             return Self::pending(format!("{id_prefix}-finding"), "finding email…", palette).into_any_element();
         }
+        let email_error = self.email_errors.get(&key).cloned().map(|why| {
+            div()
+                .text_size(px(11.))
+                .text_color(palette.signal(Signal::Failed))
+                .child(SharedString::from(format!("Email search failed: {why}")))
+        });
         let record = self.email_for(target.profile_url.as_deref(), &target.name, &target.company);
         match record {
             Some(record) if record.has_email() => {
@@ -1591,38 +1636,49 @@ impl OutreachView {
                             .children(retry),
                     )
                     .children(draft_said)
+                    .children(email_error)
                     .into_any_element()
             }
             Some(record) if record.status == EmailStatus::NotFound => {
                 let target_name = target.name.clone();
-                h_flex()
-                    .gap(px(6.))
-                    .child(ui::caps("no email found").text_color(palette.faint))
+                v_flex()
+                    .gap(px(4.))
                     .child(
-                        ui::button(
-                            SharedString::from(format!("{id_prefix}-retry-email")),
-                            format!("Retry email search for {target_name}"),
-                            ui::quiet_face("retry email", palette),
-                        )
-                        .tip("Try finding their email again.")
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.find_email(target.clone(), true, window, cx)),
-                        ),
+                        h_flex()
+                            .gap(px(6.))
+                            .child(ui::caps("no email found").text_color(palette.faint))
+                            .child(
+                                ui::button(
+                                    SharedString::from(format!("{id_prefix}-retry-email")),
+                                    format!("Retry email search for {target_name}"),
+                                    ui::quiet_face("retry email", palette),
+                                )
+                                .tip("Try finding their email again.")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.find_email(target.clone(), true, window, cx)
+                                })),
+                            ),
                     )
+                    .children(email_error)
                     .into_any_element()
             }
             _ => {
                 let target_name = target.name.clone();
-                ui::button(
-                    SharedString::from(format!("{id_prefix}-find-email")),
-                    format!("Find email for {target_name}"),
-                    ui::quiet_face("find email", palette),
-                )
-                .tip("Search Connections, post text, Apollo/Hunter, LinkedIn Contact Info, GitHub, and company patterns.")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.find_email(target.clone(), false, window, cx)
-                }))
-                .into_any_element()
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("{id_prefix}-find-email")),
+                            format!("Find email for {target_name}"),
+                            ui::quiet_face("find email", palette),
+                        )
+                        .tip("Search Connections, post text, Apollo/Hunter, LinkedIn Contact Info, GitHub, and company patterns.")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.find_email(target.clone(), false, window, cx)
+                        })),
+                    )
+                    .children(email_error)
+                    .into_any_element()
             }
         }
     }
@@ -2622,6 +2678,33 @@ impl OutreachView {
         };
         let selected = post_link.is_some() && self.selected == post_link;
         if let About::Post(link) = &draft.about {
+            if is_email && outreach::post_without_a_page(link).is_none() {
+                let has_linkedin = self
+                    .drafts
+                    .iter()
+                    .any(|row| row.draft.slot != Slot::Email && row.draft.about == draft.about);
+                if !has_linkedin {
+                    let post_key = RowKey::Post(link.clone());
+                    let linkedin_action: AnyElement = match self.row_states.get(&post_key) {
+                        Some(RowState::Working(doing)) => {
+                            Self::pending(format!("pending-linkedin-{id}"), doing, palette).into_any_element()
+                        }
+                        _ => {
+                            let post_link = link.clone();
+                            quiet(
+                                "draft-linkedin",
+                                format!("Draft a LinkedIn message to {}", draft.person),
+                                "draft on linkedin",
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.draft_post(post_link.clone(), window, cx)),
+                            )
+                            .into_any_element()
+                        }
+                    };
+                    actions = actions.child(linkedin_action);
+                }
+            }
             let link = link.clone();
             actions = actions.child(
                 quiet("open-post", format!("Open the post by {}", draft.person), "open post")
@@ -3771,6 +3854,7 @@ mod tests {
                 at,
             )
             .unwrap();
+        store.sync_local_emails(at).unwrap();
         store
             .add_hiring_post(&HiringPost {
                 post_link: "https://www.linkedin.com/posts/bo_hiring/".into(),
@@ -3883,6 +3967,11 @@ mod tests {
             assert!(
                 window
                     .try_find(SharedString::from(format!("save-gmail-{id}")))
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("draft-linkedin-{id}")))
                     .is_some()
             );
             assert!(window.try_find(SharedString::from(format!("approve-{id}"))).is_none());

@@ -419,9 +419,9 @@ impl Store {
                         source,
                         checked_at: now,
                     })?;
+                    self.learn_company_from_email(company, name, &email, now)?;
                     updated += 1;
                 }
-                self.learn_company_from_email(company, name, &email, now)?;
                 Ok(())
             };
 
@@ -534,121 +534,168 @@ pub async fn find_email(
         .and_then(|store| store.company_domain(&target.company).ok().flatten())
         .map(|entry| entry.domain);
 
+    let mut errors: Vec<String> = Vec::new();
+
     // 2. Tier 2: Paid enrichment APIs (when configured in Keychain).
-    if let Ok(Some(key_secret)) = stored_key(EnrichmentProvider::Apollo).await
-        && let Ok(Some(hit)) = apollo_lookup(&key_secret, target, known_domain.as_deref()).await
-    {
-        let record = EmailRecord {
-            person_key: key,
-            email: Some(hit.email.clone()),
-            status: hit.status,
-            source: EmailSource::Apollo,
-            checked_at: now,
-        };
-        let store = Store::open(database).map_err(said)?;
-        store.save_person_email(&record).map_err(said)?;
-        if let Some(domain) = hit.domain {
-            let _ = store.save_company_domain(&CompanyDomain {
-                company: target.company.clone(),
-                domain,
-                pattern: infer_pattern(&target.name, &hit.email).map(|(_, pattern)| pattern),
-                found_at: now,
-            });
-        } else {
-            let _ = store.learn_company_from_email(&target.company, &target.name, &hit.email, now);
-        }
-        return Ok(record);
+    match stored_key(EnrichmentProvider::Apollo).await {
+        Ok(Some(key_secret)) => match apollo_lookup(&key_secret, target, known_domain.as_deref()).await {
+            Ok(Some(hit)) => {
+                let record = EmailRecord {
+                    person_key: key,
+                    email: Some(hit.email.clone()),
+                    status: hit.status,
+                    source: EmailSource::Apollo,
+                    checked_at: now,
+                };
+                let store = Store::open(database).map_err(said)?;
+                store.save_person_email(&record).map_err(said)?;
+                if let Some(domain) = hit.domain {
+                    let _ = store.save_company_domain(&CompanyDomain {
+                        company: target.company.clone(),
+                        domain,
+                        pattern: infer_pattern(&target.name, &hit.email).map(|(_, pattern)| pattern),
+                        found_at: now,
+                    });
+                } else {
+                    let _ = store.learn_company_from_email(&target.company, &target.name, &hit.email, now);
+                }
+                return Ok(record);
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(format!("Apollo: {error}")),
+        },
+        Ok(None) => {}
+        Err(error) => errors.push(format!("Apollo key: {error}")),
     }
 
-    if let Ok(Some(key_secret)) = stored_key(EnrichmentProvider::Hunter).await {
-        let domain = match known_domain.clone() {
-            Some(domain) => Some(domain),
-            None => match hunter_domain_search(&key_secret, &target.company).await {
-                Ok(Some((domain, pattern))) => {
-                    if let Ok(store) = Store::open(database) {
-                        let _ = store.save_company_domain(&CompanyDomain {
-                            company: target.company.clone(),
-                            domain: domain.clone(),
-                            pattern,
-                            found_at: now,
-                        });
+    match stored_key(EnrichmentProvider::Hunter).await {
+        Ok(Some(key_secret)) => {
+            let domain = match known_domain.clone() {
+                Some(domain) => Some(domain),
+                None => match hunter_domain_search(&key_secret, &target.company).await {
+                    Ok(Some((domain, pattern))) => {
+                        if let Ok(store) = Store::open(database) {
+                            let _ = store.save_company_domain(&CompanyDomain {
+                                company: target.company.clone(),
+                                domain: domain.clone(),
+                                pattern,
+                                found_at: now,
+                            });
+                        }
+                        Some(domain)
                     }
-                    Some(domain)
+                    Ok(None) => None,
+                    Err(error) => {
+                        errors.push(format!("Hunter domain search: {error}"));
+                        None
+                    }
+                },
+            };
+            match hunter_email_finder(&key_secret, target, domain.as_deref()).await {
+                Ok(Some(hit)) => {
+                    let record = EmailRecord {
+                        person_key: key,
+                        email: Some(hit.email.clone()),
+                        status: hit.status,
+                        source: EmailSource::Hunter,
+                        checked_at: now,
+                    };
+                    let store = Store::open(database).map_err(said)?;
+                    store.save_person_email(&record).map_err(said)?;
+                    let _ = store.learn_company_from_email(&target.company, &target.name, &hit.email, now);
+                    return Ok(record);
                 }
-                _ => None,
-            },
-        };
-        if let Ok(Some(hit)) = hunter_email_finder(&key_secret, target, domain.as_deref()).await {
+                Ok(None) => {}
+                Err(error) => errors.push(format!("Hunter: {error}")),
+            }
+        }
+        Ok(None) => {}
+        Err(error) => errors.push(format!("Hunter key: {error}")),
+    }
+
+    // 3. Tier 1: Free public/browser lookups (LinkedIn Contact Info + GitHub).
+    if let (Some(bridge), Some(profile_url)) = (bridge, target.profile_url.as_deref()) {
+        match linkedin_contact_lookup(bridge, profile_url).await {
+            Ok(Some(email)) => {
+                let record = EmailRecord {
+                    person_key: key,
+                    email: Some(email.clone()),
+                    status: EmailStatus::Verified,
+                    source: EmailSource::LinkedIn,
+                    checked_at: now,
+                };
+                let store = Store::open(database).map_err(said)?;
+                store.save_person_email(&record).map_err(said)?;
+                if email
+                    .split_once('@')
+                    .is_some_and(|(_, domain)| domain_matches_company(domain, &target.company))
+                {
+                    let _ = store.learn_company_from_email(&target.company, &target.name, &email, now);
+                }
+                return Ok(record);
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(format!("LinkedIn: {error}")),
+        }
+    }
+
+    match github_lookup(&target.name, &target.company).await {
+        Ok(Some(email)) => {
+            let domain = email.split_once('@').map(|(_, domain)| domain).unwrap_or("");
+            let domain_matches = known_domain
+                .as_deref()
+                .is_some_and(|known| domain.eq_ignore_ascii_case(known));
             let record = EmailRecord {
                 person_key: key,
-                email: Some(hit.email.clone()),
-                status: hit.status,
-                source: EmailSource::Hunter,
+                email: Some(email.clone()),
+                status: if domain_matches {
+                    EmailStatus::Verified
+                } else {
+                    EmailStatus::Likely
+                },
+                source: EmailSource::GitHub,
                 checked_at: now,
             };
             let store = Store::open(database).map_err(said)?;
             store.save_person_email(&record).map_err(said)?;
-            let _ = store.learn_company_from_email(&target.company, &target.name, &hit.email, now);
+            // Only teach company_domains from a GitHub email when its domain clearly belongs to the company.
+            if domain_matches || domain_matches_company(domain, &target.company) {
+                let _ = store.learn_company_from_email(&target.company, &target.name, &email, now);
+            }
             return Ok(record);
         }
-    }
-
-    // 3. Tier 1: Free public/browser lookups (LinkedIn Contact Info + GitHub).
-    if let (Some(bridge), Some(profile_url)) = (bridge, target.profile_url.as_deref())
-        && let Ok(Some(email)) = linkedin_contact_lookup(bridge, profile_url).await
-    {
-        let record = EmailRecord {
-            person_key: key,
-            email: Some(email.clone()),
-            status: EmailStatus::Verified,
-            source: EmailSource::LinkedIn,
-            checked_at: now,
-        };
-        let store = Store::open(database).map_err(said)?;
-        store.save_person_email(&record).map_err(said)?;
-        let _ = store.learn_company_from_email(&target.company, &target.name, &email, now);
-        return Ok(record);
-    }
-
-    if let Ok(Some(email)) = github_lookup(&target.name, &target.company).await {
-        let domain_matches = known_domain
-            .as_deref()
-            .is_some_and(|domain| email.ends_with(&format!("@{domain}")));
-        let record = EmailRecord {
-            person_key: key,
-            email: Some(email.clone()),
-            status: if domain_matches {
-                EmailStatus::Verified
-            } else {
-                EmailStatus::Likely
-            },
-            source: EmailSource::GitHub,
-            checked_at: now,
-        };
-        let store = Store::open(database).map_err(said)?;
-        store.save_person_email(&record).map_err(said)?;
-        let _ = store.learn_company_from_email(&target.company, &target.name, &email, now);
-        return Ok(record);
+        Ok(None) => {}
+        Err(error) => errors.push(format!("GitHub: {error}")),
     }
 
     // 4. Tier 3: Company domain + email pattern inference.
-    if let Some((email, domain, pattern)) = pattern_fallback(database, target, now).await {
-        let record = EmailRecord {
-            person_key: key,
-            email: Some(email),
-            status: EmailStatus::Likely,
-            source: EmailSource::Pattern,
-            checked_at: now,
-        };
-        let store = Store::open(database).map_err(said)?;
-        store.save_person_email(&record).map_err(said)?;
-        let _ = store.save_company_domain(&CompanyDomain {
-            company: target.company.clone(),
-            domain,
-            pattern,
-            found_at: now,
-        });
-        return Ok(record);
+    match pattern_fallback(database, target, now).await {
+        Ok(Some((email, domain, pattern))) => {
+            let record = EmailRecord {
+                person_key: key,
+                email: Some(email),
+                status: EmailStatus::Likely,
+                source: EmailSource::Pattern,
+                checked_at: now,
+            };
+            let store = Store::open(database).map_err(said)?;
+            store.save_person_email(&record).map_err(said)?;
+            let _ = store.save_company_domain(&CompanyDomain {
+                company: target.company.clone(),
+                domain,
+                pattern,
+                found_at: now,
+            });
+            return Ok(record);
+        }
+        Ok(None) => {}
+        Err(error) => errors.push(format!("Domain lookup: {error}")),
+    }
+
+    // If one or more providers errored and nothing else matched, surface the failure instead of
+    // caching a false 7-day `not_found`.
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
 
     let missed = EmailRecord {
@@ -947,8 +994,7 @@ fn github_commit_email(events: &Value, name: &str) -> Option<String> {
         for commit in event["payload"]["commits"].as_array().into_iter().flatten() {
             let author = commit["author"]["name"].as_str().unwrap_or("").to_ascii_lowercase();
             let email = commit["author"]["email"].as_str().unwrap_or("").trim();
-            if is_valid_email(email) && !is_github_noreply(email) && (author.contains(&first) || author.contains(&last))
-            {
+            if is_valid_email(email) && !is_github_noreply(email) && author.contains(&first) && author.contains(&last) {
                 return Some(email.to_ascii_lowercase());
             }
         }
@@ -967,9 +1013,9 @@ async fn pattern_fallback(
     database: &Path,
     target: &LookupTarget,
     now: Timestamp,
-) -> Option<(String, String, Option<EmailPattern>)> {
+) -> Result<Option<(String, String, Option<EmailPattern>)>, String> {
     if target.company.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let (mut domain, mut pattern) = match Store::open(database)
         .ok()
@@ -1010,7 +1056,7 @@ async fn pattern_fallback(
     }
 
     if domain.is_none() {
-        domain = clearbit_domain(&target.company).await.ok().flatten();
+        domain = clearbit_domain(&target.company).await?;
         if let Some(found) = &domain
             && let Ok(store) = Store::open(database)
         {
@@ -1023,10 +1069,11 @@ async fn pattern_fallback(
         }
     }
 
-    let domain = domain?;
+    let Some(domain) = domain else {
+        return Ok(None);
+    };
     let chosen = pattern.unwrap_or(EmailPattern::FirstLast);
-    let candidate = format_pattern(&target.name, &domain, chosen)?;
-    Some((candidate, domain, pattern))
+    Ok(format_pattern(&target.name, &domain, chosen).map(|candidate| (candidate, domain, pattern)))
 }
 
 /// Resolves a company's primary website domain via Clearbit's public autocomplete API.
@@ -1094,7 +1141,7 @@ pub fn best_email_in_text(text: &str, person_name: &str, company: &str, allow_di
     if let Some((first, last)) = split_name(person_name)
         && let Some(matched) = emails.iter().find(|email| {
             let local = email.split('@').next().unwrap_or("");
-            (first.len() >= 2 && local.contains(&first)) || (last.len() >= 2 && local.contains(&last))
+            local_matches_name(local, &first, &last)
         })
     {
         return Some(matched.clone());
@@ -1114,6 +1161,52 @@ pub fn best_email_in_text(text: &str, person_name: &str, company: &str, allow_di
         return Some(matched.clone());
     }
     emails.into_iter().next()
+}
+
+/// True when an email's local part unambiguously matches `(first, last)` rather than merely
+/// sharing a single fragment with a different person (such as `jane.smith` for `John Smith`).
+fn local_matches_name(local: &str, first: &str, last: &str) -> bool {
+    let local = local.trim().to_ascii_lowercase();
+    let (Some(f), Some(l)) = (first.chars().next(), last.chars().next()) else {
+        return false;
+    };
+    if local == first && first.len() >= 3 {
+        return true;
+    }
+    let exact_patterns = [
+        format!("{first}.{last}"),
+        format!("{first}_{last}"),
+        format!("{first}-{last}"),
+        format!("{first}{last}"),
+        format!("{f}{last}"),
+        format!("{f}.{last}"),
+        format!("{f}_{last}"),
+        format!("{first}{l}"),
+        format!("{first}.{l}"),
+    ];
+    if exact_patterns.contains(&local) {
+        return true;
+    }
+    first.len() >= 2 && last.len() >= 2 && local.contains(first) && local.contains(last)
+}
+
+/// True when `domain`'s host name plausibly belongs to `company` (so personal domains like
+/// `janedoe.dev` are not learned as corporate domains for `Stripe`).
+pub fn domain_matches_company(domain: &str, company: &str) -> bool {
+    let domain = domain.trim().to_ascii_lowercase();
+    if domain.is_empty() || is_freemail(&domain) {
+        return false;
+    }
+    let company_token = company_key(company).replace(' ', "");
+    if company_token.len() < 3 {
+        return false;
+    }
+    let label = domain
+        .rsplit_once('.')
+        .map(|(rest, _)| rest.rsplit('.').next().unwrap_or(rest))
+        .unwrap_or(&domain)
+        .replace('-', "");
+    label.len() >= 3 && (label == company_token || label.contains(&company_token) || company_token.contains(&label))
 }
 
 /// Checks basic syntax for a single email address and excludes image-asset `@2x.png` false hits.
@@ -1598,9 +1691,40 @@ mod tests {
             posting_address: None,
             extra_text: None,
         };
-        let guessed = pattern_fallback(&path, &target, now).await.unwrap();
+        let guessed = pattern_fallback(&path, &target, now).await.unwrap().unwrap();
         assert_eq!(guessed.0, "ghopper@acme.dev");
         assert_eq!(guessed.1, "acme.dev");
         assert_eq!(guessed.2, Some(EmailPattern::FLast));
+    }
+
+    #[test]
+    fn ambiguous_name_fragments_and_personal_domains_are_rejected() {
+        // John Smith must not match Jane Smith's email in a job description or commit log.
+        let jd = "Contact Jane Smith at jane.smith@acme.io for questions.";
+        assert_eq!(best_email_in_text(jd, "John Smith", "Acme", false), None);
+        assert_eq!(
+            best_email_in_text(jd, "Jane Smith", "Acme", false).as_deref(),
+            Some("jane.smith@acme.io")
+        );
+
+        let gh_events = json!([
+            {
+                "type": "PushEvent",
+                "payload": {
+                    "commits": [
+                        { "author": { "name": "Jane Smith", "email": "jane@smith.dev" } }
+                    ]
+                }
+            }
+        ]);
+        assert_eq!(github_commit_email(&gh_events, "John Smith"), None);
+        assert_eq!(
+            github_commit_email(&gh_events, "Jane Smith").as_deref(),
+            Some("jane@smith.dev")
+        );
+
+        assert!(domain_matches_company("stripe.com", "Stripe, Inc."));
+        assert!(!domain_matches_company("janedoe.dev", "Stripe"));
+        assert!(!domain_matches_company("gmail.com", "Gmail"));
     }
 }
