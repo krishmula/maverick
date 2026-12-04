@@ -13,15 +13,15 @@ app="$dist/Maverick.app"
 if command -v rustup >/dev/null; then
 	rustup target add $targets
 fi
-binaries=
+set --
 for target in $targets; do
 	cargo build --release --locked -p maverick --target "$target"
-	binaries="$binaries $built/$target/release/maverick"
+	set -- "$@" "$built/$target/release/maverick"
 done
 
 rm -rf "$dist"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-lipo -create $binaries -output "$app/Contents/MacOS/maverick"
+lipo -create "$@" -output "$app/Contents/MacOS/maverick"
 cp assets/icon/Maverick.icns "$app/Contents/Resources/Maverick.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
