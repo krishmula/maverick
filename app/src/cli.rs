@@ -191,11 +191,22 @@ pub fn score(limit: usize, dry_run: bool) -> Result<(), Box<dyn Error>> {
         store.save_decisions(&plan.duplicates)?;
         store.save_decisions(&plan.skipped)?;
     }
-    let scored = runtime()?.block_on(score::score_all(plan.to_score, profile, |posting| {
-        println!("{}", scored_line(posting));
-    }));
+    let scored_with_breakdowns =
+        runtime()?.block_on(score::score_all_with_breakdowns(plan.to_score, profile, |posting| {
+            println!("{}", scored_line(posting));
+        }));
+    let scored: Vec<Posting> = scored_with_breakdowns
+        .iter()
+        .map(|(posting, _)| posting.clone())
+        .collect();
     if !dry_run {
         store.save_decisions(&scored)?;
+        let now = jiff::Timestamp::now();
+        for (posting, breakdown) in &scored_with_breakdowns {
+            if let Some(breakdown) = breakdown {
+                store.save_breakdown(&posting.link, breakdown, now)?;
+            }
+        }
     }
     let ready = scored
         .iter()
@@ -683,7 +694,7 @@ pub fn linkedin(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     format!("{} | {}", posting.company, posting.title)
                 });
                 println!("  {named} | {}", check.summary());
-                for person in check.people.iter().filter_map(|person| person.profile_url.as_ref()) {
+                for person in check.all_people().filter_map(|person| person.profile_url.as_ref()) {
                     println!("      {person}");
                 }
                 if let Some(note) = &check.note {

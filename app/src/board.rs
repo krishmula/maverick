@@ -35,7 +35,7 @@ use maverick_core::outreach::Check;
 use maverick_core::paste::{self, Added};
 use maverick_core::platform::{Platform, address_of};
 use maverick_core::resumes::{self, Reason};
-use maverick_core::score::{APPLY_READY, Profile};
+use maverick_core::score::{self, APPLY_READY, Breakdown, Profile, REVIEW_SCORE, RequirementItem};
 use maverick_core::store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -449,14 +449,15 @@ fn reach_line(check: Option<&Check>, messaged: impl Fn(&Person) -> bool, palette
             .truncate()
             .text_color(palette.faint);
     };
-    let Some(first) = check.people.first().filter(|_| check.verdict.found_people()) else {
+    let all: Vec<&Person> = check.all_people().collect();
+    let Some(first) = all.first().copied().filter(|_| check.verdict.found_people()) else {
         let said = match check.verdict {
             maverick_core::outreach::Verdict::Deferred => "outreach: lookup deferred",
             _ => "outreach: no one, apply cold",
         };
         return ui::caps(said).truncate().text_color(palette.faint);
     };
-    let fresh: Vec<&Person> = check.people.iter().filter(|person| !messaged(person)).collect();
+    let fresh: Vec<&Person> = all.into_iter().filter(|person| !messaged(person)).collect();
     let Some(next) = fresh.first() else {
         return ui::caps(format!("already messaged {}", person_line(first)))
             .truncate()
@@ -680,6 +681,16 @@ pub struct Board {
     /// The address last copied, so its button can say so.
     copied: Option<String>,
     resumes: Entity<Library>,
+    /// Parsed JD breakdowns (Requirements and The Work) by posting link.
+    breakdowns: HashMap<String, Breakdown>,
+    /// Posting links whose Requirements section is currently collapsed.
+    collapsed_requirements: HashSet<String>,
+    /// Posting links whose The Work section is currently collapsed.
+    collapsed_work: HashSet<String>,
+    /// Posting links currently running an on-demand JD breakdown.
+    analyzing_jd: HashSet<String>,
+    /// Why an on-demand JD breakdown failed, by posting link.
+    analyze_error: HashMap<String, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -777,14 +788,110 @@ impl Board {
             focus: cx.focus_handle(),
             moved: 0,
             copied: None,
+            breakdowns: HashMap::new(),
+            collapsed_requirements: HashSet::new(),
+            collapsed_work: HashSet::new(),
+            analyzing_jd: HashSet::new(),
+            analyze_error: HashMap::new(),
             _subscriptions,
         };
         board.replace(data, window, cx);
         board
     }
 
+    fn reload_breakdowns(&mut self) {
+        let loaded = self
+            .database
+            .as_deref()
+            .filter(|path| path.is_file())
+            .and_then(|path| Store::open(path).ok())
+            .and_then(|store| store.breakdowns().ok());
+        if let Some(breakdowns) = loaded {
+            self.breakdowns = breakdowns;
+        }
+    }
+
+    fn toggle_requirements(&mut self, link: String, cx: &mut Context<Self>) {
+        if !self.collapsed_requirements.remove(&link) {
+            self.collapsed_requirements.insert(link);
+        }
+        cx.notify();
+    }
+
+    fn toggle_work(&mut self, link: String, cx: &mut Context<Self>) {
+        if !self.collapsed_work.remove(&link) {
+            self.collapsed_work.insert(link);
+        }
+        cx.notify();
+    }
+
+    fn analyze_jd(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let Some(answers) = self.browser.read(cx).answers_file() else {
+            self.analyze_error
+                .insert(entry.link, "No answers file is configured.".to_owned());
+            cx.notify();
+            return;
+        };
+        let profile = match Profile::load(&answers) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.analyze_error
+                    .insert(entry.link, format!("Could not load your resume profile: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        if !self.analyzing_jd.insert(entry.link.clone()) {
+            return;
+        }
+        self.analyze_error.remove(&entry.link);
+        cx.notify();
+        let link = entry.link.clone();
+        let company = entry.company.clone();
+        let title = entry.title.clone();
+        let address = entry.address.clone();
+        let location = entry.location.clone();
+        let background = self.browser.read(cx).background();
+        cx.spawn(async move |this, cx| {
+            let result = background
+                .spawn(async move {
+                    score::analyze_posting(
+                        &database,
+                        &link,
+                        &company,
+                        &title,
+                        &address,
+                        location.as_deref(),
+                        &profile,
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_else(|error| Err(format!("the JD analysis task failed: {error}")));
+            let _ = this.update(cx, |this, cx| {
+                this.analyzing_jd.remove(&entry.link);
+                match result {
+                    Ok(breakdown) => {
+                        this.breakdowns.insert(entry.link.clone(), breakdown);
+                        this.collapsed_requirements.remove(&entry.link);
+                        this.collapsed_work.remove(&entry.link);
+                    }
+                    Err(error) => {
+                        this.analyze_error.insert(entry.link.clone(), error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Shows what the database holds now, keeping the section and the orders.
     pub fn replace(&mut self, data: BoardData, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_breakdowns();
         let (order, submitted_order) = (self.order, self.submitted_order);
         let filter = self.filter.clone();
         let reachable = self.outreach.read(cx).reachable();
@@ -2097,12 +2204,15 @@ impl Board {
         let markable = marked == 0 && can_mark_submitted(run.as_ref().map(|run| &run.step));
         let link = entry.link.clone();
         let reported = run.as_ref().is_some_and(|run| run.report.is_some());
-        let scorer_note = Verdict::read(entry.notes.as_deref(), entry.flags.as_deref()).outreach;
+        let verdict = Verdict::read(entry.notes.as_deref(), entry.flags.as_deref());
         let (scorer, outreach) = self.outreach.update(cx, |outreach, cx| {
             let scorer = (!reported)
-                .then(|| outreach.scorer_section(&link, &scorer_note, palette, cx))
+                .then(|| outreach.scorer_section(&link, &verdict.outreach, palette, cx))
                 .flatten();
-            (scorer, outreach.posting_section(&link, palette, cx))
+            (
+                scorer,
+                outreach.posting_section(&link, verdict.team.as_deref(), palette, cx),
+            )
         });
         let reviewable = marked == 0
             && run
@@ -2166,6 +2276,7 @@ impl Board {
                         Some(report) => report::sections(report, palette),
                         None => verdict_view(&entry, palette),
                     })
+                    .child(self.jd_sections(&entry, palette, cx))
                     .child(self.resume_section(&entry, palette, cx))
                     .children(scorer)
                     .child(outreach)
@@ -2233,6 +2344,293 @@ impl Board {
                     ),
             )
     }
+
+    /// Collapsible Requirements (Minimum and Preferred) and The Work sections, with a 0-100
+    /// experience fit score on each item.
+    fn jd_sections(&self, entry: &Entry, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let link = entry.link.clone();
+        let breakdown = self.breakdowns.get(&link);
+        let req_collapsed = self.collapsed_requirements.contains(&link);
+        let work_collapsed = self.collapsed_work.contains(&link);
+        let analyzing = self.analyzing_jd.contains(&link);
+        let error = self.analyze_error.get(&link);
+
+        let analyze_action: Option<AnyElement> = if analyzing {
+            Some(
+                ui::caps("analyzing jd…")
+                    .text_color(palette.signal(Signal::Model))
+                    .into_any_element(),
+            )
+        } else if self.database.is_some() {
+            let label = if breakdown.is_some() {
+                "re-analyze"
+            } else {
+                "analyze jd"
+            };
+            let entry_for_click = entry.clone();
+            Some(
+                ui::button(
+                    SharedString::from(format!("analyze-jd-{link}")),
+                    "Parse and score full job description",
+                    ui::quiet_face(label, palette),
+                )
+                .tip("Parse Requirements and The Work from the full job description and score each item 0-100.")
+                .on_click(cx.listener(move |this, _, _, cx| this.analyze_jd(entry_for_click.clone(), cx)))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let req_count = breakdown.map_or(0, |b| b.requirements.len());
+        let req_avg = breakdown.and_then(Breakdown::average_requirements);
+        let missing_min = breakdown.map_or(0, Breakdown::missing_minimum);
+        let req_link = link.clone();
+        let req_toggle = ui::button(
+            SharedString::from(format!("toggle-requirements-{link}")),
+            if req_collapsed {
+                "Expand Requirements"
+            } else {
+                "Collapse Requirements"
+            },
+            h_flex()
+                .gap(px(6.))
+                .child(
+                    ui::caps(if req_collapsed {
+                        "▸ requirements"
+                    } else {
+                        "▾ requirements"
+                    })
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.muted),
+                )
+                .children((req_count > 0).then(|| ui::boxed(req_count.to_string(), palette.faint)))
+                .children(req_avg.map(|avg| ui::chip(fit_signal(avg), format!("avg {avg}"), palette)))
+                .children((missing_min > 0).then(|| {
+                    let word = if missing_min == 1 {
+                        "1 gap".to_owned()
+                    } else {
+                        format!("{missing_min} gaps")
+                    };
+                    ui::chip(Signal::Failed, word, palette)
+                })),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_requirements(req_link.clone(), cx)));
+
+        let req_body = (!req_collapsed).then(|| {
+            let mut body = v_flex()
+                .id(SharedString::from(format!("requirements-body-{link}")))
+                .test_support()
+                .gap(px(8.))
+                .pt(px(6.));
+            match breakdown {
+                Some(b) if !b.requirements.is_empty() => {
+                    let minimum: Vec<&RequirementItem> = b.minimum().collect();
+                    let preferred: Vec<&RequirementItem> = b.preferred().collect();
+                    if !minimum.is_empty() {
+                        body = body.child(
+                            v_flex()
+                                .gap(px(6.))
+                                .child(
+                                    ui::caps("minimum")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.faint),
+                                )
+                                .children(minimum.iter().enumerate().map(|(ix, item)| {
+                                    fit_item_row(
+                                        format!("req-min-{link}-{ix}"),
+                                        item.score,
+                                        &item.text,
+                                        item.note.as_deref(),
+                                        palette,
+                                    )
+                                })),
+                        );
+                    }
+                    if !preferred.is_empty() {
+                        body = body.child(
+                            v_flex()
+                                .gap(px(6.))
+                                .child(
+                                    ui::caps("preferred")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.faint),
+                                )
+                                .children(preferred.iter().enumerate().map(|(ix, item)| {
+                                    fit_item_row(
+                                        format!("req-pref-{link}-{ix}"),
+                                        item.score,
+                                        &item.text,
+                                        item.note.as_deref(),
+                                        palette,
+                                    )
+                                })),
+                        );
+                    }
+                }
+                Some(_) => {
+                    body = body.child(
+                        ui::serif("No requirements listed in the posting.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+                None => {
+                    body = body.child(
+                        ui::serif("Not parsed yet. Click analyze jd to score every requirement against your resume.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+            }
+            body
+        });
+
+        let work_count = breakdown.map_or(0, |b| b.work.len());
+        let work_avg = breakdown.and_then(Breakdown::average_work);
+        let work_link = link.clone();
+        let work_toggle = ui::button(
+            SharedString::from(format!("toggle-work-{link}")),
+            if work_collapsed {
+                "Expand The Work"
+            } else {
+                "Collapse The Work"
+            },
+            h_flex()
+                .gap(px(6.))
+                .child(
+                    ui::caps(if work_collapsed { "▸ the work" } else { "▾ the work" })
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
+                .children((work_count > 0).then(|| ui::boxed(work_count.to_string(), palette.faint)))
+                .children(work_avg.map(|avg| ui::chip(fit_signal(avg), format!("avg {avg}"), palette))),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_work(work_link.clone(), cx)));
+
+        let work_body = (!work_collapsed).then(|| {
+            let mut body = v_flex()
+                .id(SharedString::from(format!("work-body-{link}")))
+                .test_support()
+                .gap(px(6.))
+                .pt(px(6.));
+            match breakdown {
+                Some(b) if !b.work.is_empty() => {
+                    body = body.children(b.work.iter().enumerate().map(|(ix, item)| {
+                        fit_item_row(
+                            format!("work-item-{link}-{ix}"),
+                            item.score,
+                            &item.text,
+                            item.note.as_deref(),
+                            palette,
+                        )
+                    }));
+                }
+                Some(_) => {
+                    body = body.child(
+                        ui::serif("No responsibilities or team work listed in the posting.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+                None => {
+                    body = body.child(
+                        ui::serif("Not parsed yet. Click analyze jd to parse what you'll do and score your fit.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+            }
+            body
+        });
+
+        v_flex()
+            .gap(px(10.))
+            .pb(px(12.))
+            .mb(px(12.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(req_toggle)
+                            .child(div().flex_1())
+                            .children(analyze_action),
+                    )
+                    .children(error.map(|why| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.signal(Signal::Failed))
+                            .child(SharedString::from(why.clone()))
+                    }))
+                    .children(req_body),
+            )
+            .child(v_flex().gap(px(4.)).child(work_toggle).children(work_body))
+    }
+}
+
+fn fit_signal(score: u8) -> Signal {
+    if score >= maverick_core::score::APPLY_SCORE {
+        Signal::Done
+    } else if score >= REVIEW_SCORE {
+        Signal::Model
+    } else {
+        Signal::Failed
+    }
+}
+
+fn fit_item_row(id: String, score: u8, text: &str, note: Option<&str>, palette: &Palette) -> AnyElement {
+    let signal = fit_signal(score);
+    let badge = div()
+        .flex_none()
+        .w(px(34.))
+        .mt(px(2.))
+        .py(px(1.))
+        .rounded(px(2.))
+        .bg(palette.signal(signal).opacity(0.14))
+        .font_family(ui::MONO)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(palette.signal(signal))
+        .flex()
+        .justify_center()
+        .child(SharedString::from(score.to_string()));
+    let content = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .font_family(ui::SERIF)
+                .text_size(px(13.5))
+                .line_height(px(19.))
+                .text_color(palette.ink.opacity(0.92))
+                .child(ui::selectable(format!("{id}-text"), text)),
+        )
+        .children(note.map(|note| {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(palette.muted)
+                .child(SharedString::from(note.to_owned()))
+        }));
+    h_flex()
+        .id(SharedString::from(id))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(format!("{score}/100: {text}"))
+        .items_start()
+        .gap(px(10.))
+        .child(badge)
+        .child(content)
+        .into_any_element()
 }
 
 /// A word in the toolbar that picks a list, an order or a filter.
@@ -2334,7 +2732,6 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
                 }))
         })
     };
-    let team: Vec<String> = verdict.team.iter().cloned().collect();
     v_flex()
         .gap(px(12.))
         .pb(px(14.))
@@ -2364,7 +2761,6 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
             palette.signal(Signal::Yours),
         ))
         .children(points("advisory", "watch for", &verdict.advisory, palette.muted))
-        .children(points("team", "team", &team, palette.faint))
 }
 
 /// Where a queued posting is, and the fill report's map once there is one.
@@ -3525,5 +3921,132 @@ mod tests {
         })
         .unwrap();
         assert_eq!(shown(cx, &board).0, "Big two");
+    }
+
+    #[gpui_kit::test]
+    fn requirements_and_the_work_show_itemized_scores_and_collapse_on_click(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let link = "https://job-boards.greenhouse.io/acme/jobs/1";
+        let store = Store::open(&database).unwrap();
+        store
+            .save_breakdown(
+                link,
+                &Breakdown {
+                    requirements: vec![
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Minimum,
+                            text: "Strong Rust and SQL experience".into(),
+                            score: 90,
+                            note: Some("Matches core stack".into()),
+                        },
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Minimum,
+                            text: "5 years operating Kafka clusters".into(),
+                            score: 25,
+                            note: Some("Missing production Kafka".into()),
+                        },
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Preferred,
+                            text: "Experience with GPUI".into(),
+                            score: 80,
+                            note: None,
+                        },
+                    ],
+                    work: vec![maverick_core::score::FitItem {
+                        text: "Build reliable backend ingestion pipelines".into(),
+                        score: 85,
+                        note: Some("Direct match".into()),
+                    }],
+                },
+                "2026-12-01T12:00:00Z".parse().unwrap(),
+            )
+            .unwrap();
+        drop(store);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Ok("/x".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        let data = BoardData {
+            entries: vec![Entry {
+                link: link.into(),
+                company: "Acme".into(),
+                title: "Backend Engineer".into(),
+                score: Some(82),
+                variant: Some("Backend/Infra".into()),
+                flags: None,
+                notes: Some("Review - 82, Backend/Infra: good match.".into()),
+                sponsorship: Sponsorship::Unknown,
+                location: Some("Remote, US".into()),
+                found_at: "2026-12-01T10:00:00Z".parse().unwrap(),
+                source: "Board".into(),
+                address: link.into(),
+                apply_ready: false,
+                decision: None,
+            }],
+            applications: Vec::new(),
+            failures: HashMap::new(),
+        };
+        let (window, _board) = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .unwrap()
+        });
+
+        let req_body_id = SharedString::from(format!("requirements-body-{link}"));
+        let work_body_id = SharedString::from(format!("work-body-{link}"));
+        let req_toggle_id = SharedString::from(format!("toggle-requirements-{link}"));
+        let work_toggle_id = SharedString::from(format!("toggle-work-{link}"));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_some());
+            assert!(window.try_find(work_body_id.clone()).is_some());
+            assert_eq!(
+                window.find(SharedString::from(format!("req-min-{link}-0"))).label(),
+                Some("90/100: Strong Rust and SQL experience")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("req-min-{link}-1"))).label(),
+                Some("25/100: 5 years operating Kafka clusters")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("req-pref-{link}-0"))).label(),
+                Some("80/100: Experience with GPUI")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("work-item-{link}-0"))).label(),
+                Some("85/100: Build reliable backend ingestion pipelines")
+            );
+
+            window.click(req_toggle_id.clone(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_none());
+            assert!(window.try_find(work_body_id.clone()).is_some());
+
+            window.click(work_toggle_id.clone(), cx);
+            window.click(req_toggle_id.clone(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_some());
+            assert!(window.try_find(work_body_id.clone()).is_none());
+        })
+        .unwrap();
     }
 }

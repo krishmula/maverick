@@ -309,6 +309,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX outreach_drafts_email_unique
         ON outreach_drafts (about, recipient_email) WHERE slot = 'email';
 ",
+    "
+    ALTER TABLE outreach_checks ADD COLUMN hiring_managers TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE outreach_checks ADD COLUMN lookup_deferred INTEGER NOT NULL DEFAULT 0;
+",
+    "
+    CREATE TABLE posting_breakdowns (
+        posting_link TEXT PRIMARY KEY,
+        requirements TEXT NOT NULL,
+        work TEXT NOT NULL,
+        scored_at TEXT NOT NULL
+    ) STRICT;
+",
 ];
 
 pub struct Store {

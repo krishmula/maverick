@@ -135,9 +135,22 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     store.save_decisions(&plan.skipped).map_err(said)?;
     drop(store);
 
-    let scored = score::score_all(plan.to_score, profile, |_| {}).await;
+    let scored_with_breakdowns = score::score_all_with_breakdowns(plan.to_score, profile, |_| {}).await;
+    let scored: Vec<Posting> = scored_with_breakdowns
+        .iter()
+        .map(|(posting, _)| posting.clone())
+        .collect();
+    let now = jiff::Timestamp::now();
     Store::open(database)
-        .and_then(|mut store| store.save_decisions(&scored))
+        .and_then(|mut store| {
+            store.save_decisions(&scored)?;
+            for (posting, breakdown) in &scored_with_breakdowns {
+                if let Some(breakdown) = breakdown {
+                    store.save_breakdown(&posting.link, breakdown, now)?;
+                }
+            }
+            Ok(())
+        })
         .map_err(said)?;
 
     let written = match (&sheet, &snapshot) {

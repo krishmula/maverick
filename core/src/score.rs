@@ -4,11 +4,14 @@
 //! The model only reads the posting. The thresholds and hard rules that turn its reading
 //! into a decision are code in this file, so they are tested and cannot drift.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use jiff::Timestamp;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -18,6 +21,7 @@ use crate::description::{self, Fetched, Source};
 use crate::jobs::{Application, Posting, Sponsorship, Stage, posting_address};
 use crate::providers::{self, Job};
 use crate::rules::{SeenJobs, prefilter};
+use crate::store::{Store, StoreError, stored};
 use crate::voice::Voice;
 
 /// A score at or above this, with no blocking flag, makes a posting ready to apply to.
@@ -139,6 +143,118 @@ pub fn plan(postings: &[Posting], applications: &[Application], cap: usize) -> P
     plan
 }
 
+/// Whether a parsed requirement is required (minimum) or nice-to-have (preferred).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementKind {
+    Minimum,
+    Preferred,
+}
+
+/// One requirement parsed from the job description, scored 0..=100 against the applicant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementItem {
+    pub kind: RequirementKind,
+    pub text: String,
+    pub score: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One responsibility or team-work item parsed from the job description, scored 0..=100.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitItem {
+    pub text: String,
+    pub score: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The structured JD breakdown for one posting: Requirements (minimum & preferred) and The Work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Breakdown {
+    pub requirements: Vec<RequirementItem>,
+    pub work: Vec<FitItem>,
+}
+
+impl Breakdown {
+    pub fn is_empty(&self) -> bool {
+        self.requirements.is_empty() && self.work.is_empty()
+    }
+
+    pub fn minimum(&self) -> impl Iterator<Item = &RequirementItem> {
+        self.requirements
+            .iter()
+            .filter(|item| item.kind == RequirementKind::Minimum)
+    }
+
+    pub fn preferred(&self) -> impl Iterator<Item = &RequirementItem> {
+        self.requirements
+            .iter()
+            .filter(|item| item.kind == RequirementKind::Preferred)
+    }
+
+    /// Average 0..=100 score across all parsed requirements, if any.
+    pub fn average_requirements(&self) -> Option<u8> {
+        average_score(self.requirements.iter().map(|item| item.score))
+    }
+
+    /// Average 0..=100 score across all parsed work items, if any.
+    pub fn average_work(&self) -> Option<u8> {
+        average_score(self.work.iter().map(|item| item.score))
+    }
+
+    /// Count of minimum requirements scoring below `REVIEW_SCORE` (60).
+    pub fn missing_minimum(&self) -> usize {
+        self.minimum().filter(|item| item.score < REVIEW_SCORE).count()
+    }
+}
+
+fn average_score(scores: impl Iterator<Item = u8>) -> Option<u8> {
+    let (mut sum, mut count) = (0u32, 0u32);
+    for score in scores {
+        sum += u32::from(score.min(100));
+        count += 1;
+    }
+    (count > 0).then(|| (sum / count) as u8)
+}
+
+impl Store {
+    /// Saves the structured JD breakdown for one posting, replacing any earlier one.
+    pub fn save_breakdown(&self, posting_link: &str, breakdown: &Breakdown, at: Timestamp) -> Result<(), StoreError> {
+        let requirements = serde_json::to_string(&breakdown.requirements).expect("requirements are plain JSON");
+        let work = serde_json::to_string(&breakdown.work).expect("work items are plain JSON");
+        self.db.execute(
+            "INSERT INTO posting_breakdowns (posting_link, requirements, work, scored_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (posting_link) DO UPDATE SET
+                 requirements = excluded.requirements,
+                 work = excluded.work,
+                 scored_at = excluded.scored_at",
+            params![posting_link, requirements, work, at.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Every saved JD breakdown, keyed by `posting_link`.
+    pub fn breakdowns(&self) -> Result<HashMap<String, Breakdown>, StoreError> {
+        let mut select = self
+            .db
+            .prepare("SELECT posting_link, requirements, work FROM posting_breakdowns")?;
+        let mut out = HashMap::new();
+        for row in select.query_map([], |row| {
+            let link: String = row.get(0)?;
+            let requirements: Vec<RequirementItem> = stored(row, 1, |text| serde_json::from_str(text).ok())?;
+            let work: Vec<FitItem> = stored(row, 2, |text| serde_json::from_str(text).ok())?;
+            Ok((link, Breakdown { requirements, work }))
+        })? {
+            let (link, breakdown) = row?;
+            out.insert(link, breakdown);
+        }
+        Ok(out)
+    }
+}
+
 /// What the model read in one posting.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Reading {
@@ -152,6 +268,48 @@ pub struct Reading {
     pub primarily_frontend: bool,
     pub us_location: bool,
     pub advisory: Vec<String>,
+    #[serde(default)]
+    pub requirements: Vec<RequirementItem>,
+    #[serde(default)]
+    pub work: Vec<FitItem>,
+}
+
+impl Reading {
+    pub fn breakdown(&self) -> Breakdown {
+        Breakdown {
+            requirements: self
+                .requirements
+                .iter()
+                .map(|item| RequirementItem {
+                    kind: item.kind,
+                    text: item.text.trim().to_owned(),
+                    score: item.score.min(100),
+                    note: item
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty())
+                        .map(str::to_owned),
+                })
+                .filter(|item| !item.text.is_empty())
+                .collect(),
+            work: self
+                .work
+                .iter()
+                .map(|item| FitItem {
+                    text: item.text.trim().to_owned(),
+                    score: item.score.min(100),
+                    note: item
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty())
+                        .map(str::to_owned),
+                })
+                .filter(|item| !item.text.is_empty())
+                .collect(),
+        }
+    }
 }
 
 fn sponsorship<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Sponsorship, D::Error> {
@@ -229,35 +387,100 @@ fn flags(blocking: &[String], advisory: &[String]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(". "))
 }
 
-/// Reads and judges one posting. A failure leaves it found, with the reason in its notes,
-/// so the next run tries again.
-pub async fn score(posting: Posting, profile: &Profile) -> Posting {
-    let address = posting_address(&posting.link);
+/// Reads and judges one posting, returning both the decided posting and its parsed JD breakdown.
+pub async fn score_with_breakdown(posting: Posting, profile: &Profile) -> (Posting, Option<Breakdown>) {
+    let address = posting
+        .address
+        .clone()
+        .unwrap_or_else(|| posting_address(&posting.link));
     let description = match description::fetch(&address).await {
         Ok(Fetched::Open(description)) => description,
         Ok(Fetched::Closed) => {
-            return Posting {
-                stage: Stage::Skipped,
-                flags: Some("Blocking: posting closed".to_owned()),
-                notes: Some("Skipped - posting closed".to_owned()),
-                ..posting
-            };
+            return (
+                Posting {
+                    stage: Stage::Skipped,
+                    flags: Some("Blocking: posting closed".to_owned()),
+                    notes: Some("Skipped - posting closed".to_owned()),
+                    ..posting
+                },
+                None,
+            );
         }
-        Err(error) => return not_scored(posting, &format!("could not read the posting: {error}")),
+        Err(error) => {
+            return (
+                not_scored(posting, &format!("could not read the posting: {error}")),
+                None,
+            );
+        }
     };
-    judge(posting, &description, profile).await
+    judge_with_breakdown(posting, &description, profile).await
 }
 
-/// Judges one posting whose description is already read.
-pub async fn judge(posting: Posting, description: &description::Description, profile: &Profile) -> Posting {
+/// Reads and judges one posting. A failure leaves it found, with the reason in its notes,
+/// so the next run tries again.
+pub async fn score(posting: Posting, profile: &Profile) -> Posting {
+    score_with_breakdown(posting, profile).await.0
+}
+
+/// Judges one posting whose description is already read, returning both posting and breakdown.
+pub async fn judge_with_breakdown(
+    posting: Posting,
+    description: &description::Description,
+    profile: &Profile,
+) -> (Posting, Option<Breakdown>) {
     match read(&posting, description, profile).await {
         Ok(reading) => {
             // An address intake already knows is better than one followed from a redirect.
             let address = posting.address.clone().or_else(|| description.address.clone());
-            decided(&posting, &reading, address)
+            let breakdown = reading.breakdown();
+            let breakdown = (!breakdown.is_empty()).then_some(breakdown);
+            (decided(&posting, &reading, address), breakdown)
         }
-        Err(error) => not_scored(posting, &error),
+        Err(error) => (not_scored(posting, &error), None),
     }
+}
+
+/// Judges one posting whose description is already read.
+pub async fn judge(posting: Posting, description: &description::Description, profile: &Profile) -> Posting {
+    judge_with_breakdown(posting, description, profile).await.0
+}
+
+/// Parses and scores the full JD of one posting on demand, saving the breakdown in `database`.
+pub async fn analyze_posting(
+    database: &Path,
+    posting_link: &str,
+    company: &str,
+    title: &str,
+    address: &str,
+    location: Option<&str>,
+    profile: &Profile,
+) -> Result<Breakdown, String> {
+    let description = match description::fetch(address).await? {
+        Fetched::Open(description) => description,
+        Fetched::Closed => return Err("the posting is closed".into()),
+    };
+    let stub = Posting {
+        link: posting_link.to_owned(),
+        found_at: Timestamp::now(),
+        source: String::new(),
+        company: company.to_owned(),
+        title: title.to_owned(),
+        location: location.map(str::to_owned),
+        email_subject: None,
+        stage: Stage::Review,
+        score: None,
+        variant: None,
+        flags: None,
+        notes: None,
+        address: Some(address.to_owned()),
+        sponsorship: None,
+    };
+    let reading = read(&stub, &description, profile).await?;
+    let breakdown = reading.breakdown();
+    Store::open(database)
+        .and_then(|store| store.save_breakdown(posting_link, &breakdown, Timestamp::now()))
+        .map_err(|error| format!("the database failed: {error}"))?;
+    Ok(breakdown)
 }
 
 fn not_scored(posting: Posting, why: &str) -> Posting {
@@ -267,8 +490,12 @@ fn not_scored(posting: Posting, why: &str) -> Posting {
     }
 }
 
-/// Scores every posting, a few at a time, and calls `done` as each one finishes.
-pub async fn score_all(postings: Vec<Posting>, profile: Profile, mut done: impl FnMut(&Posting)) -> Vec<Posting> {
+/// Scores every posting, a few at a time, returning both the decided postings and their breakdowns.
+pub async fn score_all_with_breakdowns(
+    postings: Vec<Posting>,
+    profile: Profile,
+    mut done: impl FnMut(&Posting),
+) -> Vec<(Posting, Option<Breakdown>)> {
     let profile = Arc::new(profile);
     let limit = Arc::new(Semaphore::new(AT_ONCE));
     let mut running = JoinSet::new();
@@ -276,16 +503,25 @@ pub async fn score_all(postings: Vec<Posting>, profile: Profile, mut done: impl 
         let (profile, limit) = (profile.clone(), limit.clone());
         running.spawn(async move {
             let _turn = limit.acquire_owned().await.expect("the semaphore is never closed");
-            score(posting, &profile).await
+            score_with_breakdown(posting, &profile).await
         });
     }
     let mut scored = Vec::new();
     while let Some(finished) = running.join_next().await {
-        let posting = finished.expect("a scoring task does not panic");
+        let (posting, breakdown) = finished.expect("a scoring task does not panic");
         done(&posting);
-        scored.push(posting);
+        scored.push((posting, breakdown));
     }
     scored
+}
+
+/// Scores every posting, a few at a time, and calls `done` as each one finishes.
+pub async fn score_all(postings: Vec<Posting>, profile: Profile, done: impl FnMut(&Posting)) -> Vec<Posting> {
+    score_all_with_breakdowns(postings, profile, done)
+        .await
+        .into_iter()
+        .map(|(posting, _)| posting)
+        .collect()
 }
 
 pub(crate) const INSTRUCTIONS: &str = "You read one job posting and judge how well it fits one applicant. \
@@ -314,7 +550,13 @@ us_location is true when any listed location is in the United States or the job 
 and also true when the posting lists no location. \
 advisory lists short notes the applicant should know, such as relocation needed, days in the office, \
 or a preferred qualification the resume lacks, each in under ten words. \
-Leave out anything already covered by the other fields, and leave the list empty when nothing stands out.";
+Leave out anything already covered by the other fields, and leave the list empty when nothing stands out. \
+Also parse the full job description into two itemized lists, scoring each item from 0 to 100 against the applicant's resume and background \
+(90-100 direct match, 70-89 strong transferable match, 40-69 partial match, 0-39 missing or gap): \
+requirements lists every Minimum/Basic requirement (kind: minimum) and Preferred/Bonus qualification (kind: preferred) from the posting; \
+work lists every core item from 'What you'll do', 'What the team does', or key responsibilities. \
+Keep each item's text concise and faithful to the posting, and put a short note (under twelve words) saying what matches or what is missing, or null if self-evident. \
+Ground the overall score and missing-piece notes in these itemized scores.";
 
 pub(crate) fn reading_schema() -> Value {
     json!({
@@ -329,10 +571,38 @@ pub(crate) fn reading_schema() -> Value {
             "primarily_frontend": { "type": "boolean" },
             "us_location": { "type": "boolean" },
             "advisory": { "type": "array", "items": { "type": "string" } },
+            "requirements": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["minimum", "preferred"] },
+                        "text": { "type": "string" },
+                        "score": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "note": { "type": ["string", "null"] },
+                    },
+                    "required": ["kind", "text", "score", "note"],
+                    "additionalProperties": false,
+                },
+            },
+            "work": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "score": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "note": { "type": ["string", "null"] },
+                    },
+                    "required": ["text", "score", "note"],
+                    "additionalProperties": false,
+                },
+            },
         },
         "required": [
             "score", "variant", "reason", "sponsorship", "citizenship_required",
             "min_years", "primarily_frontend", "us_location", "advisory",
+            "requirements", "work",
         ],
         "additionalProperties": false,
     })
@@ -415,6 +685,8 @@ mod tests {
             primarily_frontend: false,
             us_location: true,
             advisory: vec![],
+            requirements: vec![],
+            work: vec![],
         }
     }
 
@@ -632,5 +904,68 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let missing = scratch.path().join("answers.json");
         assert!(Profile::load_optional(&missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn breakdown_parses_scores_and_round_trips_in_store() {
+        let reply = json!({
+            "score": 82,
+            "variant": "Backend/Infra",
+            "reason": "Rust and distributed systems match well.",
+            "sponsorship": "unknown",
+            "citizenship_required": false,
+            "min_years": 2,
+            "primarily_frontend": false,
+            "us_location": true,
+            "advisory": ["Kubernetes preferred"],
+            "requirements": [
+                {
+                    "kind": "minimum",
+                    "text": "2+ years of Rust or Go backend services",
+                    "score": 92,
+                    "note": "Direct match from systems projects"
+                },
+                {
+                    "kind": "minimum",
+                    "text": "Experience operating Kafka at scale",
+                    "score": 35,
+                    "note": "Missing production Kafka operations"
+                },
+                {
+                    "kind": "preferred",
+                    "text": "Kubernetes operator development",
+                    "score": 65,
+                    "note": "Basic k8s deployment experience"
+                }
+            ],
+            "work": [
+                {
+                    "text": "Design low-latency storage APIs",
+                    "score": 88,
+                    "note": "Matches prior storage service work"
+                },
+                {
+                    "text": "Own on-call reliability for ingestion pipelines",
+                    "score": 74,
+                    "note": null
+                }
+            ]
+        });
+        let reading: Reading = serde_json::from_value(reply).unwrap();
+        let breakdown = reading.breakdown();
+        assert_eq!(breakdown.minimum().count(), 2);
+        assert_eq!(breakdown.preferred().count(), 1);
+        assert_eq!(breakdown.missing_minimum(), 1);
+        assert_eq!(breakdown.average_requirements(), Some(64));
+        assert_eq!(breakdown.average_work(), Some(81));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let at: Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        store
+            .save_breakdown("https://example.com/jobs/1", &breakdown, at)
+            .unwrap();
+        let loaded = store.breakdowns().unwrap();
+        assert_eq!(loaded.get("https://example.com/jobs/1"), Some(&breakdown));
     }
 }

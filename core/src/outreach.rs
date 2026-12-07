@@ -92,13 +92,23 @@ pub struct Check {
     pub posting_link: String,
     pub verdict: Verdict,
     pub team: Option<String>,
-    /// Up to `PEOPLE_PER_POSTING` people, best first.
+    /// Hiring managers or recruiters named by the posting, matched to LinkedIn when found.
+    pub hiring_managers: Vec<Person>,
+    /// People at the company, best first (team connections, team members, general company people).
     pub people: Vec<Person>,
+    /// True when the company's People-page lookup was deferred (Chrome disconnected or cap reached)
+    /// and should be retried once lookups are available, even if local connections were found.
+    pub lookup_deferred: bool,
     pub note: Option<String>,
     pub checked_at: Timestamp,
 }
 
 impl Check {
+    /// Every person the check found: hiring managers first, then team and company people.
+    pub fn all_people(&self) -> impl Iterator<Item = &Person> {
+        self.hiring_managers.iter().chain(&self.people)
+    }
+
     /// The verdict as the tracker writes it, with the people named.
     pub fn summary(&self) -> String {
         let mut line = match (self.verdict, &self.team) {
@@ -106,8 +116,7 @@ impl Check {
             (verdict, _) => verdict.label().to_owned(),
         };
         let people: Vec<String> = self
-            .people
-            .iter()
+            .all_people()
             .map(|person| {
                 let mut said = person.name.clone();
                 if !person.title.is_empty() {
@@ -230,15 +239,18 @@ impl Store {
     /// Saves a check, replacing the posting's earlier one.
     pub fn save_check(&self, check: &Check) -> Result<(), StoreError> {
         self.db.execute(
-            "INSERT INTO outreach_checks (posting_link, verdict, team, people, note, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO outreach_checks (posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (posting_link) DO UPDATE SET verdict = excluded.verdict, team = excluded.team,
-                 people = excluded.people, note = excluded.note, checked_at = excluded.checked_at",
+                 hiring_managers = excluded.hiring_managers, people = excluded.people,
+                 lookup_deferred = excluded.lookup_deferred, note = excluded.note, checked_at = excluded.checked_at",
             params![
                 check.posting_link,
                 check.verdict.as_str(),
                 check.team,
+                people_json(&check.hiring_managers),
                 people_json(&check.people),
+                i64::from(check.lookup_deferred),
                 check.note,
                 check.checked_at.to_string(),
             ],
@@ -265,7 +277,8 @@ impl Store {
     /// Every check, newest first.
     pub fn checks(&self) -> Result<Vec<Check>, StoreError> {
         let mut select = self.db.prepare(
-            "SELECT posting_link, verdict, team, people, note, checked_at FROM outreach_checks
+            "SELECT posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at
+             FROM outreach_checks
              ORDER BY checked_at DESC",
         )?;
         select
@@ -274,9 +287,11 @@ impl Store {
                     posting_link: row.get(0)?,
                     verdict: stored(row, 1, Verdict::parse)?,
                     team: row.get(2)?,
-                    people: stored(row, 3, |text| serde_json::from_str(text).ok())?,
-                    note: row.get(4)?,
-                    checked_at: stored(row, 5, |text| text.parse().ok())?,
+                    hiring_managers: stored(row, 3, |text| serde_json::from_str(text).ok())?,
+                    people: stored(row, 4, |text| serde_json::from_str(text).ok())?,
+                    lookup_deferred: row.get::<_, i64>(5)? != 0,
+                    note: row.get(6)?,
+                    checked_at: stored(row, 7, |text| text.parse().ok())?,
                 })
             })?
             .collect()
@@ -662,12 +677,12 @@ pub fn cut_short(check: &Check) -> bool {
 pub fn to_check(postings: &[Posting], checks: &[Check]) -> Vec<Posting> {
     let settled: HashSet<&str> = checks
         .iter()
-        .filter(|check| check.verdict != Verdict::Deferred && !cut_short(check))
+        .filter(|check| check.verdict != Verdict::Deferred && !check.lookup_deferred && !cut_short(check))
         .map(|check| check.posting_link.as_str())
         .collect();
     let again: HashSet<&str> = checks
         .iter()
-        .filter(|check| cut_short(check))
+        .filter(|check| cut_short(check) || check.lookup_deferred)
         .map(|check| check.posting_link.as_str())
         .collect();
     let mut due: Vec<Posting> = postings
@@ -756,6 +771,178 @@ pub enum Lookup {
     Deferred(String),
 }
 
+/// Words too common in titles to say which team someone is on.
+const WEAK_TEAM_WORDS: &[&str] = &[
+    "enterprise",
+    "software",
+    "engineer",
+    "engineering",
+    "senior",
+    "staff",
+    "lead",
+    "early",
+    "native",
+    "technical",
+    "general",
+    "product",
+    "data",
+    "platform",
+    "systems",
+];
+
+/// Two-letter domain words that still name a specific team when matched as a whole word.
+const SHORT_TEAM_WORDS: &[&str] = &["ai", "ml", "ui", "ux", "qa", "db", "os", "vr", "ar"];
+
+fn title_has_word(title: &str, sought: &[&str], prefix: bool) -> bool {
+    let job = title.split('|').next().unwrap_or_default();
+    job.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| {
+        sought.iter().any(|sought| {
+            word == *sought
+                || word.strip_suffix('s') == Some(sought)
+                || (prefix && sought.len() > 3 && word.starts_with(sought))
+        })
+    })
+}
+
+/// True when `title` (its job headline before `|`) names a specific word from `team`.
+pub fn on_team(title: &str, team: &str) -> bool {
+    let strong: Vec<String> = meaningful_words(team)
+        .into_iter()
+        .filter(|word| !WEAK_TEAM_WORDS.contains(&word.as_str()))
+        .collect();
+    let strong_refs: Vec<&str> = strong.iter().map(String::as_str).collect();
+    if !strong_refs.is_empty() && title_has_word(title, &strong_refs, true) {
+        return true;
+    }
+    let short: Vec<String> = company_key(team)
+        .split(' ')
+        .filter(|word| SHORT_TEAM_WORDS.contains(word))
+        .map(str::to_owned)
+        .collect();
+    let short_refs: Vec<&str> = short.iter().map(String::as_str).collect();
+    !short_refs.is_empty() && title_has_word(title, &short_refs, false)
+}
+
+fn person_identity(person: &Person) -> String {
+    if let Some(url) = person
+        .profile_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        linkedin::profile_address(url)
+    } else {
+        person.name.trim().to_lowercase()
+    }
+}
+
+/// Who to reach for one posting, split into Hiring Manager and the three LinkedIn reach-out tiers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReachTiers {
+    /// Hiring manager(s) found for this posting, if any.
+    pub hiring_managers: Vec<Person>,
+    /// Tier 1: People working on this team that the user is connected with (1st degree).
+    pub team_connected: Vec<Person>,
+    /// Tier 2: People working on this team that the user is not connected with.
+    pub team_unconnected: Vec<Person>,
+    /// Tier 3: General people working at the company (connected first, then not connected).
+    pub company_general: Vec<Person>,
+}
+
+impl ReachTiers {
+    /// Every person across Hiring Manager and the three tiers, in reach-out priority order.
+    pub fn all_people(&self) -> impl Iterator<Item = &Person> {
+        self.hiring_managers
+            .iter()
+            .chain(&self.team_connected)
+            .chain(&self.team_unconnected)
+            .chain(&self.company_general)
+    }
+}
+
+/// Organizes a posting's hiring managers, LinkedIn connections at the company, and outreach check
+/// people into Hiring Manager plus the three LinkedIn reach-out tiers.
+pub fn reach_tiers(check: Option<&Check>, team: Option<&str>, company: &str, connections: &[Connection]) -> ReachTiers {
+    let team = team.map(str::trim).filter(|team| !team.is_empty());
+    let mut tiers = ReachTiers::default();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(check) = check {
+        let managers: &[Person] = if !check.hiring_managers.is_empty() {
+            &check.hiring_managers
+        } else if check.verdict == Verdict::HiringManager {
+            &check.people
+        } else {
+            &[]
+        };
+        for person in managers {
+            if seen.insert(person_identity(person)) {
+                tiers.hiring_managers.push(person.clone());
+            }
+        }
+    }
+
+    let mut candidates: Vec<Person> = Vec::new();
+    let mut candidate_index: HashMap<String, usize> = HashMap::new();
+    if !company.trim().is_empty() {
+        for connection in connections
+            .iter()
+            .filter(|connection| same_company(&connection.company, company))
+        {
+            let person = Person {
+                name: connection.name(),
+                title: connection.position.clone(),
+                profile_url: connection.profile_url.clone(),
+                degree: Some("1st".to_owned()),
+            };
+            let key = person_identity(&person);
+            if !seen.contains(&key) && !candidate_index.contains_key(&key) {
+                candidate_index.insert(key, candidates.len());
+                candidates.push(person);
+            }
+        }
+    }
+    if let Some(check) = check {
+        let skip_legacy_hm = check.hiring_managers.is_empty() && check.verdict == Verdict::HiringManager;
+        if !skip_legacy_hm {
+            for person in &check.people {
+                let key = person_identity(person);
+                if seen.contains(&key) {
+                    continue;
+                }
+                if let Some(&ix) = candidate_index.get(&key) {
+                    if candidates[ix].profile_url.is_none() && person.profile_url.is_some() {
+                        candidates[ix].profile_url = person.profile_url.clone();
+                    }
+                    if candidates[ix].title.is_empty() && !person.title.is_empty() {
+                        candidates[ix].title = person.title.clone();
+                    }
+                } else {
+                    candidate_index.insert(key, candidates.len());
+                    candidates.push(person.clone());
+                }
+            }
+        }
+    }
+
+    for person in candidates {
+        let is_connected = person.degree.as_deref() == Some("1st");
+        let is_on_team = team.is_some_and(|team| on_team(&person.title, team));
+        match (is_on_team, is_connected) {
+            (true, true) => tiers.team_connected.push(person),
+            (true, false) => tiers.team_unconnected.push(person),
+            (false, _) => tiers.company_general.push(person),
+        }
+    }
+    tiers
+        .company_general
+        .sort_by_key(|person| person.degree.as_deref() != Some("1st"));
+    tiers.team_connected.truncate(PEOPLE_PER_POSTING);
+    tiers.team_unconnected.truncate(PEOPLE_PER_POSTING);
+    tiers.company_general.truncate(PEOPLE_PER_POSTING);
+    tiers
+}
+
 /// Up to `PEOPLE_PER_POSTING` people from a company's People page: the person named, or else engineers whose title
 /// names the team, then other engineers, then recruiters. A title with no engineering or
 /// recruiting word is never picked, whatever team it names. LinkedIn ignores a search on that page,
@@ -770,48 +957,21 @@ pub fn picked(query: &str, named: &Named, people: &[Person]) -> Vec<Person> {
             .cloned()
             .collect();
     }
+    picked_company(query, people)
+}
+
+/// Up to `PEOPLE_PER_POSTING` engineers and recruiters from a company's People page, with engineers
+/// whose title matches `query` first, then other engineers, then recruiters.
+fn picked_company(query: &str, people: &[Person]) -> Vec<Person> {
     const ENGINEERS: &[&str] = &["software", "engineer", "engineering", "sde", "swe", "developer"];
     const RECRUITERS: &[&str] = &["recruiter", "recruiting", "recruitment", "talent"];
-    /// Words too common in titles to say which team someone is on.
-    const WEAK: &[&str] = &[
-        "enterprise",
-        "software",
-        "engineer",
-        "engineering",
-        "senior",
-        "staff",
-        "lead",
-        "early",
-        "native",
-        "technical",
-        "general",
-        "product",
-        "data",
-        "platform",
-        "systems",
-    ];
-    let team: Vec<String> = meaningful_words(query)
-        .into_iter()
-        .filter(|word| !WEAK.contains(&word.as_str()))
-        .collect();
-    // A role word fits only as itself or its plural, so "Engineered" is not "engineer" and "swe" is
-    // not "Sweden". A team word over three letters also fits a word it starts, so "infra" fits
-    // "infrastructure". Only the headline's first part says the job; later parts list degrees and skills.
-    let has = |person: &Person, sought: &[&str], prefix: bool| {
-        let job = person.title.split('|').next().unwrap_or_default();
-        job.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| {
-            sought.iter().any(|sought| {
-                word == *sought
-                    || word.strip_suffix('s') == Some(sought)
-                    || (prefix && sought.len() > 3 && word.starts_with(sought))
-            })
-        })
-    };
-    let team: Vec<&str> = team.iter().map(String::as_str).collect();
-    let rank = |person: &Person| match (has(person, ENGINEERS, false), has(person, &team, true)) {
+    let rank = |person: &Person| match (
+        title_has_word(&person.title, ENGINEERS, false),
+        on_team(&person.title, query),
+    ) {
         (true, true) => Some(0),
         (true, false) => Some(1),
-        (false, _) if has(person, RECRUITERS, false) => Some(2),
+        (false, _) if title_has_word(&person.title, RECRUITERS, false) => Some(2),
         (false, _) => None,
     };
     let mut ranked: Vec<(u8, &Person)> = people
@@ -827,43 +987,126 @@ pub fn picked(query: &str, named: &Named, people: &[Person]) -> Vec<Person> {
         .collect()
 }
 
-/// The verdict, from the three sources in the order the user set: the posting, the connections, the People page.
-pub fn settle(named: &Named, linked: Vec<Person>, lookup: Option<Lookup>) -> (Verdict, Vec<Person>, Option<String>) {
-    if !linked.is_empty() {
-        return (Verdict::Connection, linked, None);
-    }
-    let note = match &lookup {
+/// What `settle` decided for one posting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    pub verdict: Verdict,
+    pub hiring_managers: Vec<Person>,
+    pub people: Vec<Person>,
+    pub note: Option<String>,
+}
+
+/// The verdict, hiring managers, and tiered company people from the three sources:
+/// the posting, the connections, and the People page.
+pub fn settle(named: &Named, linked: Vec<Person>, lookup: Option<Lookup>) -> Settled {
+    let lookup_note = match &lookup {
         Some(Lookup::WrongPage(why) | Lookup::Deferred(why)) => Some(why.clone()),
         _ => None,
     };
-    if !named.people.is_empty() {
-        let people = match lookup {
-            Some(Lookup::Found(found)) if !found.is_empty() => found,
-            // Without a profile link no draft can be offered, so the note says why.
-            _ => named
-                .people
-                .iter()
-                .take(PEOPLE_PER_POSTING)
-                .map(|person| Person {
-                    name: person.name.clone(),
-                    title: person.role.clone(),
-                    profile_url: None,
-                    degree: None,
-                })
-                .collect(),
+    let raw_found = match &lookup {
+        Some(Lookup::Found(found)) => found.as_slice(),
+        _ => &[],
+    };
+
+    let mut hiring_managers = Vec::new();
+    let mut hm_keys = HashSet::new();
+    for wanted in named.people.iter().take(PEOPLE_PER_POSTING) {
+        let person = linkedin::named_in(&linked, &wanted.name)
+            .or_else(|| linkedin::named_in(raw_found, &wanted.name))
+            .unwrap_or_else(|| Person {
+                name: wanted.name.clone(),
+                title: wanted.role.clone(),
+                profile_url: None,
+                degree: None,
+            });
+        hm_keys.insert(person_identity(&person));
+        hiring_managers.push(person);
+    }
+
+    let team_query = named
+        .team
+        .as_deref()
+        .filter(|team| !team.trim().is_empty())
+        .or_else(|| (!named.function.trim().is_empty()).then_some(named.function.as_str()))
+        .unwrap_or("software engineer");
+
+    // Remove already-known hiring managers and local connections before applying the People-page
+    // limit so known contacts never crowd out unconnected teammates on the page.
+    let mut seen = hm_keys;
+    let mut people = Vec::new();
+    for person in &linked {
+        if seen.insert(person_identity(person)) {
+            people.push(person.clone());
+        }
+    }
+    let fresh_page_people: Vec<Person> = raw_found
+        .iter()
+        .filter(|person| !seen.contains(&person_identity(person)))
+        .cloned()
+        .collect();
+    for person in picked_company(team_query, &fresh_page_people) {
+        if seen.insert(person_identity(&person)) {
+            people.push(person);
+        }
+    }
+    if let Some(team) = named.team.as_deref().filter(|team| !team.trim().is_empty()) {
+        people.sort_by_key(|person| {
+            let connected = person.degree.as_deref() == Some("1st");
+            let matches_team = on_team(&person.title, team);
+            match (matches_team, connected) {
+                (true, true) => 0u8,
+                (true, false) => 1u8,
+                (false, true) => 2u8,
+                (false, false) => 3u8,
+            }
+        });
+    }
+    people.truncate(PEOPLE_PER_POSTING * 2);
+
+    let missing_hm_note = hiring_managers
+        .iter()
+        .find(|person| person.profile_url.is_none())
+        .map(|person| format!("no LinkedIn profile link found for {}", person.name));
+    let join_notes = |first: Option<String>, second: Option<String>| match (first, second) {
+        (Some(one), Some(two)) => Some(format!("{one}; {two}")),
+        (one, two) => one.or(two),
+    };
+
+    if !linked.is_empty() {
+        return Settled {
+            verdict: Verdict::Connection,
+            hiring_managers,
+            people,
+            note: join_notes(lookup_note, missing_hm_note),
         };
-        let note = if people.iter().any(|person| person.profile_url.is_none()) {
-            let missing = format!("no LinkedIn profile link found for {}", people[0].name);
-            Some(note.map_or(missing.clone(), |note| format!("{note}; {missing}")))
-        } else {
-            note
+    }
+    if !hiring_managers.is_empty() {
+        return Settled {
+            verdict: Verdict::HiringManager,
+            hiring_managers,
+            people,
+            note: join_notes(lookup_note, missing_hm_note),
         };
-        return (Verdict::HiringManager, people, note);
     }
     match lookup {
-        Some(Lookup::Found(found)) if !found.is_empty() => (Verdict::TeamMember, found, None),
-        Some(Lookup::Found(_) | Lookup::WrongPage(_)) => (Verdict::Cold, Vec::new(), note),
-        Some(Lookup::Deferred(_)) | None => (Verdict::Deferred, Vec::new(), note),
+        Some(Lookup::Found(_)) if !people.is_empty() => Settled {
+            verdict: Verdict::TeamMember,
+            hiring_managers,
+            people,
+            note: None,
+        },
+        Some(Lookup::Found(_) | Lookup::WrongPage(_)) => Settled {
+            verdict: Verdict::Cold,
+            hiring_managers,
+            people: Vec::new(),
+            note: lookup_note,
+        },
+        Some(Lookup::Deferred(_)) | None => Settled {
+            verdict: Verdict::Deferred,
+            hiring_managers,
+            people: Vec::new(),
+            note: lookup_note,
+        },
     }
 }
 
@@ -970,7 +1213,7 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             .collect();
         let again: HashSet<String> = checks
             .iter()
-            .filter(|check| cut_short(check))
+            .filter(|check| cut_short(check) || check.lookup_deferred)
             .map(|check| check.posting_link.clone())
             .collect();
         (
@@ -997,67 +1240,63 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
         };
         let linked = connections_at(&posting.company, named.team.as_deref(), &connections);
         let mut discovered_website: Option<String> = None;
-        let lookup = if linked.is_empty() {
-            Some(match lookups.as_mut() {
-                None => Lookup::Deferred("Chrome is not connected".into()),
-                Some((_, 0)) => Lookup::Deferred("the run reached its cap of People lookups".into()),
-                Some((bridge, left)) => {
-                    *left -= 1;
-                    let query = people_query(&named);
-                    let key = company_key(&posting.company);
-                    // Only a slug some page links is kept: a guess can land on another company of the same name.
-                    let (slug, linked) = match pages.get(&key) {
-                        Some(slug) => (slug.clone(), false),
-                        None => {
-                            let (found_slug, website) = found_page(&posting).await;
-                            discovered_website = website;
-                            match found_slug {
-                                Some(slug) => (slug, true),
-                                None => (company_slug(&posting.company), false),
-                            }
-                        }
-                    };
-                    match look_up(&mut reader, bridge, &posting.company, &slug).await {
-                        Ok(Lookup::Found(people)) => {
-                            if linked {
-                                Store::open(database)
-                                    .and_then(|store| {
-                                        store.save_company_page(&posting.company, &slug, Timestamp::now())
-                                    })
-                                    .map_err(said)?;
-                                pages.insert(key, slug);
-                            }
-                            Lookup::Found(picked(&query, &named, &people))
-                        }
-                        Ok(other) => other,
-                        Err(stop) => {
-                            if !matches!(stop, Stop::CapReached) {
-                                // A sign-in wall or a failure ends lookups for this run.
-                                run.stopped = Some(stop.to_string());
-                                lookups = None;
-                            }
-                            Lookup::Deferred(stop.to_string())
+        let lookup = Some(match lookups.as_mut() {
+            None => Lookup::Deferred("Chrome is not connected".into()),
+            Some((_, 0)) => Lookup::Deferred("the run reached its cap of People lookups".into()),
+            Some((bridge, left)) => {
+                *left -= 1;
+                let key = company_key(&posting.company);
+                // Only a slug some page links is kept: a guess can land on another company of the same name.
+                let (slug, linked_page) = match pages.get(&key) {
+                    Some(slug) => (slug.clone(), false),
+                    None => {
+                        let (found_slug, website) = found_page(&posting).await;
+                        discovered_website = website;
+                        match found_slug {
+                            Some(slug) => (slug, true),
+                            None => (company_slug(&posting.company), false),
                         }
                     }
+                };
+                match look_up(&mut reader, bridge, &posting.company, &slug).await {
+                    Ok(Lookup::Found(people)) => {
+                        if linked_page {
+                            Store::open(database)
+                                .and_then(|store| store.save_company_page(&posting.company, &slug, Timestamp::now()))
+                                .map_err(said)?;
+                            pages.insert(key, slug);
+                        }
+                        Lookup::Found(people)
+                    }
+                    Ok(other) => other,
+                    Err(stop) => {
+                        if !matches!(stop, Stop::CapReached) {
+                            // A sign-in wall or a failure ends lookups for this run.
+                            run.stopped = Some(stop.to_string());
+                            lookups = None;
+                        }
+                        Lookup::Deferred(stop.to_string())
+                    }
                 }
-            })
-        } else {
-            None
-        };
-        let (verdict, people, why) = settle(&named, linked, lookup);
-        // A check again that could not look anyone up keeps the people it had.
-        if again.contains(&posting.link) && !verdict.found_people() {
+            }
+        });
+        let lookup_deferred = matches!(lookup, Some(Lookup::Deferred(_)));
+        let settled = settle(&named, linked, lookup);
+        // A retry that still could not run the People lookup keeps its earlier check.
+        if again.contains(&posting.link) && (!settled.verdict.found_people() || lookup_deferred) {
             continue;
         }
-        note = match (note, why) {
+        note = match (note, settled.note) {
             (Some(one), Some(two)) => Some(format!("{one}; {two}")),
             (one, two) => one.or(two),
         };
         let check = Check {
             posting_link: posting.link.clone(),
-            verdict,
+            verdict: settled.verdict,
             team: named.team.clone(),
-            people,
+            hiring_managers: settled.hiring_managers,
+            people: settled.people,
+            lookup_deferred,
             note,
             checked_at: Timestamp::now(),
         };
@@ -1076,7 +1315,7 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             });
         }
         if let Some(text) = description_text.as_deref() {
-            for person in &check.people {
+            for person in check.all_people() {
                 if let Some(found) = email::best_email_in_text(text, &person.name, &posting.company, false) {
                     let key = email::person_key(person.profile_url.as_deref(), &person.name, &posting.company);
                     let _ = store.save_person_email(&EmailRecord {
@@ -2017,7 +2256,9 @@ pub async fn add_post(
     Ok(Added::New(kept))
 }
 
-/// Drafts a note to one person a posting's outreach check found, by their profile address.
+/// Drafts a note to one person shown on a posting's outreach section, by their profile address.
+/// Looks in the posting's outreach check (hiring managers and company people) first, then falls
+/// back to local LinkedIn connections so connected people can be drafted to even before a check runs.
 pub async fn draft_for_check(
     database: &Path,
     profile: &Profile,
@@ -2025,19 +2266,49 @@ pub async fn draft_for_check(
     person_profile: &str,
 ) -> Result<Draft, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
-    let check = Store::open(database)
-        .map_err(said)?
-        .checks()
-        .map_err(said)?
-        .into_iter()
-        .find(|check| check.posting_link == posting_link)
-        .ok_or("the posting has no outreach check yet")?;
-    let person = check
-        .people
-        .iter()
-        .find(|person| person.profile_url.as_deref() == Some(person_profile))
-        .ok_or("that person is no longer in the posting's outreach check")?;
-    draft_to(database, profile, posting_link, person, check.team.as_deref()).await
+    let target = linkedin::profile_address(person_profile);
+    let (person, team) = {
+        let store = Store::open(database).map_err(said)?;
+        let check = store
+            .checks()
+            .map_err(said)?
+            .into_iter()
+            .find(|check| check.posting_link == posting_link);
+        let team = check.as_ref().and_then(|check| check.team.clone());
+        let from_check = check.as_ref().and_then(|check| {
+            check
+                .all_people()
+                .find(|person| {
+                    person
+                        .profile_url
+                        .as_deref()
+                        .is_some_and(|url| linkedin::profile_address(url) == target)
+                })
+                .cloned()
+        });
+        let person = match from_check {
+            Some(person) => person,
+            None => store
+                .connections()
+                .map_err(said)?
+                .into_iter()
+                .find(|connection| {
+                    connection
+                        .profile_url
+                        .as_deref()
+                        .is_some_and(|url| linkedin::profile_address(url) == target)
+                })
+                .map(|connection| Person {
+                    name: connection.name(),
+                    title: connection.position,
+                    profile_url: connection.profile_url,
+                    degree: Some("1st".to_owned()),
+                })
+                .ok_or("that person is no longer in the posting's outreach list")?,
+        };
+        (person, team)
+    };
+    draft_to(database, profile, posting_link, &person, team.as_deref()).await
 }
 
 /// Drafts a note about the posting at `posting_link` to `person`, who must have a profile address.
@@ -2558,7 +2829,9 @@ mod tests {
             posting_link: link.into(),
             verdict,
             team: None,
+            hiring_managers: Vec::new(),
             people: Vec::new(),
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         }
@@ -2688,22 +2961,25 @@ mod tests {
             people: Vec::new(),
         };
         let linked = vec![person("Ada", "Engineer")];
-        assert_eq!(settle(&named, linked.clone(), None).0, Verdict::Connection);
+        assert_eq!(settle(&named, linked.clone(), None).verdict, Verdict::Connection);
 
         let found = Lookup::Found(vec![person("Bo", "Storage Engineer")]);
-        let (verdict, people, _) = settle(&named, Vec::new(), Some(found));
-        assert_eq!((verdict, people.len()), (Verdict::TeamMember, 1));
+        let settled = settle(&named, Vec::new(), Some(found));
+        assert_eq!((settled.verdict, settled.people.len()), (Verdict::TeamMember, 1));
 
-        let (verdict, people, note) = settle(&named, Vec::new(), Some(Lookup::Found(Vec::new())));
-        assert_eq!((verdict, people.len(), note), (Verdict::Cold, 0, None));
+        let settled = settle(&named, Vec::new(), Some(Lookup::Found(Vec::new())));
+        assert_eq!(
+            (settled.verdict, settled.people.len(), settled.note),
+            (Verdict::Cold, 0, None)
+        );
 
         let deferred = Lookup::Deferred("the run reached its cap of People lookups".into());
-        let (verdict, _, note) = settle(&named, Vec::new(), Some(deferred));
-        assert_eq!(verdict, Verdict::Deferred);
-        assert!(note.unwrap().contains("cap"));
+        let settled = settle(&named, Vec::new(), Some(deferred));
+        assert_eq!(settled.verdict, Verdict::Deferred);
+        assert!(settled.note.unwrap().contains("cap"));
 
         let wrong = Lookup::WrongPage("no company page at linkedin.com/company/example-co".into());
-        assert_eq!(settle(&named, Vec::new(), Some(wrong)).0, Verdict::Cold);
+        assert_eq!(settle(&named, Vec::new(), Some(wrong)).verdict, Verdict::Cold);
 
         let manager = Named {
             people: vec![NamedPerson {
@@ -2712,12 +2988,91 @@ mod tests {
             }],
             ..named
         };
-        let (verdict, people, note) = settle(&manager, Vec::new(), Some(Lookup::Found(Vec::new())));
-        assert_eq!(verdict, Verdict::HiringManager);
-        assert_eq!(people[0].title, "Engineering Manager");
-        assert_eq!(people[0].profile_url, None);
-        assert_eq!(note.as_deref(), Some("no LinkedIn profile link found for Cy Lead"));
+        let settled = settle(&manager, Vec::new(), Some(Lookup::Found(Vec::new())));
+        assert_eq!(settled.verdict, Verdict::HiringManager);
+        assert_eq!(settled.hiring_managers[0].title, "Engineering Manager");
+        assert_eq!(settled.hiring_managers[0].profile_url, None);
+        assert_eq!(
+            settled.note.as_deref(),
+            Some("no LinkedIn profile link found for Cy Lead")
+        );
         assert_eq!(people_query(&manager), "Cy Lead");
+    }
+
+    #[test]
+    fn settle_and_reach_tiers_separate_hiring_manager_and_three_linkedin_tiers() {
+        let named = Named {
+            team: Some("Payments".into()),
+            function: "backend engineering".into(),
+            people: vec![NamedPerson {
+                name: "Pat Manager".into(),
+                role: "Engineering Manager".into(),
+            }],
+        };
+        let connections = [
+            connection("Ada", "Example Co", "Senior Payments Engineer"),
+            connection("Ben", "Example Co", "Staff Infrastructure Engineer"),
+        ];
+        let linked = connections_at("Example Co", named.team.as_deref(), &connections);
+        let page_people = vec![
+            person("Pat Manager", "Engineering Manager, Payments"),
+            person("Cara", "Software Engineer, Payments"),
+            person("Dan", "Software Engineer, Search"),
+            person("Eve", "Technical Recruiter"),
+            Person {
+                name: "Ada Sample".into(),
+                title: "Senior Payments Engineer".into(),
+                profile_url: Some("https://www.linkedin.com/in/ada-sample/".into()),
+                degree: Some("1st".into()),
+            },
+        ];
+        let settled = settle(&named, linked, Some(Lookup::Found(page_people)));
+        assert_eq!(settled.verdict, Verdict::Connection);
+        assert_eq!(settled.hiring_managers.len(), 1);
+        assert_eq!(settled.hiring_managers[0].name, "Pat Manager");
+        assert!(settled.hiring_managers[0].profile_url.is_some());
+
+        let saved = Check {
+            posting_link: "https://example.com/jobs/1".into(),
+            verdict: settled.verdict,
+            team: named.team.clone(),
+            hiring_managers: settled.hiring_managers,
+            people: settled.people,
+            lookup_deferred: false,
+            note: settled.note,
+            checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
+        };
+        let tiers = reach_tiers(Some(&saved), saved.team.as_deref(), "Example Co", &connections);
+        fn names(list: &[Person]) -> Vec<&str> {
+            list.iter().map(|p| p.name.as_str()).collect()
+        }
+        assert_eq!(names(&tiers.hiring_managers), ["Pat Manager"]);
+        assert_eq!(names(&tiers.team_connected), ["Ada Sample"]);
+        assert_eq!(names(&tiers.team_unconnected), ["Cara"]);
+        assert_eq!(names(&tiers.company_general), ["Ben Sample", "Dan", "Eve"]);
+
+        let unclear = reach_tiers(Some(&saved), None, "Example Co", &connections);
+        assert_eq!(names(&unclear.hiring_managers), ["Pat Manager"]);
+        assert!(unclear.team_connected.is_empty());
+        assert!(unclear.team_unconnected.is_empty());
+        assert_eq!(
+            names(&unclear.company_general),
+            ["Ada Sample", "Ben Sample", "Cara", "Dan", "Eve"]
+        );
+
+        let legacy = Check {
+            posting_link: "https://example.com/jobs/2".into(),
+            verdict: Verdict::HiringManager,
+            team: None,
+            hiring_managers: Vec::new(),
+            people: vec![person("Pat Manager", "Engineering Manager")],
+            lookup_deferred: false,
+            note: None,
+            checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
+        };
+        let legacy_tiers = reach_tiers(Some(&legacy), None, "Example Co", &[]);
+        assert_eq!(names(&legacy_tiers.hiring_managers), ["Pat Manager"]);
+        assert!(legacy_tiers.company_general.is_empty());
     }
 
     #[test]
@@ -2795,6 +3150,8 @@ mod tests {
                 primarily_frontend: false,
                 us_location: true,
                 advisory: Vec::new(),
+                requirements: Vec::new(),
+                work: Vec::new(),
             },
         }
     }
