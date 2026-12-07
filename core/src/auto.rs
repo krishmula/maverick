@@ -472,6 +472,7 @@ mod tests {
             team: None,
             hiring_managers: Vec::new(),
             people: people.iter().map(|handle| person(handle)).collect(),
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         }

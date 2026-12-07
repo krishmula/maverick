@@ -96,6 +96,9 @@ pub struct Check {
     pub hiring_managers: Vec<Person>,
     /// People at the company, best first (team connections, team members, general company people).
     pub people: Vec<Person>,
+    /// True when the company's People-page lookup was deferred (Chrome disconnected or cap reached)
+    /// and should be retried once lookups are available, even if local connections were found.
+    pub lookup_deferred: bool,
     pub note: Option<String>,
     pub checked_at: Timestamp,
 }
@@ -236,17 +239,18 @@ impl Store {
     /// Saves a check, replacing the posting's earlier one.
     pub fn save_check(&self, check: &Check) -> Result<(), StoreError> {
         self.db.execute(
-            "INSERT INTO outreach_checks (posting_link, verdict, team, hiring_managers, people, note, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO outreach_checks (posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (posting_link) DO UPDATE SET verdict = excluded.verdict, team = excluded.team,
                  hiring_managers = excluded.hiring_managers, people = excluded.people,
-                 note = excluded.note, checked_at = excluded.checked_at",
+                 lookup_deferred = excluded.lookup_deferred, note = excluded.note, checked_at = excluded.checked_at",
             params![
                 check.posting_link,
                 check.verdict.as_str(),
                 check.team,
                 people_json(&check.hiring_managers),
                 people_json(&check.people),
+                i64::from(check.lookup_deferred),
                 check.note,
                 check.checked_at.to_string(),
             ],
@@ -273,7 +277,8 @@ impl Store {
     /// Every check, newest first.
     pub fn checks(&self) -> Result<Vec<Check>, StoreError> {
         let mut select = self.db.prepare(
-            "SELECT posting_link, verdict, team, hiring_managers, people, note, checked_at FROM outreach_checks
+            "SELECT posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at
+             FROM outreach_checks
              ORDER BY checked_at DESC",
         )?;
         select
@@ -284,8 +289,9 @@ impl Store {
                     team: row.get(2)?,
                     hiring_managers: stored(row, 3, |text| serde_json::from_str(text).ok())?,
                     people: stored(row, 4, |text| serde_json::from_str(text).ok())?,
-                    note: row.get(5)?,
-                    checked_at: stored(row, 6, |text| text.parse().ok())?,
+                    lookup_deferred: row.get::<_, i64>(5)? != 0,
+                    note: row.get(6)?,
+                    checked_at: stored(row, 7, |text| text.parse().ok())?,
                 })
             })?
             .collect()
@@ -671,12 +677,12 @@ pub fn cut_short(check: &Check) -> bool {
 pub fn to_check(postings: &[Posting], checks: &[Check]) -> Vec<Posting> {
     let settled: HashSet<&str> = checks
         .iter()
-        .filter(|check| check.verdict != Verdict::Deferred && !cut_short(check))
+        .filter(|check| check.verdict != Verdict::Deferred && !check.lookup_deferred && !cut_short(check))
         .map(|check| check.posting_link.as_str())
         .collect();
     let again: HashSet<&str> = checks
         .iter()
-        .filter(|check| cut_short(check))
+        .filter(|check| cut_short(check) || check.lookup_deferred)
         .map(|check| check.posting_link.as_str())
         .collect();
     let mut due: Vec<Posting> = postings
@@ -1023,14 +1029,24 @@ pub fn settle(named: &Named, linked: Vec<Person>, lookup: Option<Lookup>) -> Set
         .filter(|team| !team.trim().is_empty())
         .or_else(|| (!named.function.trim().is_empty()).then_some(named.function.as_str()))
         .unwrap_or("software engineer");
-    let page_people = picked_company(team_query, raw_found);
 
-    let mut people = Vec::new();
+    // Remove already-known hiring managers and local connections before applying the People-page
+    // limit so known contacts never crowd out unconnected teammates on the page.
     let mut seen = hm_keys;
-    for person in linked.iter().chain(&page_people) {
-        let key = person_identity(person);
-        if seen.insert(key) {
+    let mut people = Vec::new();
+    for person in &linked {
+        if seen.insert(person_identity(person)) {
             people.push(person.clone());
+        }
+    }
+    let fresh_page_people: Vec<Person> = raw_found
+        .iter()
+        .filter(|person| !seen.contains(&person_identity(person)))
+        .cloned()
+        .collect();
+    for person in picked_company(team_query, &fresh_page_people) {
+        if seen.insert(person_identity(&person)) {
+            people.push(person);
         }
     }
     if let Some(team) = named.team.as_deref().filter(|team| !team.trim().is_empty()) {
@@ -1197,7 +1213,7 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             .collect();
         let again: HashSet<String> = checks
             .iter()
-            .filter(|check| cut_short(check))
+            .filter(|check| cut_short(check) || check.lookup_deferred)
             .map(|check| check.posting_link.clone())
             .collect();
         (
@@ -1264,9 +1280,10 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
                 }
             }
         });
+        let lookup_deferred = matches!(lookup, Some(Lookup::Deferred(_)));
         let settled = settle(&named, linked, lookup);
-        // A check again that could not look anyone up keeps the people it had.
-        if again.contains(&posting.link) && !settled.verdict.found_people() {
+        // A retry that still could not run the People lookup keeps its earlier check.
+        if again.contains(&posting.link) && (!settled.verdict.found_people() || lookup_deferred) {
             continue;
         }
         note = match (note, settled.note) {
@@ -1279,6 +1296,7 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             team: named.team.clone(),
             hiring_managers: settled.hiring_managers,
             people: settled.people,
+            lookup_deferred,
             note,
             checked_at: Timestamp::now(),
         };
@@ -2813,6 +2831,7 @@ mod tests {
             team: None,
             hiring_managers: Vec::new(),
             people: Vec::new(),
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         }
@@ -3019,6 +3038,7 @@ mod tests {
             team: named.team.clone(),
             hiring_managers: settled.hiring_managers,
             people: settled.people,
+            lookup_deferred: false,
             note: settled.note,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         };
@@ -3046,6 +3066,7 @@ mod tests {
             team: None,
             hiring_managers: Vec::new(),
             people: vec![person("Pat Manager", "Engineering Manager")],
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         };

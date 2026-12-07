@@ -3082,6 +3082,7 @@ mod tests {
                     profile_url: Some("https://www.linkedin.com/in/bo-sample/".into()),
                     degree: Some("2nd".into()),
                 }],
+                lookup_deferred: false,
                 note: None,
                 checked_at: at,
             })
@@ -3093,6 +3094,7 @@ mod tests {
                 team: None,
                 hiring_managers: Vec::new(),
                 people: Vec::new(),
+                lookup_deferred: false,
                 note: None,
                 checked_at: at,
             })
@@ -3309,6 +3311,7 @@ mod tests {
                     person("Di Other", Some("https://www.linkedin.com/in/di-other/"), "1st"),
                     person("Ed Nolink", None, "2nd"),
                 ],
+                lookup_deferred: false,
                 note: None,
                 checked_at: "2026-11-23T17:00:00Z".parse().unwrap(),
             })
@@ -3362,6 +3365,7 @@ mod tests {
                         degree: Some("2nd".into()),
                     },
                 ],
+                lookup_deferred: false,
                 note: None,
                 checked_at: "2026-11-24T19:00:00Z".parse().unwrap(),
             })
@@ -3401,6 +3405,7 @@ mod tests {
                     profile_url: Some("https://www.linkedin.com/in/cy-person/".into()),
                     degree: Some("2nd".into()),
                 }],
+                lookup_deferred: false,
                 note: None,
                 checked_at: "2026-11-23T17:00:00Z".parse().unwrap(),
             })
@@ -4248,6 +4253,7 @@ mod tests {
                         degree: Some("3rd+".into()),
                     },
                 ],
+                lookup_deferred: false,
                 note: None,
                 checked_at: at,
             })

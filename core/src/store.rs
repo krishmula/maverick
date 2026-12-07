@@ -311,6 +311,7 @@ const MIGRATIONS: &[&str] = &[
 ",
     "
     ALTER TABLE outreach_checks ADD COLUMN hiring_managers TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE outreach_checks ADD COLUMN lookup_deferred INTEGER NOT NULL DEFAULT 0;
 ",
     "
     CREATE TABLE posting_breakdowns (
