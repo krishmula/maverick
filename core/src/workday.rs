@@ -54,14 +54,17 @@ pub async fn stored_sign_in() -> Result<Option<SignIn>, String> {
     Keychain.sign_in(SIGN_IN_SERVICE).await
 }
 
-/// Saves the user's Workday sign-in in the Keychain, replacing any earlier account.
+/// Saves the user's Workday sign-in in the Keychain, replacing any earlier account only after
+/// the new item is stored.
 pub async fn save_sign_in(email: &str, password: &Password) -> Result<(), String> {
-    if let Some(old) = stored_sign_in().await?
+    let old = stored_sign_in().await?;
+    credentials::store(SIGN_IN_SERVICE, email, password).await?;
+    if let Some(old) = old
         && old.account != email
     {
         credentials::forget(SIGN_IN_SERVICE, &old.account).await?;
     }
-    credentials::store(SIGN_IN_SERVICE, email, password).await
+    Ok(())
 }
 
 /// Removes the stored Workday sign-in from the Keychain. A missing item is not an error.

@@ -122,6 +122,7 @@ pub struct VoiceEditor {
     next_id: usize,
     dirty: bool,
     saved: bool,
+    load_failed: bool,
     problem: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -147,6 +148,7 @@ impl VoiceEditor {
             next_id: 0,
             dirty: false,
             saved: false,
+            load_failed: false,
             problem: None,
             _subscriptions: Vec::new(),
         };
@@ -157,15 +159,20 @@ impl VoiceEditor {
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
         let Some(file) = self.file.clone() else {
             return;
         };
         match Voice::load(&file) {
             Ok(voice) => {
+                self.load_failed = false;
                 self.problem = None;
                 self.populate(&voice, window, cx);
             }
             Err(error) => {
+                self.load_failed = true;
                 self.problem = Some(error);
             }
         }
@@ -279,6 +286,12 @@ impl VoiceEditor {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.load_failed {
+            self.saved = false;
+            self.problem = Some("Fix or remove the unreadable voice.json before saving.".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(file) = self.file.clone() else {
             self.problem = Some("This system has no application data directory.".to_owned());
             cx.notify();
@@ -550,5 +563,50 @@ mod tests {
         assert_eq!(saved.examples, initial.examples);
         assert_eq!(saved.answer_rules, initial.answer_rules);
         assert_eq!(saved.answers, initial.answers);
+    }
+
+    #[gpui_kit::test]
+    fn refresh_preserves_unsaved_edits_and_unreadable_file_blocks_save(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("voice.json");
+        std::fs::write(&file, "{ not valid json").unwrap();
+
+        let (window, editor) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| VoiceEditor::new(Some(file.clone()), window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.save(cx);
+                assert!(editor.load_failed);
+            });
+            // Broken file on disk must not be overwritten.
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not valid json");
+
+            // Once fixed on disk, refresh loads it, and subsequent unsaved edits survive refresh.
+            Voice {
+                rules: vec!["Original".into()],
+                ..Voice::default()
+            }
+            .save(&file)
+            .unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.refresh(window, cx);
+                assert!(!editor.load_failed);
+                editor.rules.update(cx, |input, cx| {
+                    input.set_value("Edited".to_owned(), window, cx);
+                });
+                editor.dirty = true;
+                editor.refresh(window, cx);
+                assert_eq!(editor.rules.read(cx).value().as_ref(), "Edited");
+            });
+        })
+        .unwrap();
     }
 }
