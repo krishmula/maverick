@@ -313,24 +313,25 @@ fn is_point(line: &str) -> bool {
     line.starts_with(['•', '●', '▪', '◦', '∙', '‣', '⁃', '*', '-', '–'])
 }
 
+const SECTIONS: [&str; 14] = [
+    "experience",
+    "employment",
+    "projects",
+    "skills",
+    "education",
+    "summary",
+    "certifications",
+    "awards",
+    "publications",
+    "leadership",
+    "activities",
+    "volunteering",
+    "interests",
+    "achievements",
+];
+
 /// A section's heading, such as `EXPERIENCE`, `WORK & PROJECTS` or `Technical Skills:`.
 fn is_heading(line: &str) -> bool {
-    const SECTIONS: [&str; 14] = [
-        "experience",
-        "employment",
-        "projects",
-        "skills",
-        "education",
-        "summary",
-        "certifications",
-        "awards",
-        "publications",
-        "leadership",
-        "activities",
-        "volunteering",
-        "interests",
-        "achievements",
-    ];
     let shouting = line.chars().filter(|c| c.is_alphabetic()).count() >= 3
         && line.chars().all(|c| c.is_uppercase() || matches!(c, ' ' | '&' | '/'));
     let words: Vec<String> = line
@@ -344,6 +345,46 @@ fn is_heading(line: &str) -> bool {
         && words.iter().any(|word| SECTIONS.contains(&word.as_str()))
         && words.iter().all(|word| word.chars().all(char::is_alphabetic));
     shouting || named
+}
+
+/// The skills the resume lists under its skills heading, in order, such as `Python` and `Go` from
+/// `Languages: Python, Go`. A note in parentheses, as in `PyTorch (CUDA)`, is left out.
+pub fn skills(lines: &[String]) -> Vec<String> {
+    let Some(heading) = lines
+        .iter()
+        .position(|line| is_heading(line) && line.to_lowercase().contains("skill"))
+    else {
+        return Vec::new();
+    };
+    let mut skills: Vec<String> = Vec::new();
+    // A lone uppercase word such as `SQL` is a skill, not the next section's heading.
+    let ends = |line: &&String| {
+        let lone = !line.trim().contains(char::is_whitespace);
+        is_heading(line) && !(lone && !SECTIONS.contains(&line.trim_end_matches(':').to_lowercase().as_str()))
+    };
+    for line in lines[heading + 1..].iter().take_while(|line| !ends(line)) {
+        let listed = line.split_once(':').map_or(line.as_str(), |(_, listed)| listed);
+        let mut depth = 0_u32;
+        let bare: String = listed
+            .chars()
+            .filter(|&c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => return depth == 0,
+                }
+                false
+            })
+            .collect();
+        for skill in bare.split([',', ';', '|', '•', '·']) {
+            let skill = skill.split_whitespace().collect::<Vec<_>>().join(" ");
+            let skill = skill.trim_start_matches(['-', '–', '*']).trim_end_matches('.').trim();
+            if !skill.is_empty() && !skills.iter().any(|known| known.eq_ignore_ascii_case(skill)) {
+                skills.push(skill.to_owned());
+            }
+        }
+    }
+    skills
 }
 
 /// A job's dates, such as `Jun 2026 – Present` or `08/2022 - 07/2025`.
@@ -533,6 +574,42 @@ mod tests {
             .into_iter()
             .map(|resume| (resume.name, resume.is_default))
             .collect()
+    }
+
+    #[test]
+    fn the_skills_come_from_the_skills_section_alone() {
+        let resume = [
+            "Ada Example",
+            "Skills in teamwork were not listed here",
+            "Technical Skills:",
+            "Languages: Python, C++, TypeScript",
+            "ML & Inference: PyTorch (CUDA, Triton), vLLM; python",
+            "Docker, Kubernetes,",
+            "Terraform.",
+            "EDUCATION",
+            "Coursework: Operating Systems, Compilers",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            skills(&resume),
+            [
+                "Python",
+                "C++",
+                "TypeScript",
+                "PyTorch",
+                "vLLM",
+                "Docker",
+                "Kubernetes",
+                "Terraform"
+            ]
+        );
+        assert!(skills(&resume[..2]).is_empty());
+    }
+
+    #[test]
+    fn an_uppercase_skill_does_not_end_the_skills_section() {
+        let resume = ["SKILLS", "SQL", "AWS", "Python", "EXPERIENCE", "Go"].map(str::to_owned);
+        assert_eq!(skills(&resume), ["SQL", "AWS", "Python"]);
     }
 
     #[test]
