@@ -313,24 +313,25 @@ fn is_point(line: &str) -> bool {
     line.starts_with(['•', '●', '▪', '◦', '∙', '‣', '⁃', '*', '-', '–'])
 }
 
+const SECTIONS: [&str; 14] = [
+    "experience",
+    "employment",
+    "projects",
+    "skills",
+    "education",
+    "summary",
+    "certifications",
+    "awards",
+    "publications",
+    "leadership",
+    "activities",
+    "volunteering",
+    "interests",
+    "achievements",
+];
+
 /// A section's heading, such as `EXPERIENCE`, `WORK & PROJECTS` or `Technical Skills:`.
 fn is_heading(line: &str) -> bool {
-    const SECTIONS: [&str; 14] = [
-        "experience",
-        "employment",
-        "projects",
-        "skills",
-        "education",
-        "summary",
-        "certifications",
-        "awards",
-        "publications",
-        "leadership",
-        "activities",
-        "volunteering",
-        "interests",
-        "achievements",
-    ];
     let shouting = line.chars().filter(|c| c.is_alphabetic()).count() >= 3
         && line.chars().all(|c| c.is_uppercase() || matches!(c, ' ' | '&' | '/'));
     let words: Vec<String> = line
@@ -356,7 +357,12 @@ pub fn skills(lines: &[String]) -> Vec<String> {
         return Vec::new();
     };
     let mut skills: Vec<String> = Vec::new();
-    for line in lines[heading + 1..].iter().take_while(|line| !is_heading(line)) {
+    // A lone uppercase word such as `SQL` is a skill, not the next section's heading.
+    let ends = |line: &&String| {
+        let lone = !line.trim().contains(char::is_whitespace);
+        is_heading(line) && !(lone && !SECTIONS.contains(&line.trim_end_matches(':').to_lowercase().as_str()))
+    };
+    for line in lines[heading + 1..].iter().take_while(|line| !ends(line)) {
         let listed = line.split_once(':').map_or(line.as_str(), |(_, listed)| listed);
         let mut depth = 0_u32;
         let bare: String = listed
@@ -586,9 +592,24 @@ mod tests {
         .map(str::to_owned);
         assert_eq!(
             skills(&resume),
-            ["Python", "C++", "TypeScript", "PyTorch", "vLLM", "Docker", "Kubernetes", "Terraform"]
+            [
+                "Python",
+                "C++",
+                "TypeScript",
+                "PyTorch",
+                "vLLM",
+                "Docker",
+                "Kubernetes",
+                "Terraform"
+            ]
         );
         assert!(skills(&resume[..2]).is_empty());
+    }
+
+    #[test]
+    fn an_uppercase_skill_does_not_end_the_skills_section() {
+        let resume = ["SKILLS", "SQL", "AWS", "Python", "EXPERIENCE", "Go"].map(str::to_owned);
+        assert_eq!(skills(&resume), ["SQL", "AWS", "Python"]);
     }
 
     #[test]

@@ -1859,7 +1859,9 @@ async fn search_each(page: &Page, id: &str, wanted: &[String]) -> Result<String,
         }
     }
     match added.is_empty() {
-        true => Err(Problem::Mismatch("the list spelled none of the resume's skills the way the resume does")),
+        true => Err(Problem::Mismatch(
+            "the list spelled none of the resume's skills the way the resume does",
+        )),
         false => Ok(added.join(", ")),
     }
 }
@@ -1907,6 +1909,10 @@ async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Probl
             page.press(key).await?;
         }
         settles(page, &format!("{away} === 0")).await?;
+    }
+    if page.evaluate(&away).await?.as_i64() == Some(0) {
+        page.press(Key::Enter).await?;
+        return Ok(());
     }
     // Escape closes the list and leaves the field as it was.
     page.press(Key::Escape).await?;
@@ -2241,7 +2247,10 @@ mod tests {
         assert_eq!(unqualified("Python (Programming Language)"), "python");
         assert_eq!(unqualified("C++ Programming Language"), "c++");
         assert_eq!(unqualified("Docker (Software)"), "docker");
-        assert_eq!(unqualified("Azure Kubernetes Service (AKS)"), "azure kubernetes service");
+        assert_eq!(
+            unqualified("Azure Kubernetes Service (AKS)"),
+            "azure kubernetes service"
+        );
         assert_eq!(unqualified("Python Numpy"), "python numpy");
     }
 
