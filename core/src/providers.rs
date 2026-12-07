@@ -245,22 +245,96 @@ pub async fn run_with(choice: &Choice, instructions: &str, request: String, sche
     }
 }
 
-/// Where a command line provider's command is, looking where an app started from the Dock
-/// does not, such as `~/.local/bin`.
-pub fn find_command(name: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir();
-    let mut places: Vec<PathBuf> = [".local/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin"]
-        .iter()
-        .filter_map(|dir| home.as_ref().map(|home| home.join(dir)))
-        .collect();
-    places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(path) = std::env::var_os("PATH") {
-        places.extend(std::env::split_paths(&path));
+/// Directories where a command line provider or its runtime (`node`, etc.) may live,
+/// including version-manager shims that an app started from the Dock does not inherit in `PATH`.
+fn search_dirs(home: Option<&Path>, env_path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !places.contains(&dir) {
+            places.push(dir);
+        }
+    };
+    if let Some(home) = home {
+        for relative in [
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".local/share/fnm/aliases/default/bin",
+            "Library/Application Support/fnm/aliases/default/bin",
+            "Library/pnpm",
+            ".local/share/pnpm",
+        ] {
+            push(home.join(relative));
+        }
+        for dir in nvm_node_bins(&home.join(".nvm/versions/node")) {
+            push(dir);
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        push(PathBuf::from(dir));
+    }
+    if let Some(path) = env_path {
+        for dir in std::env::split_paths(path) {
+            push(dir);
+        }
     }
     places
+}
+
+/// Every `bin` directory under `~/.nvm/versions/node`, newest Node version first.
+fn nvm_node_bins(versions_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<((u64, u64, u64), String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bin = entry.path().join("bin");
+            bin.is_dir().then(|| (semver_key(&name), name, bin))
+        })
+        .collect();
+    bins.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    bins.into_iter().map(|(_, _, bin)| bin).collect()
+}
+
+fn semver_key(name: &str) -> (u64, u64, u64) {
+    let mut parts = name.trim_start_matches('v').split('.');
+    let major = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|part| part.split('-').next()?.parse().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+/// Where a command line provider's command is, looking where an app started from the Dock
+/// does not, such as `~/.local/bin`, `nvm`, `fnm`, `volta`, `mise`, and `asdf`.
+pub fn find_command(name: &str) -> Option<PathBuf> {
+    search_dirs(dirs::home_dir().as_deref(), std::env::var_os("PATH").as_deref())
         .into_iter()
         .map(|dir| dir.join(name))
         .find(|command| command.is_file())
+}
+
+/// A `PATH` for running `command` that includes its own folder and version-manager bins,
+/// so `#!/usr/bin/env node` scripts work when Maverick is launched from the Dock.
+fn augmented_path(command: &Path) -> Option<std::ffi::OsString> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = command.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        dirs.push(parent.to_path_buf());
+    }
+    for dir in search_dirs(dirs::home_dir().as_deref(), std::env::var_os("PATH").as_deref()) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 /// Runs `command` with `arguments` in the temporary directory, feeding `input` on standard input.
@@ -269,13 +343,18 @@ async fn run_command(
     arguments: &[String],
     input: Option<&str>,
 ) -> Result<std::process::Output, String> {
-    let mut child = Command::new(command)
+    let mut process = Command::new(command);
+    process
         .args(arguments)
         .current_dir(std::env::temp_dir())
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(path) = augmented_path(command) {
+        process.env("PATH", path);
+    }
+    let mut child = process
         .spawn()
         .map_err(|error| format!("could not run {}: {error}", command.display()))?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -691,5 +770,24 @@ mod tests {
         let schema = json!({ "required": ["reply", "proposals"] });
         assert!(fits(&json!({ "reply": "", "proposals": [] }), &schema));
         assert!(!fits(&json!({ "reply": "" }), &schema));
+    }
+
+    #[test]
+    fn search_dirs_includes_version_managers_with_newest_nvm_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let old_nvm = home.join(".nvm/versions/node/v18.20.0/bin");
+        let new_nvm = home.join(".nvm/versions/node/v22.12.0/bin");
+        std::fs::create_dir_all(&old_nvm).unwrap();
+        std::fs::create_dir_all(&new_nvm).unwrap();
+
+        let dirs = search_dirs(Some(home), Some(std::ffi::OsStr::new("/usr/bin:/bin")));
+        assert!(dirs.contains(&home.join(".volta/bin")));
+        assert!(dirs.contains(&home.join(".local/share/mise/shims")));
+        assert!(dirs.contains(&home.join(".asdf/shims")));
+        assert!(dirs.contains(&home.join(".local/share/fnm/aliases/default/bin")));
+        let new_pos = dirs.iter().position(|dir| dir == &new_nvm).unwrap();
+        let old_pos = dirs.iter().position(|dir| dir == &old_nvm).unwrap();
+        assert!(new_pos < old_pos, "expected newest nvm version first");
     }
 }

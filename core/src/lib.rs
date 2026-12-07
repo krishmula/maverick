@@ -40,6 +40,7 @@ pub mod store;
 pub mod text;
 pub mod ticktick;
 pub mod tracker;
+pub mod update;
 pub mod voice;
 pub mod workday;
 pub mod xlsx;
@@ -61,6 +62,11 @@ pub fn database_path() -> Option<PathBuf> {
 /// The user's standard answers for application forms.
 pub fn answers_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("answers.json"))
+}
+
+/// The user's outreach and application voice rules and examples.
+pub fn voice_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("voice.json"))
 }
 
 /// The socket the app listens on and the relay connects to.

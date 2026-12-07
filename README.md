@@ -6,13 +6,9 @@ Maverick is a personal desktop app for macOS, written in Rust with [GPUI](https:
 
 Today it lists every open Chrome tab, updates the list as tabs change, and switches Chrome to the tab you pick.
 
-## Requirements
-
-- macOS with Xcode installed.
-- Rust 1.89 or later. The code is tested on Rust 1.100.
-- Google Chrome 116 or later.
-
 ## Install
+
+Requirements: macOS 11 or later, and Chrome 116+ (or Arc, Brave, Vivaldi, Edge, or Chromium).
 
 1. Download the `.dmg` for the latest version from [Releases](https://github.com/krishmula/maverick/releases). One build runs on Apple silicon and Intel Macs.
 2. Open it and drag **Maverick** into **Applications**. Start it from there, not from the disk image: Chrome stores the app's path when it first runs.
@@ -22,7 +18,25 @@ Today it lists every open Chrome tab, updates the list as tabs change, and switc
    xattr -dr com.apple.quarantine /Applications/Maverick.app
    ```
 
+When a newer release is available on GitHub, the top bar shows **update vX.Y.Z**. Click it to open the release page.
+
+### Command line
+
+Most setup and daily actions live in the window. For the optional CLI commands below (`maverick ...`), run the binary inside the app bundle:
+
+```sh
+/Applications/Maverick.app/Contents/MacOS/maverick <command>
+```
+
+Or link it once so `maverick` works in any terminal:
+
+```sh
+ln -sf /Applications/Maverick.app/Contents/MacOS/maverick /usr/local/bin/maverick
+```
+
 ## Run from source
+
+Building from source requires Xcode and Rust 1.89 or later (tested on Rust 1.100).
 
 ```sh
 cargo run --release -p maverick
@@ -143,7 +157,7 @@ Maverick also fills applications on Workday sites, at `*.myworkdayjobs.com` and 
 
 ### Sign in to Workday
 
-Each employer has its own Workday site with its own accounts. Maverick uses one email address and one password for all of them, and reads them from your macOS Keychain. Store them once, in Terminal:
+Each employer has its own Workday site with its own accounts. Maverick uses one email address and one password for all of them, and keeps them in your macOS Keychain. Save them in **settings > connections > workday**, or from Terminal:
 
 ```sh
 security add-generic-password -s dev.maverick.workday -a <email> -w
@@ -188,7 +202,7 @@ Check every answer before you continue. This is how far each part is verified:
 The job funnel keeps its records in a local SQLite database at `~/Library/Application Support/dev.maverick.app/maverick.db`. To copy the tracker spreadsheet into it, export the Google Sheet as `.xlsx` and run:
 
 ```sh
-cargo run --release -p maverick -- import-tracker "/path/to/tracker.xlsx"
+maverick import-tracker "/path/to/tracker.xlsx"
 ```
 
 The import reads two tabs: `Sheet1` (applications) and `Found` (postings). It leaves out the `Hiring Posts` tab, because hiring posts come from Maverick's own searches. It updates records the database already holds, so you can repeat it after the sheet changes. It lists each row it cannot read and leaves that row out.
@@ -198,7 +212,7 @@ The import reads two tabs: `Sheet1` (applications) and `Found` (postings). It le
 Code rules skip a posting from its title and location alone, and spot a posting that repeats an earlier one. To compare them with the decisions the database already holds, run:
 
 ```sh
-cargo run --release -p maverick -- check-rules
+maverick check-rules
 ```
 
 The report counts what the rules would skip and lists each posting where the rules and the stored decision disagree.
@@ -257,19 +271,27 @@ maverick mav "find me 2 hours tomorrow for take-home prep"
 
 ### First start
 
-The first time Maverick opens, a guide walks through four steps: choose a model, connect TickTick, connect Google, and connect Chrome. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** in **settings** opens it again. Each step shows the same controls as the **connections** panel of **settings**.
+The first time Maverick opens, a guide walks through five steps: choose a model, connect TickTick, connect Google, connect Chrome, and add your details. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** in **settings** opens it again. Each step shows the same controls as **settings**.
 
 ### Settings
 
-**settings** in the bar lists four panels down its left side: **connections**, **models**, **auto-apply** and **stats**. **run setup again** sits below them.
+**settings** in the bar lists seven panels down its left side: **connections**, **models**, **answers**, **voice**, **resumes**, **auto-apply** and **stats**. **run setup again** sits below them.
 
 **connections** shows everything Maverick is linked to. Setup steps show only for something that is not connected yet. Click a profile to open its pane, and click it again or **close** to shut the pane:
 
 - **Google profiles.** Before the first account, Maverick needs your Google OAuth client. Five numbered steps, each with an **open** button for its Google Cloud console page, end with **use downloaded file**, which stores the client from the file the console downloads (see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
-- **Chrome.** Whether Chrome is connected.
+- **Chrome.** Whether Chrome (or Arc, Brave, Vivaldi, Edge, or Chromium) is connected, with **show folder** to reveal the extension directory.
+- **Email finder.** Optional Apollo and Hunter API keys kept in the Keychain.
+- **Workday.** Save or forget your Workday email and password in the Keychain.
 
 **models** lists the providers that are ready and, for each job (Mav chat, form filling and scoring), the provider and model it uses. **+ add an API key** shows the providers that are not set up. See [Choose the models](#choose-the-models).
+
+**answers** edits `answers.json` (contact info, rules, facts, background, disclosures, target roles, and standing answers).
+
+**voice** edits `voice.json` (outreach message rules and examples, plus application essay rules and examples).
+
+**resumes** manages your resume files, default resume, and variant tags.
 
 **auto-apply** holds the auto-apply switch, the platforms it covers, and the companies it leaves out. It covers every company except the ones listed. Type in the search box to find a company with postings waiting, and click it to leave it out. Click a listed company to bring it back.
 
@@ -417,7 +439,7 @@ An InMail is 50 to 100 words with a subject. A connection note is at most 280 ch
 
 ### Make drafts sound like you
 
-Put your rules and messages you sent in `~/Library/Application Support/dev.maverick.app/voice.json`. Every draft is written from them. Without the file, drafts are written from your resume alone.
+Edit your rules and past messages in **settings > voice**, or directly in `~/Library/Application Support/dev.maverick.app/voice.json`. Every draft is written from them. Without the file, drafts are written from your resume alone.
 
 ```json
 {
@@ -442,7 +464,7 @@ Intake reads [Simplify's new-grad list](https://github.com/SimplifyJobs/New-Grad
 To run one pass now at any hour, run:
 
 ```sh
-cargo run --release -p maverick -- run
+maverick run
 ```
 
 Notify.careers postings still arrive only by email, so they still come in through the tracker import.
@@ -452,7 +474,7 @@ Notify.careers postings still arrive only by email, so they still come in throug
 Scoring reads the description of each posting still marked found and decides whether it is worth applying to:
 
 ```sh
-cargo run --release -p maverick -- score
+maverick score
 ```
 
 A run takes these steps, cheapest first:
