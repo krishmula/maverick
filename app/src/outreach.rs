@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use maverick_core::bridge::{Bridge, BrowserState};
 use maverick_core::email::{self, EmailRecord, EmailStatus, LookupTarget};
 use maverick_core::jobs::{HiringPost, Outreach, Posting, Stage};
-use maverick_core::linkedin::{self, Person, PosterCheck, Slot};
+use maverick_core::linkedin::{self, Connection, Person, PosterCheck, Slot};
 use maverick_core::mail;
 use maverick_core::outreach::{self, About, Added, Check, Draft, EmailDraftTarget, ScorerPeople, Verdict};
 use maverick_core::paste;
@@ -347,6 +347,8 @@ pub struct OutreachView {
     posting_meta: HashMap<String, (String, Option<String>)>,
     /// Cached email lookups for every tracked person, keyed by `email::person_key`.
     emails: HashMap<String, EmailRecord>,
+    /// The user's imported LinkedIn connections, for tiering connected teammates and company folks.
+    connections: Vec<Connection>,
     /// Person keys whose email lookup is currently running.
     email_finding: HashSet<String>,
     /// Last email lookup failure by person key, cleared on retry or success.
@@ -427,6 +429,7 @@ impl OutreachView {
             added_jobs: HashMap::new(),
             posting_meta: HashMap::new(),
             emails: HashMap::new(),
+            connections: Vec::new(),
             email_finding: HashSet::new(),
             email_errors: HashMap::new(),
             posting_email_finding: HashSet::new(),
@@ -542,6 +545,7 @@ impl OutreachView {
                 .map(|posting| (posting.link, (posting.company, posting.address)))
                 .collect();
             self.emails = store.person_emails().unwrap_or_default();
+            self.connections = store.connections().unwrap_or_default();
             self.scorer = store
                 .scorer_people()
                 .unwrap_or_default()
@@ -1216,35 +1220,28 @@ impl OutreachView {
         }));
     }
 
-    /// A posting's outreach for its card on the Jobs tab: the check, the people, and the drafts to them.
-    pub fn posting_section(&self, link: &str, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let section = v_flex()
-            .id(SharedString::from(format!("outreach-{link}")))
-            .gap(px(6.))
-            .pb(px(12.))
-            .mb(px(12.))
-            .border_b_1()
-            .border_color(palette.line)
-            .child(
-                ui::caps("outreach")
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.muted),
-            );
-        let Some(check) = self.check(link) else {
-            return section
-                .child(
-                    ui::serif("Not checked yet. Checks run every hour, apply-ready postings first.")
-                        .text_size(px(13.5))
-                        .text_color(palette.muted),
-                )
-                .into_any_element();
-        };
-        let verdict = check.verdict;
-        let signal = verdict_signal(verdict);
-        let label = match (verdict, &check.team) {
-            (Verdict::Deferred, Some(_)) => "team named, lookup deferred".to_owned(),
-            (verdict, _) => verdict.label().to_lowercase(),
-        };
+    /// A posting's outreach on the Jobs tab: Hiring Manager, Team, and three LinkedIn reach-out
+    /// tiers (connected on this team, not connected on this team, general people at the company),
+    /// plus any drafts.
+    pub fn posting_section(
+        &self,
+        link: &str,
+        verdict_team: Option<&str>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let check = self.check(link);
+        let team = check
+            .and_then(|check| check.team.as_deref())
+            .map(str::trim)
+            .filter(|team| !team.is_empty())
+            .or_else(|| verdict_team.map(str::trim).filter(|team| !team.is_empty()));
+        let (company, posting_address) = self
+            .posting_meta
+            .get(link)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), None));
+        let tiers = outreach::reach_tiers(check, team, &company, &self.connections);
         let drafts: Vec<&DraftRow> = self
             .drafts
             .iter()
@@ -1254,14 +1251,8 @@ impl OutreachView {
             .iter()
             .map(|row| self.draft_card(row, palette, cx).into_any_element())
             .collect();
-        let (company, posting_address) = self
-            .posting_meta
-            .get(link)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), None));
-        let missing_targets: Vec<LookupTarget> = check
-            .people
-            .iter()
+        let missing_targets: Vec<LookupTarget> = tiers
+            .all_people()
             .filter(|person| {
                 !self
                     .email_for(person.profile_url.as_deref(), &person.name, &company)
@@ -1295,26 +1286,225 @@ impl OutreachView {
         } else {
             None
         };
-        section
-            .child(
+
+        let status_header: AnyElement = match check {
+            Some(check) => {
+                let signal = verdict_signal(check.verdict);
+                let label = match (check.verdict, &check.team) {
+                    (Verdict::Deferred, Some(_)) => "team named, lookup deferred".to_owned(),
+                    (verdict, _) => verdict.label().to_lowercase(),
+                };
                 h_flex()
                     .id(SharedString::from(format!("check-{link}")))
                     .test_support()
                     .role(gpui_kit::Role::Label)
                     .aria_label(check.summary())
                     .gap(px(6.))
+                    .child(
+                        ui::caps("outreach")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.muted),
+                    )
                     .child(ui::chip(signal, label, palette))
-                    .children(check.team.as_ref().map(|team| ui::boxed(team, palette.faint)))
                     .child(div().flex_1())
-                    .children(bulk_email),
+                    .children(bulk_email)
+                    .into_any_element()
+            }
+            None => h_flex()
+                .gap(px(6.))
+                .child(
+                    ui::caps("outreach")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
+                .child(ui::boxed("not checked yet", palette.faint))
+                .child(div().flex_1())
+                .children(bulk_email)
+                .into_any_element(),
+        };
+
+        let hm_rows: Vec<AnyElement> = tiers
+            .hiring_managers
+            .iter()
+            .map(|person| self.person_row(link, person, &drafts, Signal::Yours, Source::Check, palette, cx))
+            .collect();
+        let hiring_manager_section = v_flex()
+            .id(SharedString::from(format!("hiring-manager-{link}")))
+            .test_support()
+            .role(gpui_kit::Role::Label)
+            .aria_label(if tiers.hiring_managers.is_empty() {
+                "Hiring manager: Unclear".to_owned()
+            } else {
+                format!(
+                    "Hiring manager: {}",
+                    tiers
+                        .hiring_managers
+                        .iter()
+                        .map(|person| person.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .gap(px(5.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                ui::caps("hiring manager")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.muted),
             )
-            .children(
-                check
-                    .people
+            .children(if hm_rows.is_empty() {
+                vec![
+                    ui::serif("Unclear")
+                        .text_size(px(13.5))
+                        .text_color(palette.muted)
+                        .into_any_element(),
+                ]
+            } else {
+                hm_rows
+            });
+
+        let team_section = v_flex()
+            .id(SharedString::from(format!("team-{link}")))
+            .test_support()
+            .role(gpui_kit::Role::Label)
+            .aria_label(format!("Team: {}", team.unwrap_or("Unclear")))
+            .gap(px(5.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                ui::caps("team")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.muted),
+            )
+            .child(match team {
+                Some(team) => div()
+                    .font_family(ui::SERIF)
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(palette.ink)
+                    .child(ui::selectable(format!("team-value-{link}"), team))
+                    .into_any_element(),
+                None => ui::serif("Unclear")
+                    .text_size(px(13.5))
+                    .text_color(palette.muted)
+                    .into_any_element(),
+            });
+
+        let tier_block =
+            |id: String, title: String, people: &[Person], signal: Signal, empty: String, cx: &mut Context<Self>| {
+                let count = people.len();
+                let rows: Vec<AnyElement> = people
                     .iter()
-                    .map(|person| self.person_row(link, person, &drafts, signal, Source::Check, palette, cx)),
+                    .map(|person| self.person_row(link, person, &drafts, signal, Source::Check, palette, cx))
+                    .collect();
+                let summary = if count == 0 {
+                    format!("{title}: {empty}")
+                } else {
+                    format!("{title} ({count})")
+                };
+                v_flex()
+                    .id(SharedString::from(id))
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(summary)
+                    .gap(px(5.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(
+                                ui::caps(title)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.muted),
+                            )
+                            .children((count > 0).then(|| ui::boxed(count.to_string(), palette.faint))),
+                    )
+                    .children(if rows.is_empty() {
+                        vec![
+                            ui::serif(empty)
+                                .text_size(px(13.))
+                                .text_color(palette.faint)
+                                .into_any_element(),
+                        ]
+                    } else {
+                        rows
+                    })
+            };
+
+        let team_connected_empty = if team.is_none() {
+            "Team is unclear.".to_owned()
+        } else {
+            "None of your connections match this team.".to_owned()
+        };
+        let team_unconnected_empty = if team.is_none() {
+            "Team is unclear.".to_owned()
+        } else if check.is_none() {
+            "Not checked yet. Checks run every hour, apply-ready postings first.".to_owned()
+        } else {
+            "No other team members found on LinkedIn.".to_owned()
+        };
+        let company_general_empty = if check.is_none() {
+            "Not checked yet. Checks run every hour, apply-ready postings first.".to_owned()
+        } else {
+            "No other people found at this company.".to_owned()
+        };
+
+        let team_people_section = v_flex()
+            .gap(px(10.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                ui::caps("people on this team")
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.ink),
             )
-            .children(check.note.as_ref().map(|note| {
+            .child(tier_block(
+                format!("tier-team-connected-{link}"),
+                "tier 1 · connected on this team".to_owned(),
+                &tiers.team_connected,
+                Signal::Done,
+                team_connected_empty,
+                cx,
+            ))
+            .child(tier_block(
+                format!("tier-team-unconnected-{link}"),
+                "tier 2 · on this team (not connected)".to_owned(),
+                &tiers.team_unconnected,
+                Signal::Model,
+                team_unconnected_empty,
+                cx,
+            ));
+
+        let general_heading = if company.trim().is_empty() {
+            "tier 3 · general people at this company".to_owned()
+        } else {
+            format!("tier 3 · general people at {}", company.to_lowercase())
+        };
+        let company_general_section = tier_block(
+            format!("tier-company-general-{link}"),
+            general_heading,
+            &tiers.company_general,
+            Signal::Model,
+            company_general_empty,
+            cx,
+        );
+
+        v_flex()
+            .id(SharedString::from(format!("outreach-{link}")))
+            .gap(px(10.))
+            .pb(px(12.))
+            .mb(px(12.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(status_header)
+            .child(hiring_manager_section)
+            .child(team_section)
+            .child(team_people_section)
+            .child(company_general_section)
+            .children(check.and_then(|check| check.note.as_ref()).map(|note| {
                 div()
                     .text_size(px(11.))
                     .text_color(palette.faint)
@@ -2885,6 +3075,7 @@ mod tests {
                 posting_link: "https://simplify.jobs/p/1".into(),
                 verdict: Verdict::TeamMember,
                 team: Some("Storage".into()),
+                hiring_managers: Vec::new(),
                 people: vec![Person {
                     name: "Bo Sample".into(),
                     title: "Storage Engineer".into(),
@@ -2900,6 +3091,7 @@ mod tests {
                 posting_link: "https://simplify.jobs/p/2".into(),
                 verdict: Verdict::Cold,
                 team: None,
+                hiring_managers: Vec::new(),
                 people: Vec::new(),
                 note: None,
                 checked_at: at,
@@ -2970,7 +3162,7 @@ mod tests {
                         let scorer = outreach.scorer_section(link, &self.scorer_note, &palette, cx);
                         scorer
                             .into_iter()
-                            .chain([outreach.posting_section(link, &palette, cx)])
+                            .chain([outreach.posting_section(link, None, &palette, cx)])
                             .collect::<Vec<_>>()
                     })
                 })
@@ -3111,6 +3303,7 @@ mod tests {
                 posting_link: "https://simplify.jobs/p/1".into(),
                 verdict: Verdict::Connection,
                 team: None,
+                hiring_managers: Vec::new(),
                 people: vec![
                     person("Bo Sample", Some("https://www.linkedin.com/in/bo-sample/"), "2nd"),
                     person("Di Other", Some("https://www.linkedin.com/in/di-other/"), "1st"),
@@ -3154,6 +3347,7 @@ mod tests {
                 posting_link: "https://simplify.jobs/p/2".into(),
                 verdict: Verdict::TeamMember,
                 team: None,
+                hiring_managers: Vec::new(),
                 people: vec![
                     Person {
                         name: "Bo Sample".into(),
@@ -3200,6 +3394,7 @@ mod tests {
                 posting_link: "https://simplify.jobs/p/2".into(),
                 verdict: Verdict::TeamMember,
                 team: None,
+                hiring_managers: Vec::new(),
                 people: vec![Person {
                     name: "Cy Person".into(),
                     title: "Software Engineer".into(),
@@ -3994,6 +4189,109 @@ mod tests {
                 window
                     .try_find(SharedString::from(format!("resave-gmail-{id}")))
                     .is_some()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn posting_section_shows_hiring_manager_team_and_three_reach_out_tiers(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let _ = seeded(&database);
+        let at: Timestamp = "2026-11-24T19:00:00Z".parse().unwrap();
+        let mut store = Store::open(&database).unwrap();
+        store
+            .replace_connections(&[
+                Connection {
+                    first_name: "Ada".into(),
+                    last_name: "Connected".into(),
+                    profile_url: Some("https://www.linkedin.com/in/ada-connected/".into()),
+                    email: None,
+                    company: "Example Co".into(),
+                    position: "Senior Storage Engineer".into(),
+                    connected_on: None,
+                },
+                Connection {
+                    first_name: "Ben".into(),
+                    last_name: "General".into(),
+                    profile_url: Some("https://www.linkedin.com/in/ben-general/".into()),
+                    email: None,
+                    company: "Example Co".into(),
+                    position: "Staff Billing Engineer".into(),
+                    connected_on: None,
+                },
+            ])
+            .unwrap();
+        store
+            .save_check(&Check {
+                posting_link: "https://simplify.jobs/p/1".into(),
+                verdict: Verdict::Connection,
+                team: Some("Storage".into()),
+                hiring_managers: vec![Person {
+                    name: "Pat Manager".into(),
+                    title: "Engineering Manager, Storage".into(),
+                    profile_url: Some("https://www.linkedin.com/in/pat-manager/".into()),
+                    degree: Some("2nd".into()),
+                }],
+                people: vec![
+                    Person {
+                        name: "Cara Unconnected".into(),
+                        title: "Software Engineer, Storage".into(),
+                        profile_url: Some("https://www.linkedin.com/in/cara-unconnected/".into()),
+                        degree: Some("2nd".into()),
+                    },
+                    Person {
+                        name: "Dan Company".into(),
+                        title: "Technical Recruiter".into(),
+                        profile_url: Some("https://www.linkedin.com/in/dan-company/".into()),
+                        degree: Some("3rd+".into()),
+                    },
+                ],
+                note: None,
+                checked_at: at,
+            })
+            .unwrap();
+        drop(store);
+
+        let runtime = runtime();
+        let (window, _) = opened(
+            cx,
+            &database,
+            &runtime,
+            &["https://simplify.jobs/p/1", "https://simplify.jobs/p/2"],
+            &[],
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hiring-manager-https://simplify.jobs/p/1").label(),
+                Some("Hiring manager: Pat Manager")
+            );
+            assert_eq!(
+                window.find("team-https://simplify.jobs/p/1").label(),
+                Some("Team: Storage")
+            );
+            assert_eq!(
+                window.find("tier-team-connected-https://simplify.jobs/p/1").label(),
+                Some("tier 1 · connected on this team (1)")
+            );
+            assert_eq!(
+                window.find("tier-team-unconnected-https://simplify.jobs/p/1").label(),
+                Some("tier 2 · on this team (not connected) (1)")
+            );
+            assert_eq!(
+                window.find("tier-company-general-https://simplify.jobs/p/1").label(),
+                Some("tier 3 · general people at example co (2)")
+            );
+
+            assert_eq!(
+                window.find("hiring-manager-https://simplify.jobs/p/2").label(),
+                Some("Hiring manager: Unclear")
+            );
+            assert_eq!(
+                window.find("team-https://simplify.jobs/p/2").label(),
+                Some("Team: Unclear")
             );
         })
         .unwrap();

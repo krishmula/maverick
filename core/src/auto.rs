@@ -223,8 +223,7 @@ pub fn to_reach(
             continue;
         }
         let people = check
-            .people
-            .iter()
+            .all_people()
             .filter_map(|person| person.profile_url.as_deref())
             .take(PEOPLE_PER_POSTING);
         let company = posting.company.trim().to_lowercase();
@@ -471,6 +470,7 @@ mod tests {
             posting_link: link.into(),
             verdict: Verdict::TeamMember,
             team: None,
+            hiring_managers: Vec::new(),
             people: people.iter().map(|handle| person(handle)).collect(),
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
