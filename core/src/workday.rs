@@ -43,11 +43,34 @@ use crate::apply::{
     quoted, settles, text_of,
 };
 use crate::bridge::BridgeError;
-use crate::credentials::{Keychain, SignIn, SignIns};
+use crate::credentials::{self, Keychain, Password, SignIn, SignIns};
 use crate::page::{Key, Locator, Page, PageError};
 
 /// The Keychain item that holds the user's one sign-in for every employer's Workday site.
 pub const SIGN_IN_SERVICE: &str = "dev.maverick.workday";
+
+/// The Workday sign-in stored in the Keychain, or `None` when none is saved.
+pub async fn stored_sign_in() -> Result<Option<SignIn>, String> {
+    Keychain.sign_in(SIGN_IN_SERVICE).await
+}
+
+/// Saves the user's Workday sign-in in the Keychain, replacing any earlier account.
+pub async fn save_sign_in(email: &str, password: &Password) -> Result<(), String> {
+    if let Some(old) = stored_sign_in().await?
+        && old.account != email
+    {
+        credentials::forget(SIGN_IN_SERVICE, &old.account).await?;
+    }
+    credentials::store(SIGN_IN_SERVICE, email, password).await
+}
+
+/// Removes the stored Workday sign-in from the Keychain. A missing item is not an error.
+pub async fn forget_sign_in() -> Result<(), String> {
+    if let Some(old) = stored_sign_in().await? {
+        credentials::forget(SIGN_IN_SERVICE, &old.account).await?;
+    }
+    Ok(())
+}
 
 const PAGE_WAIT: Duration = Duration::from_secs(30);
 /// How long a press of "Save and Continue" may show nothing before Maverick presses once more.

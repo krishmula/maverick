@@ -21,6 +21,7 @@ use maverick_core::platform::Platform;
 use maverick_core::stats::{DayStats, QuietSource};
 use maverick_core::store::Store;
 use maverick_core::ticktick::{self, Project, Settings};
+use maverick_core::workday;
 use tokio::runtime::Handle;
 
 use crate::answers::AnswersEditor;
@@ -29,6 +30,7 @@ use crate::models::Models;
 use crate::pane_widths::Pane;
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
+use crate::voice::VoiceEditor;
 
 const DETAIL_WIDTH: Pixels = px(400.);
 
@@ -45,20 +47,22 @@ pub enum Section {
 /// Which panel of Settings shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Panel {
-    /// Google, TickTick and Chrome.
+    /// Google, TickTick, Chrome, Email finder and Workday.
     Connections,
     Models,
     Answers,
+    Voice,
     Resumes,
     AutoApply,
     Stats,
 }
 
 impl Panel {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Connections,
         Self::Models,
         Self::Answers,
+        Self::Voice,
         Self::Resumes,
         Self::AutoApply,
         Self::Stats,
@@ -69,6 +73,7 @@ impl Panel {
             Self::Connections => "connections",
             Self::Models => "models",
             Self::Answers => "answers",
+            Self::Voice => "voice",
             Self::Resumes => "resumes",
             Self::AutoApply => "auto-apply",
             Self::Stats => "stats",
@@ -95,6 +100,15 @@ pub enum TickTick {
     NoToken,
     Failed(String),
     Ready(Vec<Project>),
+}
+
+/// Where the stored Workday sign-in stands.
+#[derive(Clone, Debug, PartialEq)]
+enum Workday {
+    Reading,
+    None,
+    Ready(String),
+    Failed(String),
 }
 
 /// The Google Cloud console steps that make the OAuth client Maverick signs in with, each with its page.
@@ -145,10 +159,14 @@ pub struct Connections {
     quiet: Vec<QuietSource>,
     models: Entity<Models>,
     answers: Entity<AnswersEditor>,
+    voice: Entity<VoiceEditor>,
     label: Entity<InputState>,
     token: Entity<InputState>,
     client_id: Entity<InputState>,
     client_secret: Entity<InputState>,
+    workday: Workday,
+    workday_email: Entity<InputState>,
+    workday_password: Entity<InputState>,
     /// The box that finds a company to leave out of auto-apply.
     company_search: Entity<InputState>,
     /// Optional Apollo / Hunter API key statuses and inputs for the email finder.
@@ -169,6 +187,8 @@ impl Connections {
         let token = cx.new(|cx| InputState::new(window, cx).placeholder("Paste your TickTick API token"));
         let client_id = cx.new(|cx| InputState::new(window, cx).placeholder("Client ID"));
         let client_secret = cx.new(|cx| InputState::new(window, cx).placeholder("Client secret"));
+        let workday_email = cx.new(|cx| InputState::new(window, cx).placeholder("Workday email"));
+        let workday_password = cx.new(|cx| InputState::new(window, cx).placeholder("Workday password"));
         let company_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search to leave a company out")
@@ -176,8 +196,13 @@ impl Connections {
         });
         let models = cx.new(|cx| Models::new(background.clone(), window, cx));
         let answers_file = browser.read(cx).answers_file();
+        let voice_file = answers_file
+            .as_ref()
+            .map(|path| path.with_file_name("voice.json"))
+            .or_else(maverick_core::voice_path);
         let database = browser.read(cx).database();
         let answers = cx.new(|cx| AnswersEditor::new(answers_file, database, window, cx));
+        let voice = cx.new(|cx| VoiceEditor::new(voice_file, window, cx));
         let mut _subscriptions = vec![
             cx.subscribe_in(&label, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -190,8 +215,14 @@ impl Connections {
                     this.connect_ticktick(window, cx);
                 }
             }),
+            cx.subscribe_in(&workday_password, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_workday(window, cx);
+                }
+            }),
             cx.observe(&browser, |_, _, cx| cx.notify()),
             cx.observe(&answers, |_, _, cx| cx.notify()),
+            cx.observe(&voice, |_, _, cx| cx.notify()),
             cx.subscribe(&company_search, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
         let mut email_keys = HashMap::new();
@@ -225,10 +256,14 @@ impl Connections {
             quiet: Vec::new(),
             models,
             answers,
+            voice,
             label,
             token,
             client_id,
             client_secret,
+            workday: Workday::Reading,
+            workday_email,
+            workday_password,
             company_search,
             email_statuses: HashMap::new(),
             email_keys,
@@ -344,11 +379,13 @@ impl Connections {
         self.reload_stats(cx);
         self.models.update(cx, |models, cx| models.refresh(window, cx));
         self.answers.update(cx, |answers, cx| answers.refresh(window, cx));
+        self.voice.update(cx, |voice, cx| voice.refresh(window, cx));
         for provider in EnrichmentProvider::ALL {
             let looked = self.background.spawn(email::look(provider));
             self.settle_email_provider(provider, looked, window, cx);
         }
         let client = self.background.spawn(Client::stored());
+        let workday = self.background.spawn(workday::stored_sign_in());
         let lists = self.background.spawn(async {
             match ticktick::stored_token().await? {
                 Some(token) => ticktick::projects(&token).await.map(Some),
@@ -357,6 +394,12 @@ impl Connections {
         });
         cx.spawn(async move |this, cx| {
             let stored = matches!(client.await, Ok(Ok(Some(_))));
+            let workday = match workday.await {
+                Ok(Ok(Some(sign_in))) => Workday::Ready(sign_in.account),
+                Ok(Ok(None)) => Workday::None,
+                Ok(Err(error)) => Workday::Failed(error),
+                Err(error) => Workday::Failed(error.to_string()),
+            };
             let ticktick = match lists.await {
                 Ok(Ok(Some(lists))) => TickTick::Ready(lists),
                 Ok(Ok(None)) => TickTick::NoToken,
@@ -365,6 +408,7 @@ impl Connections {
             };
             this.update(cx, |this, cx| {
                 this.client_stored = Some(stored);
+                this.workday = workday;
                 this.ticktick = ticktick;
                 cx.notify();
             })
@@ -933,6 +977,119 @@ impl Connections {
         .detach();
     }
 
+    fn save_workday(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let email = self.workday_email.read(cx).value().trim().to_owned();
+        let password = self.workday_password.read(cx).value().to_owned();
+        if email.is_empty() || password.is_empty() {
+            self.workday = Workday::Failed("Workday needs both an email and a password".to_owned());
+            cx.notify();
+            return;
+        }
+        self.workday_password
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.workday = Workday::Reading;
+        cx.notify();
+        let saved_email = email.clone();
+        let saved = self
+            .background
+            .spawn(async move { workday::save_sign_in(&email, &Password::new(password)).await });
+        cx.spawn(async move |this, cx| {
+            let workday = match saved.await {
+                Ok(Ok(())) => Workday::Ready(saved_email),
+                Ok(Err(error)) => Workday::Failed(error),
+                Err(error) => Workday::Failed(error.to_string()),
+            };
+            this.update(cx, |this, cx| {
+                this.workday = workday;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn forget_workday(&mut self, cx: &mut Context<Self>) {
+        let forgot = self.background.spawn(workday::forget_sign_in());
+        cx.spawn(async move |this, cx| {
+            let workday = match forgot.await {
+                Ok(Ok(())) => Workday::None,
+                Ok(Err(error)) => Workday::Failed(error),
+                Err(error) => Workday::Failed(error.to_string()),
+            };
+            this.update(cx, |this, cx| {
+                this.workday = workday;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn workday(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let (status, signal) = match &self.workday {
+            Workday::Reading => ("reading".to_owned(), Signal::Model),
+            Workday::None => ("not set".to_owned(), Signal::Yours),
+            Workday::Ready(email) => (format!("saved · {email}"), Signal::Done),
+            Workday::Failed(_) => ("could not save".to_owned(), Signal::Failed),
+        };
+        let mut section = v_flex()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(heading("workday-heading", "workday".to_owned(), palette.muted))
+                    .child(status_line("workday-status", &status, palette.signal(signal))),
+            )
+            .child(
+                ui::serif(
+                    "One email and password Maverick uses to sign in to employer Workday sites. Kept in the macOS Keychain.",
+                )
+                .text_color(palette.muted)
+                .max_w(px(620.)),
+            );
+        if let Workday::Failed(error) = &self.workday {
+            section = section.child(ui::serif(error.clone()).text_color(palette.signal(Signal::Failed)));
+        }
+        match &self.workday {
+            Workday::Reading => section,
+            Workday::Ready(_) => section.child(
+                h_flex().child(
+                    ui::button(
+                        "forget-workday",
+                        "Forget Workday sign-in",
+                        ui::quiet_face("forget", palette),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.forget_workday(cx))),
+                ),
+            ),
+            Workday::None | Workday::Failed(_) => section.child(
+                h_flex()
+                    .gap(px(8.))
+                    .max_w(px(620.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.workday_email).id("workday-email")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.workday_password).id("workday-password").mask_toggle()),
+                    )
+                    .child(
+                        ui::button(
+                            "save-workday",
+                            "Save Workday sign-in",
+                            ui::primary_face("save", Some("enter"), palette),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.save_workday(window, cx))),
+                    ),
+            ),
+        }
+    }
+
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         change(&mut self.settings);
         if let Some(file) = ticktick::settings_path()
@@ -1020,7 +1177,10 @@ impl Render for Connections {
                     }
                     page = page.child(self.section(part, &palette, cx));
                 }
-                page.child(rule(&palette)).child(self.email_finder(&palette, cx))
+                page.child(rule(&palette))
+                    .child(self.email_finder(&palette, cx))
+                    .child(rule(&palette))
+                    .child(self.workday(&palette, cx))
             }
             Panel::Models => content("models-page")
                 .child(status)
@@ -1028,6 +1188,7 @@ impl Render for Connections {
             Panel::Answers => content("answers-page")
                 .child(status)
                 .child(self.section(Section::Answers, &palette, cx)),
+            Panel::Voice => content("voice-page").child(status).child(self.voice.clone()),
             Panel::Resumes => content("resumes-page")
                 .child(status)
                 .child(Library::shared(self.browser.read(cx).database(), cx)),

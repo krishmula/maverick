@@ -78,6 +78,8 @@ pub struct MainView {
     band: Band,
     /// What the last funnel pass did, for the bar.
     funnel_status: Option<String>,
+    /// A newer GitHub release when one is available.
+    update: Option<maverick_core::update::Release>,
     pending_funnel: Option<Funnel>,
     background_started: bool,
     _funnel: Option<Task<()>>,
@@ -186,6 +188,7 @@ impl MainView {
             followed_up: 0,
             band: Band::new(cells),
             funnel_status: None,
+            update: None,
             pending_funnel: None,
             background_started: false,
             _funnel: None,
@@ -367,6 +370,18 @@ impl MainView {
                             .truncate()
                             .child(status)
                     }))
+                    .children(self.update.clone().map(|release| {
+                        let url = release.url.clone();
+                        let label = format!("update v{}", release.version);
+                        ui::button(
+                            "update-available",
+                            format!("Download Maverick v{}", release.version),
+                            ui::caps(label).text_color(palette.signal(Signal::Done)),
+                        )
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
+                        })
+                    }))
                     .child(self.link(palette, cx))
                     .child(sep())
                     .child(tab(
@@ -382,10 +397,26 @@ impl MainView {
 
     /// Starts the funnel and outreach schedules, or holds them until first-run Setup finishes.
     pub fn start_background(&mut self, funnel: Option<Funnel>, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_for_update(cx);
         self.pending_funnel = funnel;
         if self.showing != Showing::Setup {
             self.start_pending_background(window, cx);
         }
+    }
+
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        let background = self.browser.read(cx).background();
+        let checked = background.spawn(maverick_core::update::check(env!("CARGO_PKG_VERSION")));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(release)) = checked.await {
+                this.update(cx, |this, cx| {
+                    this.update = Some(release);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn start_pending_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {

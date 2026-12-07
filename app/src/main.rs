@@ -20,6 +20,7 @@ mod setup;
 mod tabs;
 mod ui;
 mod verdict;
+mod voice;
 
 use std::error::Error;
 use std::io;
