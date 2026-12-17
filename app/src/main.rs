@@ -1,4 +1,5 @@
 mod activity;
+mod answers;
 mod band;
 mod board;
 mod browser;
@@ -13,12 +14,14 @@ mod outreach;
 mod pane_widths;
 mod queue;
 mod report;
+mod resumes;
 mod schedule;
 mod setup;
 mod tabs;
 mod telegram;
 mod ui;
 mod verdict;
+mod voice;
 
 use std::error::Error;
 use std::io;
@@ -76,6 +79,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("ticktick") => return cli::ticktick(&arguments.collect::<Vec<_>>()),
         Some("models") => return cli::models(&arguments.collect::<Vec<_>>()),
         Some("linkedin") => return cli::linkedin(&arguments.collect::<Vec<_>>()),
+        Some("email") => return cli::email(&arguments.collect::<Vec<_>>()),
         Some("mav") => return cli::mav(&arguments.collect::<Vec<_>>().join(" ")),
         Some("score") => {
             let mut limit = maverick_core::score::RUN_CAP;
@@ -190,11 +194,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut view = MainView::new(browser, lists, icon_file, !setup::done(), window, cx);
-                    if let Some(funnel) = funnel {
-                        view.run_funnel(funnel, window, cx);
-                        view.run_outreach(window, cx);
-                        view.run_telegram(window, cx);
-                    }
+                    view.start_background(funnel, window, cx);
                     view
                 })
             })

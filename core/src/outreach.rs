@@ -17,13 +17,16 @@ use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
 use crate::description::{self, Fetched};
+use crate::email::{self, CompanyDomain, EmailRecord, EmailSource, EmailStatus};
 use crate::jobs::{Application, HiringPost, Outreach, Posting, Stage, posting_address, stored_enum};
 use crate::linkedin::{
     self, Connection, First, INMAIL_BODY_LIMIT, INMAIL_SUBJECT_LIMIT, InMailCost, NOTE_LIMIT, Person, Post,
     PosterCheck, Reader, Slot, Stop, Typed, company_key, company_slug, people_address, people_page,
     post_search_address, posts_page, same_company,
 };
+use crate::mail::{self, EmailDraft, SavedDraft};
 use crate::providers::{self, Job};
+use crate::resumes;
 use crate::score::{self, APPLY_READY, Decision, Profile, Reading};
 use crate::store::{Store, StoreError, stored};
 
@@ -48,6 +51,12 @@ pub const SEARCHES: &[&str] = &[
     "\"hiring for\" backend engineer",
     "\"hiring\" ML infrastructure engineer",
     "\"hiring\" \"software engineer\" \"new grad\"",
+    // Searches the tracker's earlier agent ran that turned up posts the ones above missed.
+    "\"hiring for\" software engineer backend infrastructure",
+    "\"looking for\" ML infrastructure engineer agentic AI",
+    "\"hiring for\" new grad software engineer",
+    "\"hiring\" agentic AI software engineer",
+    "\"hiring\" new grad software engineer 2027",
 ];
 
 stored_enum! {
@@ -83,13 +92,23 @@ pub struct Check {
     pub posting_link: String,
     pub verdict: Verdict,
     pub team: Option<String>,
-    /// Up to `PEOPLE_PER_POSTING` people, best first.
+    /// Hiring managers or recruiters named by the posting, matched to LinkedIn when found.
+    pub hiring_managers: Vec<Person>,
+    /// People at the company, best first (team connections, team members, general company people).
     pub people: Vec<Person>,
+    /// True when the company's People-page lookup was deferred (Chrome disconnected or cap reached)
+    /// and should be retried once lookups are available, even if local connections were found.
+    pub lookup_deferred: bool,
     pub note: Option<String>,
     pub checked_at: Timestamp,
 }
 
 impl Check {
+    /// Every person the check found: hiring managers first, then team and company people.
+    pub fn all_people(&self) -> impl Iterator<Item = &Person> {
+        self.hiring_managers.iter().chain(&self.people)
+    }
+
     /// The verdict as the tracker writes it, with the people named.
     pub fn summary(&self) -> String {
         let mut line = match (self.verdict, &self.team) {
@@ -97,8 +116,7 @@ impl Check {
             (verdict, _) => verdict.label().to_owned(),
         };
         let people: Vec<String> = self
-            .people
-            .iter()
+            .all_people()
             .map(|person| {
                 let mut said = person.name.clone();
                 if !person.title.is_empty() {
@@ -118,7 +136,7 @@ impl Check {
 }
 
 /// What a draft is about.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum About {
     /// A posting the user applies to, by its link.
     Posting(String),
@@ -141,7 +159,7 @@ impl About {
     }
 }
 
-/// A note or message for one person, written for the user to approve.
+/// A note, message, InMail, or email for one person, written for the user to approve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     /// 0 until the store saves it.
@@ -151,13 +169,19 @@ pub struct Draft {
     pub headline: String,
     pub profile_url: String,
     pub slot: Slot,
-    /// The InMail subject; `None` for a note or a message.
+    /// The InMail or email subject; `None` for a note or a message.
     pub subject: Option<String>,
-    /// The note, the message, or the InMail body.
+    /// The note, the message, the InMail body, or the email body.
     pub text: String,
     pub status: Outreach,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// The recipient email address for `Slot::Email` drafts.
+    pub recipient_email: Option<String>,
+    /// The Gmail draft id once Maverick saves an email draft into Gmail.
+    pub gmail_draft_id: Option<String>,
+    /// The connected Google account holding `gmail_draft_id`.
+    pub gmail_account: Option<String>,
 }
 
 fn people_json(people: &[Person]) -> String {
@@ -188,6 +212,7 @@ impl Store {
             }
         }
         write.commit()?;
+        let _ = self.sync_local_emails(Timestamp::now());
         Ok(connections.len())
     }
 
@@ -214,15 +239,18 @@ impl Store {
     /// Saves a check, replacing the posting's earlier one.
     pub fn save_check(&self, check: &Check) -> Result<(), StoreError> {
         self.db.execute(
-            "INSERT INTO outreach_checks (posting_link, verdict, team, people, note, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO outreach_checks (posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (posting_link) DO UPDATE SET verdict = excluded.verdict, team = excluded.team,
-                 people = excluded.people, note = excluded.note, checked_at = excluded.checked_at",
+                 hiring_managers = excluded.hiring_managers, people = excluded.people,
+                 lookup_deferred = excluded.lookup_deferred, note = excluded.note, checked_at = excluded.checked_at",
             params![
                 check.posting_link,
                 check.verdict.as_str(),
                 check.team,
+                people_json(&check.hiring_managers),
                 people_json(&check.people),
+                i64::from(check.lookup_deferred),
                 check.note,
                 check.checked_at.to_string(),
             ],
@@ -249,7 +277,8 @@ impl Store {
     /// Every check, newest first.
     pub fn checks(&self) -> Result<Vec<Check>, StoreError> {
         let mut select = self.db.prepare(
-            "SELECT posting_link, verdict, team, people, note, checked_at FROM outreach_checks
+            "SELECT posting_link, verdict, team, hiring_managers, people, lookup_deferred, note, checked_at
+             FROM outreach_checks
              ORDER BY checked_at DESC",
         )?;
         select
@@ -258,9 +287,11 @@ impl Store {
                     posting_link: row.get(0)?,
                     verdict: stored(row, 1, Verdict::parse)?,
                     team: row.get(2)?,
-                    people: stored(row, 3, |text| serde_json::from_str(text).ok())?,
-                    note: row.get(4)?,
-                    checked_at: stored(row, 5, |text| text.parse().ok())?,
+                    hiring_managers: stored(row, 3, |text| serde_json::from_str(text).ok())?,
+                    people: stored(row, 4, |text| serde_json::from_str(text).ok())?,
+                    lookup_deferred: row.get::<_, i64>(5)? != 0,
+                    note: row.get(6)?,
+                    checked_at: stored(row, 7, |text| text.parse().ok())?,
                 })
             })?
             .collect()
@@ -319,13 +350,13 @@ impl Store {
         Ok(())
     }
 
-    /// Saves a new draft and gives its id. `None` when the person already has a draft about the same thing.
+    /// Saves a new draft and gives its id. `None` when the person already has a draft on that channel about the same thing.
     pub fn add_draft(&self, draft: &Draft) -> Result<Option<i64>, StoreError> {
         let added = self.db.execute(
-            "INSERT INTO outreach_drafts
-                 (about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT (about, profile_url) DO NOTHING",
+            "INSERT OR IGNORE INTO outreach_drafts
+                 (about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at,
+                  subject, recipient_email, gmail_draft_id, gmail_account)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 draft.about.kind(),
                 draft.about.link(),
@@ -338,6 +369,9 @@ impl Store {
                 draft.created_at.to_string(),
                 draft.updated_at.to_string(),
                 draft.subject,
+                draft.recipient_email,
+                draft.gmail_draft_id,
+                draft.gmail_account,
             ],
         )?;
         Ok((added == 1).then(|| self.db.last_insert_rowid()))
@@ -347,7 +381,7 @@ impl Store {
     pub fn drafts(&self) -> Result<Vec<Draft>, StoreError> {
         let mut select = self.db.prepare(
             "SELECT id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at,
-                 subject
+                 subject, recipient_email, gmail_draft_id, gmail_account
              FROM outreach_drafts ORDER BY created_at DESC, id DESC",
         )?;
         select
@@ -369,9 +403,44 @@ impl Store {
                     status: stored(row, 8, Outreach::parse)?,
                     created_at: stored(row, 9, |text| text.parse().ok())?,
                     updated_at: stored(row, 10, |text| text.parse().ok())?,
+                    recipient_email: row.get(12)?,
+                    gmail_draft_id: row.get(13)?,
+                    gmail_account: row.get(14)?,
                 })
             })?
             .collect()
+    }
+
+    /// Records the Gmail draft created for an email draft and marks it waiting on the user's Send click.
+    pub fn save_gmail_draft(
+        &mut self,
+        id: i64,
+        gmail_draft_id: &str,
+        gmail_account: &str,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        let write = self.db.transaction()?;
+        write.execute(
+            "UPDATE outreach_drafts
+             SET status = 'typed', gmail_draft_id = ?2, gmail_account = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, gmail_draft_id, gmail_account, at.to_string()],
+        )?;
+        let post: Option<String> = write
+            .query_row(
+                "SELECT about FROM outreach_drafts WHERE id = ?1 AND about_kind = 'post'",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(post) = post {
+            write.execute(
+                "UPDATE hiring_posts SET outreach = 'typed'
+                 WHERE post_link = ?1 AND outreach NOT IN ('sent', 'replied')",
+                [post],
+            )?;
+        }
+        write.commit()
     }
 
     pub fn draft(&self, id: i64) -> Result<Option<Draft>, StoreError> {
@@ -443,11 +512,11 @@ impl Store {
     /// Keeps what a hiring post's page showed, so a draft can be written without loading it again.
     pub fn save_post_reading(&self, post_link: &str, post: &Post, at: Timestamp) -> Result<(), StoreError> {
         self.db.execute(
-            "INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at, links)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (post_link) DO UPDATE SET poster = excluded.poster, poster_url = excluded.poster_url,
                  headline = excluded.headline, degree = excluded.degree, text = excluded.text,
-                 read_at = excluded.read_at",
+                 read_at = excluded.read_at, links = excluded.links",
             params![
                 post_link,
                 post.poster,
@@ -456,6 +525,7 @@ impl Store {
                 post.degree,
                 post.text,
                 at.to_string(),
+                serde_json::to_string(&post.links).expect("links always serialize"),
             ],
         )?;
         Ok(())
@@ -463,23 +533,43 @@ impl Store {
 
     /// What the hiring post's page showed when Maverick last read it.
     pub fn post_reading(&self, post_link: &str) -> Result<Option<Post>, StoreError> {
-        self.db
-            .query_row(
-                "SELECT poster, poster_url, headline, degree, text FROM post_readings WHERE post_link = ?1",
-                [post_link],
-                |row| {
-                    let text: String = row.get(4)?;
-                    Ok(Post {
-                        poster: row.get(0)?,
-                        poster_url: row.get(1)?,
-                        headline: row.get(2)?,
-                        degree: row.get(3)?,
+        Ok(self.post_readings_where(Some(post_link))?.into_values().next())
+    }
+
+    /// What each hiring post's page showed when Maverick last read it, by post link.
+    pub fn post_readings(&self) -> Result<HashMap<String, Post>, StoreError> {
+        self.post_readings_where(None)
+    }
+
+    fn post_readings_where(&self, post_link: Option<&str>) -> Result<HashMap<String, Post>, StoreError> {
+        let mut select = self.db.prepare(
+            "SELECT post_link, poster, poster_url, headline, degree, text, links FROM post_readings
+             WHERE ?1 IS NULL OR post_link = ?1",
+        )?;
+        select
+            .query_map([post_link], |row| {
+                let text: String = row.get(5)?;
+                let links: Vec<String> = stored(row, 6, |links| serde_json::from_str(links).ok())?;
+                // A post read before links were kept still has the addresses written in its text.
+                let links = if links.is_empty() {
+                    linkedin::links_in_text(&text)
+                } else {
+                    links
+                };
+                Ok((
+                    row.get(0)?,
+                    Post {
+                        poster: row.get(1)?,
+                        poster_url: row.get(2)?,
+                        headline: row.get(3)?,
+                        degree: row.get(4)?,
                         complete: !text.ends_with('…'),
                         text,
-                    })
-                },
-            )
-            .optional()
+                        links,
+                    },
+                ))
+            })?
+            .collect()
     }
 
     /// Keeps the people the model read in a posting's scorer note, with the note it read.
@@ -587,12 +677,12 @@ pub fn cut_short(check: &Check) -> bool {
 pub fn to_check(postings: &[Posting], checks: &[Check]) -> Vec<Posting> {
     let settled: HashSet<&str> = checks
         .iter()
-        .filter(|check| check.verdict != Verdict::Deferred && !cut_short(check))
+        .filter(|check| check.verdict != Verdict::Deferred && !check.lookup_deferred && !cut_short(check))
         .map(|check| check.posting_link.as_str())
         .collect();
     let again: HashSet<&str> = checks
         .iter()
-        .filter(|check| cut_short(check))
+        .filter(|check| cut_short(check) || check.lookup_deferred)
         .map(|check| check.posting_link.as_str())
         .collect();
     let mut due: Vec<Posting> = postings
@@ -681,6 +771,178 @@ pub enum Lookup {
     Deferred(String),
 }
 
+/// Words too common in titles to say which team someone is on.
+const WEAK_TEAM_WORDS: &[&str] = &[
+    "enterprise",
+    "software",
+    "engineer",
+    "engineering",
+    "senior",
+    "staff",
+    "lead",
+    "early",
+    "native",
+    "technical",
+    "general",
+    "product",
+    "data",
+    "platform",
+    "systems",
+];
+
+/// Two-letter domain words that still name a specific team when matched as a whole word.
+const SHORT_TEAM_WORDS: &[&str] = &["ai", "ml", "ui", "ux", "qa", "db", "os", "vr", "ar"];
+
+fn title_has_word(title: &str, sought: &[&str], prefix: bool) -> bool {
+    let job = title.split('|').next().unwrap_or_default();
+    job.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| {
+        sought.iter().any(|sought| {
+            word == *sought
+                || word.strip_suffix('s') == Some(sought)
+                || (prefix && sought.len() > 3 && word.starts_with(sought))
+        })
+    })
+}
+
+/// True when `title` (its job headline before `|`) names a specific word from `team`.
+pub fn on_team(title: &str, team: &str) -> bool {
+    let strong: Vec<String> = meaningful_words(team)
+        .into_iter()
+        .filter(|word| !WEAK_TEAM_WORDS.contains(&word.as_str()))
+        .collect();
+    let strong_refs: Vec<&str> = strong.iter().map(String::as_str).collect();
+    if !strong_refs.is_empty() && title_has_word(title, &strong_refs, true) {
+        return true;
+    }
+    let short: Vec<String> = company_key(team)
+        .split(' ')
+        .filter(|word| SHORT_TEAM_WORDS.contains(word))
+        .map(str::to_owned)
+        .collect();
+    let short_refs: Vec<&str> = short.iter().map(String::as_str).collect();
+    !short_refs.is_empty() && title_has_word(title, &short_refs, false)
+}
+
+fn person_identity(person: &Person) -> String {
+    if let Some(url) = person
+        .profile_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        linkedin::profile_address(url)
+    } else {
+        person.name.trim().to_lowercase()
+    }
+}
+
+/// Who to reach for one posting, split into Hiring Manager and the three LinkedIn reach-out tiers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReachTiers {
+    /// Hiring manager(s) found for this posting, if any.
+    pub hiring_managers: Vec<Person>,
+    /// Tier 1: People working on this team that the user is connected with (1st degree).
+    pub team_connected: Vec<Person>,
+    /// Tier 2: People working on this team that the user is not connected with.
+    pub team_unconnected: Vec<Person>,
+    /// Tier 3: General people working at the company (connected first, then not connected).
+    pub company_general: Vec<Person>,
+}
+
+impl ReachTiers {
+    /// Every person across Hiring Manager and the three tiers, in reach-out priority order.
+    pub fn all_people(&self) -> impl Iterator<Item = &Person> {
+        self.hiring_managers
+            .iter()
+            .chain(&self.team_connected)
+            .chain(&self.team_unconnected)
+            .chain(&self.company_general)
+    }
+}
+
+/// Organizes a posting's hiring managers, LinkedIn connections at the company, and outreach check
+/// people into Hiring Manager plus the three LinkedIn reach-out tiers.
+pub fn reach_tiers(check: Option<&Check>, team: Option<&str>, company: &str, connections: &[Connection]) -> ReachTiers {
+    let team = team.map(str::trim).filter(|team| !team.is_empty());
+    let mut tiers = ReachTiers::default();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(check) = check {
+        let managers: &[Person] = if !check.hiring_managers.is_empty() {
+            &check.hiring_managers
+        } else if check.verdict == Verdict::HiringManager {
+            &check.people
+        } else {
+            &[]
+        };
+        for person in managers {
+            if seen.insert(person_identity(person)) {
+                tiers.hiring_managers.push(person.clone());
+            }
+        }
+    }
+
+    let mut candidates: Vec<Person> = Vec::new();
+    let mut candidate_index: HashMap<String, usize> = HashMap::new();
+    if !company.trim().is_empty() {
+        for connection in connections
+            .iter()
+            .filter(|connection| same_company(&connection.company, company))
+        {
+            let person = Person {
+                name: connection.name(),
+                title: connection.position.clone(),
+                profile_url: connection.profile_url.clone(),
+                degree: Some("1st".to_owned()),
+            };
+            let key = person_identity(&person);
+            if !seen.contains(&key) && !candidate_index.contains_key(&key) {
+                candidate_index.insert(key, candidates.len());
+                candidates.push(person);
+            }
+        }
+    }
+    if let Some(check) = check {
+        let skip_legacy_hm = check.hiring_managers.is_empty() && check.verdict == Verdict::HiringManager;
+        if !skip_legacy_hm {
+            for person in &check.people {
+                let key = person_identity(person);
+                if seen.contains(&key) {
+                    continue;
+                }
+                if let Some(&ix) = candidate_index.get(&key) {
+                    if candidates[ix].profile_url.is_none() && person.profile_url.is_some() {
+                        candidates[ix].profile_url = person.profile_url.clone();
+                    }
+                    if candidates[ix].title.is_empty() && !person.title.is_empty() {
+                        candidates[ix].title = person.title.clone();
+                    }
+                } else {
+                    candidate_index.insert(key, candidates.len());
+                    candidates.push(person.clone());
+                }
+            }
+        }
+    }
+
+    for person in candidates {
+        let is_connected = person.degree.as_deref() == Some("1st");
+        let is_on_team = team.is_some_and(|team| on_team(&person.title, team));
+        match (is_on_team, is_connected) {
+            (true, true) => tiers.team_connected.push(person),
+            (true, false) => tiers.team_unconnected.push(person),
+            (false, _) => tiers.company_general.push(person),
+        }
+    }
+    tiers
+        .company_general
+        .sort_by_key(|person| person.degree.as_deref() != Some("1st"));
+    tiers.team_connected.truncate(PEOPLE_PER_POSTING);
+    tiers.team_unconnected.truncate(PEOPLE_PER_POSTING);
+    tiers.company_general.truncate(PEOPLE_PER_POSTING);
+    tiers
+}
+
 /// Up to `PEOPLE_PER_POSTING` people from a company's People page: the person named, or else engineers whose title
 /// names the team, then other engineers, then recruiters. A title with no engineering or
 /// recruiting word is never picked, whatever team it names. LinkedIn ignores a search on that page,
@@ -695,48 +957,21 @@ pub fn picked(query: &str, named: &Named, people: &[Person]) -> Vec<Person> {
             .cloned()
             .collect();
     }
+    picked_company(query, people)
+}
+
+/// Up to `PEOPLE_PER_POSTING` engineers and recruiters from a company's People page, with engineers
+/// whose title matches `query` first, then other engineers, then recruiters.
+fn picked_company(query: &str, people: &[Person]) -> Vec<Person> {
     const ENGINEERS: &[&str] = &["software", "engineer", "engineering", "sde", "swe", "developer"];
     const RECRUITERS: &[&str] = &["recruiter", "recruiting", "recruitment", "talent"];
-    /// Words too common in titles to say which team someone is on.
-    const WEAK: &[&str] = &[
-        "enterprise",
-        "software",
-        "engineer",
-        "engineering",
-        "senior",
-        "staff",
-        "lead",
-        "early",
-        "native",
-        "technical",
-        "general",
-        "product",
-        "data",
-        "platform",
-        "systems",
-    ];
-    let team: Vec<String> = meaningful_words(query)
-        .into_iter()
-        .filter(|word| !WEAK.contains(&word.as_str()))
-        .collect();
-    // A role word fits only as itself or its plural, so "Engineered" is not "engineer" and "swe" is
-    // not "Sweden". A team word over three letters also fits a word it starts, so "infra" fits
-    // "infrastructure". Only the headline's first part says the job; later parts list degrees and skills.
-    let has = |person: &Person, sought: &[&str], prefix: bool| {
-        let job = person.title.split('|').next().unwrap_or_default();
-        job.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| {
-            sought.iter().any(|sought| {
-                word == *sought
-                    || word.strip_suffix('s') == Some(sought)
-                    || (prefix && sought.len() > 3 && word.starts_with(sought))
-            })
-        })
-    };
-    let team: Vec<&str> = team.iter().map(String::as_str).collect();
-    let rank = |person: &Person| match (has(person, ENGINEERS, false), has(person, &team, true)) {
+    let rank = |person: &Person| match (
+        title_has_word(&person.title, ENGINEERS, false),
+        on_team(&person.title, query),
+    ) {
         (true, true) => Some(0),
         (true, false) => Some(1),
-        (false, _) if has(person, RECRUITERS, false) => Some(2),
+        (false, _) if title_has_word(&person.title, RECRUITERS, false) => Some(2),
         (false, _) => None,
     };
     let mut ranked: Vec<(u8, &Person)> = people
@@ -752,43 +987,126 @@ pub fn picked(query: &str, named: &Named, people: &[Person]) -> Vec<Person> {
         .collect()
 }
 
-/// The verdict, from the three sources in the order the user set: the posting, the connections, the People page.
-pub fn settle(named: &Named, linked: Vec<Person>, lookup: Option<Lookup>) -> (Verdict, Vec<Person>, Option<String>) {
-    if !linked.is_empty() {
-        return (Verdict::Connection, linked, None);
-    }
-    let note = match &lookup {
+/// What `settle` decided for one posting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    pub verdict: Verdict,
+    pub hiring_managers: Vec<Person>,
+    pub people: Vec<Person>,
+    pub note: Option<String>,
+}
+
+/// The verdict, hiring managers, and tiered company people from the three sources:
+/// the posting, the connections, and the People page.
+pub fn settle(named: &Named, linked: Vec<Person>, lookup: Option<Lookup>) -> Settled {
+    let lookup_note = match &lookup {
         Some(Lookup::WrongPage(why) | Lookup::Deferred(why)) => Some(why.clone()),
         _ => None,
     };
-    if !named.people.is_empty() {
-        let people = match lookup {
-            Some(Lookup::Found(found)) if !found.is_empty() => found,
-            // Without a profile link no draft can be offered, so the note says why.
-            _ => named
-                .people
-                .iter()
-                .take(PEOPLE_PER_POSTING)
-                .map(|person| Person {
-                    name: person.name.clone(),
-                    title: person.role.clone(),
-                    profile_url: None,
-                    degree: None,
-                })
-                .collect(),
+    let raw_found = match &lookup {
+        Some(Lookup::Found(found)) => found.as_slice(),
+        _ => &[],
+    };
+
+    let mut hiring_managers = Vec::new();
+    let mut hm_keys = HashSet::new();
+    for wanted in named.people.iter().take(PEOPLE_PER_POSTING) {
+        let person = linkedin::named_in(&linked, &wanted.name)
+            .or_else(|| linkedin::named_in(raw_found, &wanted.name))
+            .unwrap_or_else(|| Person {
+                name: wanted.name.clone(),
+                title: wanted.role.clone(),
+                profile_url: None,
+                degree: None,
+            });
+        hm_keys.insert(person_identity(&person));
+        hiring_managers.push(person);
+    }
+
+    let team_query = named
+        .team
+        .as_deref()
+        .filter(|team| !team.trim().is_empty())
+        .or_else(|| (!named.function.trim().is_empty()).then_some(named.function.as_str()))
+        .unwrap_or("software engineer");
+
+    // Remove already-known hiring managers and local connections before applying the People-page
+    // limit so known contacts never crowd out unconnected teammates on the page.
+    let mut seen = hm_keys;
+    let mut people = Vec::new();
+    for person in &linked {
+        if seen.insert(person_identity(person)) {
+            people.push(person.clone());
+        }
+    }
+    let fresh_page_people: Vec<Person> = raw_found
+        .iter()
+        .filter(|person| !seen.contains(&person_identity(person)))
+        .cloned()
+        .collect();
+    for person in picked_company(team_query, &fresh_page_people) {
+        if seen.insert(person_identity(&person)) {
+            people.push(person);
+        }
+    }
+    if let Some(team) = named.team.as_deref().filter(|team| !team.trim().is_empty()) {
+        people.sort_by_key(|person| {
+            let connected = person.degree.as_deref() == Some("1st");
+            let matches_team = on_team(&person.title, team);
+            match (matches_team, connected) {
+                (true, true) => 0u8,
+                (true, false) => 1u8,
+                (false, true) => 2u8,
+                (false, false) => 3u8,
+            }
+        });
+    }
+    people.truncate(PEOPLE_PER_POSTING * 2);
+
+    let missing_hm_note = hiring_managers
+        .iter()
+        .find(|person| person.profile_url.is_none())
+        .map(|person| format!("no LinkedIn profile link found for {}", person.name));
+    let join_notes = |first: Option<String>, second: Option<String>| match (first, second) {
+        (Some(one), Some(two)) => Some(format!("{one}; {two}")),
+        (one, two) => one.or(two),
+    };
+
+    if !linked.is_empty() {
+        return Settled {
+            verdict: Verdict::Connection,
+            hiring_managers,
+            people,
+            note: join_notes(lookup_note, missing_hm_note),
         };
-        let note = if people.iter().any(|person| person.profile_url.is_none()) {
-            let missing = format!("no LinkedIn profile link found for {}", people[0].name);
-            Some(note.map_or(missing.clone(), |note| format!("{note}; {missing}")))
-        } else {
-            note
+    }
+    if !hiring_managers.is_empty() {
+        return Settled {
+            verdict: Verdict::HiringManager,
+            hiring_managers,
+            people,
+            note: join_notes(lookup_note, missing_hm_note),
         };
-        return (Verdict::HiringManager, people, note);
     }
     match lookup {
-        Some(Lookup::Found(found)) if !found.is_empty() => (Verdict::TeamMember, found, None),
-        Some(Lookup::Found(_) | Lookup::WrongPage(_)) => (Verdict::Cold, Vec::new(), note),
-        Some(Lookup::Deferred(_)) | None => (Verdict::Deferred, Vec::new(), note),
+        Some(Lookup::Found(_)) if !people.is_empty() => Settled {
+            verdict: Verdict::TeamMember,
+            hiring_managers,
+            people,
+            note: None,
+        },
+        Some(Lookup::Found(_) | Lookup::WrongPage(_)) => Settled {
+            verdict: Verdict::Cold,
+            hiring_managers,
+            people: Vec::new(),
+            note: lookup_note,
+        },
+        Some(Lookup::Deferred(_)) | None => Settled {
+            verdict: Verdict::Deferred,
+            hiring_managers,
+            people: Vec::new(),
+            note: lookup_note,
+        },
     }
 }
 
@@ -819,8 +1137,9 @@ fn named_schema() -> Value {
     })
 }
 
-/// Reads the posting for its team and the people it names. A posting that cannot be read names nobody.
-async fn named_in(posting: &Posting) -> Result<Named, String> {
+/// Reads the posting for its team and the people it names, returning the description text alongside
+/// so free local email/domain extraction can reuse it without another fetch.
+async fn named_in(posting: &Posting) -> Result<(Named, String), String> {
     let address = posting
         .address
         .clone()
@@ -834,7 +1153,9 @@ async fn named_in(posting: &Posting) -> Result<Named, String> {
         posting.company, posting.title, description.text
     );
     let reply = providers::run(Job::Scoring, NAMED_INSTRUCTIONS, request, &named_schema()).await?;
-    serde_json::from_value(reply).map_err(|error| format!("the model's reply was not in the agreed form: {error}"))
+    let named = serde_json::from_value(reply)
+        .map_err(|error| format!("the model's reply was not in the agreed form: {error}"))?;
+    Ok((named, description.text))
 }
 
 /// What one check run did.
@@ -892,7 +1213,7 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
             .collect();
         let again: HashSet<String> = checks
             .iter()
-            .filter(|check| cut_short(check))
+            .filter(|check| cut_short(check) || check.lookup_deferred)
             .map(|check| check.posting_link.clone())
             .collect();
         (
@@ -913,74 +1234,101 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
         if only.is_empty() && waits && !can_look_up {
             continue;
         }
-        let (named, mut note) = match named_in(&posting).await {
-            Ok(named) => (named, None),
-            Err(error) => (Named::default(), Some(format!("posting not read: {error}"))),
+        let (named, description_text, mut note) = match named_in(&posting).await {
+            Ok((named, text)) => (named, Some(text), None),
+            Err(error) => (Named::default(), None, Some(format!("posting not read: {error}"))),
         };
         let linked = connections_at(&posting.company, named.team.as_deref(), &connections);
-        let lookup = if linked.is_empty() {
-            Some(match lookups.as_mut() {
-                None => Lookup::Deferred("Chrome is not connected".into()),
-                Some((_, 0)) => Lookup::Deferred("the run reached its cap of People lookups".into()),
-                Some((bridge, left)) => {
-                    *left -= 1;
-                    let query = people_query(&named);
-                    let key = company_key(&posting.company);
-                    // Only a slug some page links is kept: a guess can land on another company of the same name.
-                    let (slug, linked) = match pages.get(&key) {
-                        Some(slug) => (slug.clone(), false),
-                        None => match found_page(&posting).await {
+        let mut discovered_website: Option<String> = None;
+        let lookup = Some(match lookups.as_mut() {
+            None => Lookup::Deferred("Chrome is not connected".into()),
+            Some((_, 0)) => Lookup::Deferred("the run reached its cap of People lookups".into()),
+            Some((bridge, left)) => {
+                *left -= 1;
+                let key = company_key(&posting.company);
+                // Only a slug some page links is kept: a guess can land on another company of the same name.
+                let (slug, linked_page) = match pages.get(&key) {
+                    Some(slug) => (slug.clone(), false),
+                    None => {
+                        let (found_slug, website) = found_page(&posting).await;
+                        discovered_website = website;
+                        match found_slug {
                             Some(slug) => (slug, true),
                             None => (company_slug(&posting.company), false),
-                        },
-                    };
-                    match look_up(&mut reader, bridge, &posting.company, &slug).await {
-                        Ok(Lookup::Found(people)) => {
-                            if linked {
-                                Store::open(database)
-                                    .and_then(|store| {
-                                        store.save_company_page(&posting.company, &slug, Timestamp::now())
-                                    })
-                                    .map_err(said)?;
-                                pages.insert(key, slug);
-                            }
-                            Lookup::Found(picked(&query, &named, &people))
-                        }
-                        Ok(other) => other,
-                        Err(stop) => {
-                            if !matches!(stop, Stop::CapReached) {
-                                // A sign-in wall or a failure ends lookups for this run.
-                                run.stopped = Some(stop.to_string());
-                                lookups = None;
-                            }
-                            Lookup::Deferred(stop.to_string())
                         }
                     }
+                };
+                match look_up(&mut reader, bridge, &posting.company, &slug).await {
+                    Ok(Lookup::Found(people)) => {
+                        if linked_page {
+                            Store::open(database)
+                                .and_then(|store| store.save_company_page(&posting.company, &slug, Timestamp::now()))
+                                .map_err(said)?;
+                            pages.insert(key, slug);
+                        }
+                        Lookup::Found(people)
+                    }
+                    Ok(other) => other,
+                    Err(stop) => {
+                        if !matches!(stop, Stop::CapReached) {
+                            // A sign-in wall or a failure ends lookups for this run.
+                            run.stopped = Some(stop.to_string());
+                            lookups = None;
+                        }
+                        Lookup::Deferred(stop.to_string())
+                    }
                 }
-            })
-        } else {
-            None
-        };
-        let (verdict, people, why) = settle(&named, linked, lookup);
-        // A check again that could not look anyone up keeps the people it had.
-        if again.contains(&posting.link) && !verdict.found_people() {
+            }
+        });
+        let lookup_deferred = matches!(lookup, Some(Lookup::Deferred(_)));
+        let settled = settle(&named, linked, lookup);
+        // A retry that still could not run the People lookup keeps its earlier check.
+        if again.contains(&posting.link) && (!settled.verdict.found_people() || lookup_deferred) {
             continue;
         }
-        note = match (note, why) {
+        note = match (note, settled.note) {
             (Some(one), Some(two)) => Some(format!("{one}; {two}")),
             (one, two) => one.or(two),
         };
         let check = Check {
             posting_link: posting.link.clone(),
-            verdict,
+            verdict: settled.verdict,
             team: named.team.clone(),
-            people,
+            hiring_managers: settled.hiring_managers,
+            people: settled.people,
+            lookup_deferred,
             note,
             checked_at: Timestamp::now(),
         };
-        Store::open(database)
-            .and_then(|store| store.save_check(&check))
-            .map_err(said)?;
+        let store = Store::open(database).map_err(said)?;
+        store.save_check(&check).map_err(said)?;
+        if let Some(domain) = discovered_website
+            .as_deref()
+            .and_then(email::domain_from_url)
+            .or_else(|| posting.address.as_deref().and_then(email::domain_from_url))
+        {
+            let _ = store.save_company_domain(&CompanyDomain {
+                company: posting.company.clone(),
+                domain,
+                pattern: None,
+                found_at: check.checked_at,
+            });
+        }
+        if let Some(text) = description_text.as_deref() {
+            for person in check.all_people() {
+                if let Some(found) = email::best_email_in_text(text, &person.name, &posting.company, false) {
+                    let key = email::person_key(person.profile_url.as_deref(), &person.name, &posting.company);
+                    let _ = store.save_person_email(&EmailRecord {
+                        person_key: key,
+                        email: Some(found.clone()),
+                        status: EmailStatus::Verified,
+                        source: EmailSource::PostingText,
+                        checked_at: check.checked_at,
+                    });
+                    let _ = store.learn_company_from_email(&posting.company, &person.name, &found, check.checked_at);
+                }
+            }
+        }
         run.checked.push(check);
     }
     if let Some(reader) = reader {
@@ -990,10 +1338,10 @@ pub async fn check_postings(database: &Path, bridge: Option<Arc<Bridge>>, only: 
     Ok(run)
 }
 
-/// Finds the company's LinkedIn page without loading LinkedIn: in the page that listed the posting
-/// (Simplify names the company's page), in the posting's own page, or in the company website a
-/// posting page names. `None` when none links one.
-async fn found_page(posting: &Posting) -> Option<String> {
+/// Finds the company's LinkedIn page (and any public company website) without loading LinkedIn:
+/// in the page that listed the posting, in the posting's own page, or in the company website a
+/// posting page names.
+async fn found_page(posting: &Posting) -> (Option<String>, Option<String>) {
     let mut pages = vec![posting_address(&posting.link)];
     if let Some(address) = posting.address.clone().filter(|address| !pages.contains(address)) {
         pages.push(address);
@@ -1003,13 +1351,19 @@ async fn found_page(posting: &Posting) -> Option<String> {
         let Ok((_, page)) = description::get(&address).await else {
             continue;
         };
-        if let Some(slug) = linkedin::company_pages_in(&page).into_iter().next() {
-            return Some(slug);
-        }
         website = website.or_else(|| linkedin::company_website_in(&page));
+        if let Some(slug) = linkedin::company_pages_in(&page).into_iter().next() {
+            return (Some(slug), website);
+        }
     }
-    let (_, site) = description::get(&website?).await.ok()?;
-    linkedin::company_pages_in(&site).into_iter().next()
+    let slug = match website.as_deref() {
+        Some(site_url) => description::get(site_url)
+            .await
+            .ok()
+            .and_then(|(_, site)| linkedin::company_pages_in(&site).into_iter().next()),
+        None => None,
+    };
+    (slug, website)
 }
 
 /// Loads the company's People page at `slug`, opening the reader on the first lookup of the run.
@@ -1173,16 +1527,32 @@ pub struct Written {
     pub text: String,
 }
 
-/// Checks a whole draft for its slot. An InMail needs a subject; nothing else has one.
+/// Checks a whole draft for its slot. An InMail or email needs a subject; nothing else has one.
 pub fn check_written(subject: Option<&str>, text: &str, slot: Slot) -> Result<Written, String> {
     let text = check_draft(text, slot)?;
     let subject = match (slot, subject.map(str::trim).filter(|subject| !subject.is_empty())) {
-        (Slot::InMail, Some(subject)) => Some(check_subject(subject)?),
+        (Slot::InMail | Slot::Email, Some(subject)) => Some(check_subject(subject)?),
         (Slot::InMail, None) => return Err("the InMail has no subject".into()),
+        (Slot::Email, None) => return Err("the email has no subject".into()),
         _ => None,
     };
     Ok(Written { subject, text })
 }
+
+const EMAIL_DRAFT_INSTRUCTIONS: &str = "You draft one short cold outreach email from the applicant to one person, \
+for the applicant to review in Gmail and send. Write in the first person, as the applicant, plainly and specifically. \
+Refer to the exact role, team or post it is about. \
+Every claim about the applicant must match the resume or the facts exactly: \
+the same titles, employers, dates and projects, with nothing inflated. \
+Never invent experience, skills, dates, numbers, links or email addresses, \
+and never describe work the resume does not list as built work. \
+Never use em dashes or en dashes; use commas, hyphens or separate sentences. \
+No placeholders and no bullet lists. Put the email subject line in subject, and never repeat the subject in text. \
+When messages the applicant wrote are given, match their direct, plain voice and greeting/sign-off style. \
+Copy nothing about the person or role from example messages. \
+The applicant's rules for a message come before these instructions where they differ. \
+Say the applicant applied only when told they have. \
+If the resume and the facts lack something the email needs, text is null and missing says what is missing.";
 
 const DRAFT_INSTRUCTIONS: &str = "You draft one short LinkedIn message from the applicant to one person, \
 for the applicant to approve and send. Write in the first person, as the applicant, plainly and specifically. \
@@ -1238,6 +1608,11 @@ pub fn form_of(slot: Slot) -> String {
              {INMAIL_SUBJECT_LIMIT} characters that names the role, and a body of 50 to 100 words. \
              It may say the resume is attached."
         ),
+        Slot::Email => format!(
+            "This is a direct outreach email: a concise subject of at most {INMAIL_SUBJECT_LIMIT} characters \
+             that names the role, and a plain-text email body of 60 to 130 words. \
+             It may mention that the resume is attached."
+        ),
     }
 }
 
@@ -1251,13 +1626,18 @@ pub async fn write_draft(profile: &Profile, ask: &Ask<'_>) -> Result<Written, St
         "\n{form}\nIt goes to {} ({}).\n\n{}\n",
         ask.person, ask.headline, ask.context
     );
+    let instructions = if ask.slot == Slot::Email {
+        EMAIL_DRAFT_INSTRUCTIONS
+    } else {
+        DRAFT_INSTRUCTIONS
+    };
     let mut problem = None;
     for _ in 0..2 {
         let asked = match &problem {
             Some(problem) => format!("{request}\nThe last draft could not be used: {problem}. Fix that.\n"),
             None => request.clone(),
         };
-        let reply = providers::run(Job::Forms, DRAFT_INSTRUCTIONS, asked, &draft_schema()).await?;
+        let reply = providers::run(Job::Forms, instructions, asked, &draft_schema()).await?;
         let text = match (reply["text"].as_str(), reply["missing"].as_str()) {
             (Some(text), _) if !text.trim().is_empty() => text.to_owned(),
             (_, Some(missing)) => return Err(format!("missing to draft: {missing}")),
@@ -1278,6 +1658,9 @@ pub async fn write_draft(profile: &Profile, ask: &Ask<'_>) -> Result<Written, St
 pub fn messaged(drafts: &[Draft]) -> HashMap<String, &Draft> {
     let mut messaged: HashMap<String, &Draft> = HashMap::new();
     for draft in drafts {
+        if draft.slot == Slot::Email || draft.profile_url.trim().is_empty() {
+            continue;
+        }
         if !matches!(draft.status, Outreach::Typed | Outreach::Sent | Outreach::Replied) {
             continue;
         }
@@ -1338,7 +1721,9 @@ pub struct SweepRun {
     pub found: usize,
     pub read: usize,
     pub skipped: usize,
-    /// Posts worth a note that got none: the poster check failed, or the daily cap was spent.
+    /// Posts rejected because their author does not clearly work at the hiring company.
+    pub elsewhere: usize,
+    /// Posts worth a note that got none, such as when the daily cap was spent.
     pub flagged: usize,
     pub drafted: usize,
     pub pages_loaded: usize,
@@ -1348,8 +1733,9 @@ pub struct SweepRun {
 impl SweepRun {
     pub fn summary(&self) -> String {
         let mut line = format!(
-            "hiring posts: {} found, {} read, {} skipped, {} flagged, {} drafted ({} LinkedIn pages)",
-            self.found, self.read, self.skipped, self.flagged, self.drafted, self.pages_loaded
+            "hiring posts: {} found, {} read, {} skipped, {} posted from outside the company, {} flagged, \
+             {} drafted ({} LinkedIn pages)",
+            self.found, self.read, self.skipped, self.elsewhere, self.flagged, self.drafted, self.pages_loaded
         );
         if let Some(stopped) = &self.stopped {
             let _ = write!(line, "; LinkedIn stopped: {stopped}");
@@ -1424,13 +1810,16 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
             outreach: Outreach::NotStarted,
             notes: None,
         };
-        let draft = if let Some(reason) = post_skip(&reading) {
+        let skip = post_skip(&reading);
+        let draft = if let Some(reason) = &skip {
             run.skipped += 1;
             kept.outreach = Outreach::Skipped;
             kept.notes = Some(format!("Skipped - {reason}"));
             None
         } else if let Some(flag) = poster_flag(&post, &reading.company) {
-            run.flagged += 1;
+            // The Posts tab lists only posts by someone at the hiring company. The user can restore one.
+            run.elsewhere += 1;
+            kept.outreach = Outreach::Skipped;
             kept.notes = Some(flag);
             None
         } else if let Some(before) = messaged_with(database, post.poster_url.as_deref().unwrap_or_default(), None)? {
@@ -1451,7 +1840,11 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
                 headline: &post.headline,
                 context: post_context(database, &reading.role, &reading.company, &post.text),
             };
-            match write_draft(profile, &ask).await {
+            let written = match profile.for_message(database, &About::Post(kept.post_link.clone())) {
+                Ok(profile) => write_draft(&profile, &ask).await,
+                Err(why) => Err(why),
+            };
+            match written {
                 Ok(written) => {
                     drafted += 1;
                     run.drafted += 1;
@@ -1473,6 +1866,9 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
                         status: Outreach::Drafted,
                         created_at: now,
                         updated_at: now,
+                        recipient_email: None,
+                        gmail_draft_id: None,
+                        gmail_account: None,
                     })
                 }
                 Err(why) => {
@@ -1484,16 +1880,16 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
         };
         let store = Store::open(database).map_err(said)?;
         store.add_hiring_post(&kept).map_err(said)?;
-        if kept.outreach != Outreach::Skipped {
-            // Kept so the user can ask for a draft later without another page load.
-            store
-                .save_post_reading(&kept.post_link, &post, kept.found_at)
-                .map_err(said)?;
-        }
+        // Kept so the user can read the post in the Posts tab and ask for a draft later without
+        // another page load.
+        store
+            .save_post_reading(&kept.post_link, &post, kept.found_at)
+            .map_err(said)?;
         if let Some(draft) = draft {
             store.add_draft(&draft).map_err(said)?;
         }
     }
+    let _ = Store::open(database).and_then(|store| store.sync_local_emails(Timestamp::now()));
     Ok(run)
 }
 
@@ -1502,11 +1898,11 @@ fn poster_flag(post: &Post, company: &str) -> Option<String> {
     match linkedin::poster_check(&post.headline, company) {
         PosterCheck::WorksThere => None,
         PosterCheck::Elsewhere => Some(format!(
-            "Poster check failed: the headline ({}) names another employer than {company}; no draft",
+            "Poster check failed: the headline ({}) names another employer than {company}",
             post.headline
         )),
         PosterCheck::Unclear => Some(format!(
-            "Poster check unclear: the headline ({}) names no employer; no draft",
+            "Poster check unclear: the headline ({}) names no employer",
             post.headline
         )),
     }
@@ -1564,7 +1960,11 @@ pub async fn try_draft(database: &Path, profile: &Profile, post_link: &str, slot
         headline: &post.headline,
         context: post_context(database, &found.role, &found.company, &post.text),
     };
-    write_draft(profile, &ask).await
+    write_draft(
+        &profile.for_message(database, &About::Post(post_link.to_owned()))?,
+        &ask,
+    )
+    .await
 }
 
 /// True when the saved count says an InMail credit is free. When LinkedIn would have to be asked,
@@ -1707,7 +2107,12 @@ pub async fn draft_for_post(
     let about = About::Post(post_link.to_owned());
     let found = {
         let store = Store::open(database).map_err(said)?;
-        if store.drafts().map_err(said)?.iter().any(|draft| draft.about == about) {
+        if store
+            .drafts()
+            .map_err(said)?
+            .iter()
+            .any(|draft| draft.slot != Slot::Email && draft.about == about)
+        {
             return Err("this post already has a draft".into());
         }
         store
@@ -1731,7 +2136,7 @@ pub async fn draft_for_post(
         headline: &post.headline,
         context: post_context(database, &found.role, &found.company, &post.text),
     };
-    let written = write_draft(profile, &ask).await?;
+    let written = write_draft(&profile.for_message(database, &about)?, &ask).await?;
     let now = Timestamp::now();
     let mut draft = Draft {
         id: 0,
@@ -1745,6 +2150,9 @@ pub async fn draft_for_post(
         status: Outreach::Drafted,
         created_at: now,
         updated_at: now,
+        recipient_email: None,
+        gmail_draft_id: None,
+        gmail_account: None,
     };
     let mut store = Store::open(database).map_err(said)?;
     draft.id = store
@@ -1844,10 +2252,13 @@ pub async fn add_post(
     let store = Store::open(database).map_err(said)?;
     store.add_hiring_post(&kept).map_err(said)?;
     store.save_post_reading(&kept.post_link, &post, now).map_err(said)?;
+    let _ = store.sync_local_emails(now);
     Ok(Added::New(kept))
 }
 
-/// Drafts a note to one person a posting's outreach check found, by their profile address.
+/// Drafts a note to one person shown on a posting's outreach section, by their profile address.
+/// Looks in the posting's outreach check (hiring managers and company people) first, then falls
+/// back to local LinkedIn connections so connected people can be drafted to even before a check runs.
 pub async fn draft_for_check(
     database: &Path,
     profile: &Profile,
@@ -1855,19 +2266,49 @@ pub async fn draft_for_check(
     person_profile: &str,
 ) -> Result<Draft, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
-    let check = Store::open(database)
-        .map_err(said)?
-        .checks()
-        .map_err(said)?
-        .into_iter()
-        .find(|check| check.posting_link == posting_link)
-        .ok_or("the posting has no outreach check yet")?;
-    let person = check
-        .people
-        .iter()
-        .find(|person| person.profile_url.as_deref() == Some(person_profile))
-        .ok_or("that person is no longer in the posting's outreach check")?;
-    draft_to(database, profile, posting_link, person, check.team.as_deref()).await
+    let target = linkedin::profile_address(person_profile);
+    let (person, team) = {
+        let store = Store::open(database).map_err(said)?;
+        let check = store
+            .checks()
+            .map_err(said)?
+            .into_iter()
+            .find(|check| check.posting_link == posting_link);
+        let team = check.as_ref().and_then(|check| check.team.clone());
+        let from_check = check.as_ref().and_then(|check| {
+            check
+                .all_people()
+                .find(|person| {
+                    person
+                        .profile_url
+                        .as_deref()
+                        .is_some_and(|url| linkedin::profile_address(url) == target)
+                })
+                .cloned()
+        });
+        let person = match from_check {
+            Some(person) => person,
+            None => store
+                .connections()
+                .map_err(said)?
+                .into_iter()
+                .find(|connection| {
+                    connection
+                        .profile_url
+                        .as_deref()
+                        .is_some_and(|url| linkedin::profile_address(url) == target)
+                })
+                .map(|connection| Person {
+                    name: connection.name(),
+                    title: connection.position,
+                    profile_url: connection.profile_url,
+                    degree: Some("1st".to_owned()),
+                })
+                .ok_or("that person is no longer in the posting's outreach list")?,
+        };
+        (person, team)
+    };
+    draft_to(database, profile, posting_link, &person, team.as_deref()).await
 }
 
 /// Drafts a note about the posting at `posting_link` to `person`, who must have a profile address.
@@ -1893,6 +2334,7 @@ async fn draft_to(
         .into_iter()
         .find(|posting| posting.link == posting_link)
         .ok_or("the posting is no longer in the database")?;
+    let profile = &profile.for_message(database, &About::Posting(posting.link.clone()))?;
     let slot = Slot::to_reach(person.degree.as_deref(), inmail_credit_is_free(database));
     let team = team.map(|team| format!(" on the {team} team")).unwrap_or_default();
     let ask = Ask {
@@ -1918,6 +2360,9 @@ async fn draft_to(
         status: Outreach::Drafted,
         created_at: now,
         updated_at: now,
+        recipient_email: None,
+        gmail_draft_id: None,
+        gmail_account: None,
     };
     let store = Store::open(database).map_err(said)?;
     draft.id = match store.add_draft(&draft).map_err(said)? {
@@ -2128,7 +2573,8 @@ pub async fn redraft(database: &Path, profile: &Profile, id: i64) -> Result<Draf
         headline: &draft.headline,
         context: redraft_context(&about, &draft),
     };
-    let written = write_draft(profile, &ask).await?;
+    let profile = profile.for_message(database, &draft.about)?;
+    let written = write_draft(&profile, &ask).await?;
     let now = Timestamp::now();
     store.set_draft_form(id, slot, &written, now).map_err(said)?;
     draft.slot = slot;
@@ -2148,18 +2594,24 @@ pub fn redraft_context(about: &str, draft: &Draft) -> String {
 }
 
 /// Types an approved draft into LinkedIn in the user's Chrome and marks it typed. A message or an
-/// InMail gets `resume` attached. The user clicks Send.
+/// InMail gets the resume an application to its posting sends attached, or the default for a hiring
+/// post. `answers_resume` is the answers file's resume; with none, nothing is attached. The user
+/// clicks Send.
 pub async fn type_approved(
     database: &Path,
     bridge: Arc<Bridge>,
     id: i64,
-    resume: Option<&Path>,
+    answers_resume: Option<&Path>,
 ) -> Result<Typed, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
     let draft = Store::open(database)
         .and_then(|store| store.draft(id))
         .map_err(said)?
         .ok_or("the draft is no longer in the database")?;
+    let resume = answers_resume
+        .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+        .transpose()?;
+    let resume = resume.as_deref();
     if let Some(before) = messaged_with(database, &draft.profile_url, Some(draft.id))? {
         return Err(messaged_before(&before));
     }
@@ -2183,6 +2635,157 @@ pub async fn type_approved(
         })
         .map_err(said)?;
     Ok(typed)
+}
+
+/// Who an email draft is for and what posting or hiring post it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailDraftTarget {
+    pub about: About,
+    pub person: String,
+    pub headline: String,
+    pub profile_url: Option<String>,
+    pub recipient_email: String,
+    pub team: Option<String>,
+}
+
+/// Writes an outreach email draft in the user's voice and stores it for review before saving to Gmail.
+pub async fn draft_email(database: &Path, profile: &Profile, target: &EmailDraftTarget) -> Result<Draft, String> {
+    let said = |error: StoreError| format!("the database failed: {error}");
+    let recipient = target.recipient_email.trim().to_ascii_lowercase();
+    if !email::is_valid_email(&recipient) {
+        return Err(format!("{:?} is not a valid email address", target.recipient_email));
+    }
+    let (context, headline) = {
+        let store = Store::open(database).map_err(said)?;
+        if store.drafts().map_err(said)?.iter().any(|draft| {
+            draft.slot == Slot::Email
+                && draft.about == target.about
+                && draft.recipient_email.as_deref() == Some(recipient.as_str())
+        }) {
+            return Err(format!("{} already has an email draft for this", target.person));
+        }
+        match &target.about {
+            About::Posting(link) => {
+                let posting = store
+                    .postings()
+                    .map_err(said)?
+                    .into_iter()
+                    .find(|posting| &posting.link == link)
+                    .ok_or("the posting is no longer in the database")?;
+                let applications = store.applications().unwrap_or_default();
+                let applied = applied_line(&applications, &posting.company);
+                let team = target
+                    .team
+                    .as_deref()
+                    .map(|team| format!(" on the {team} team"))
+                    .unwrap_or_default();
+                let role_note = if target.headline.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" {} works there as {}.", target.person, target.headline)
+                };
+                (
+                    format!(
+                        "The applicant is reaching out about the {} role{team} at {}.{role_note}\n\n{applied}",
+                        posting.title, posting.company
+                    ),
+                    target.headline.clone(),
+                )
+            }
+            About::Post(link) => {
+                let found = store
+                    .hiring_posts()
+                    .map_err(said)?
+                    .into_iter()
+                    .find(|post| &post.post_link == link)
+                    .ok_or("the post is no longer in the database")?;
+                let reading = store.post_reading(link).map_err(said)?;
+                let headline = if !target.headline.trim().is_empty() {
+                    target.headline.clone()
+                } else {
+                    reading.as_ref().map(|post| post.headline.clone()).unwrap_or_default()
+                };
+                let text = reading
+                    .as_ref()
+                    .map(|post| post.text.as_str())
+                    .unwrap_or("Hiring post on LinkedIn.");
+                (post_context(database, &found.role, &found.company, text), headline)
+            }
+        }
+    };
+    let ask = Ask {
+        slot: Slot::Email,
+        person: &target.person,
+        headline: &headline,
+        context,
+    };
+    let written = write_draft(&profile.for_message(database, &target.about)?, &ask).await?;
+    let now = Timestamp::now();
+    let mut draft = Draft {
+        id: 0,
+        about: target.about.clone(),
+        person: target.person.clone(),
+        headline,
+        profile_url: target
+            .profile_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(linkedin::profile_address)
+            .unwrap_or_default(),
+        slot: Slot::Email,
+        subject: written.subject,
+        text: written.text,
+        status: Outreach::Drafted,
+        created_at: now,
+        updated_at: now,
+        recipient_email: Some(recipient),
+        gmail_draft_id: None,
+        gmail_account: None,
+    };
+    let mut store = Store::open(database).map_err(said)?;
+    draft.id = store
+        .add_draft(&draft)
+        .map_err(said)?
+        .ok_or_else(|| format!("{} already has an email draft for this", target.person))?;
+    if matches!(draft.about, About::Post(_)) {
+        store.set_draft_status(draft.id, Outreach::Drafted, now).map_err(said)?;
+    }
+    Ok(draft)
+}
+
+/// Creates a real Gmail draft (with the matching resume PDF attached) for an approved `Slot::Email`
+/// draft, and marks it waiting in Gmail Drafts for the user to review and click Send.
+pub async fn save_to_gmail(database: &Path, id: i64, answers_resume: Option<&Path>) -> Result<SavedDraft, String> {
+    let said = |error: StoreError| format!("the database failed: {error}");
+    let draft = Store::open(database)
+        .and_then(|store| store.draft(id))
+        .map_err(said)?
+        .ok_or("the draft is no longer in the database")?;
+    if draft.slot != Slot::Email {
+        return Err("only an email draft can be saved to Gmail".into());
+    }
+    let to = draft
+        .recipient_email
+        .as_deref()
+        .filter(|email| email::is_valid_email(email))
+        .ok_or("this email draft has no valid recipient address")?;
+    let written = check_written(draft.subject.as_deref(), &draft.text, Slot::Email)?;
+    let subject = written.subject.as_deref().ok_or("the email has no subject")?;
+    let resume = answers_resume
+        .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+        .transpose()?;
+    let saved = mail::create_draft(&EmailDraft {
+        to,
+        subject,
+        body: &written.text,
+        attachment: resume.as_deref(),
+    })
+    .await?;
+    let now = Timestamp::now();
+    Store::open(database)
+        .and_then(|mut store| store.save_gmail_draft(id, &saved.id, &saved.account, now))
+        .map_err(said)?;
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -2226,7 +2829,9 @@ mod tests {
             posting_link: link.into(),
             verdict,
             team: None,
+            hiring_managers: Vec::new(),
             people: Vec::new(),
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         }
@@ -2356,22 +2961,25 @@ mod tests {
             people: Vec::new(),
         };
         let linked = vec![person("Ada", "Engineer")];
-        assert_eq!(settle(&named, linked.clone(), None).0, Verdict::Connection);
+        assert_eq!(settle(&named, linked.clone(), None).verdict, Verdict::Connection);
 
         let found = Lookup::Found(vec![person("Bo", "Storage Engineer")]);
-        let (verdict, people, _) = settle(&named, Vec::new(), Some(found));
-        assert_eq!((verdict, people.len()), (Verdict::TeamMember, 1));
+        let settled = settle(&named, Vec::new(), Some(found));
+        assert_eq!((settled.verdict, settled.people.len()), (Verdict::TeamMember, 1));
 
-        let (verdict, people, note) = settle(&named, Vec::new(), Some(Lookup::Found(Vec::new())));
-        assert_eq!((verdict, people.len(), note), (Verdict::Cold, 0, None));
+        let settled = settle(&named, Vec::new(), Some(Lookup::Found(Vec::new())));
+        assert_eq!(
+            (settled.verdict, settled.people.len(), settled.note),
+            (Verdict::Cold, 0, None)
+        );
 
         let deferred = Lookup::Deferred("the run reached its cap of People lookups".into());
-        let (verdict, _, note) = settle(&named, Vec::new(), Some(deferred));
-        assert_eq!(verdict, Verdict::Deferred);
-        assert!(note.unwrap().contains("cap"));
+        let settled = settle(&named, Vec::new(), Some(deferred));
+        assert_eq!(settled.verdict, Verdict::Deferred);
+        assert!(settled.note.unwrap().contains("cap"));
 
         let wrong = Lookup::WrongPage("no company page at linkedin.com/company/example-co".into());
-        assert_eq!(settle(&named, Vec::new(), Some(wrong)).0, Verdict::Cold);
+        assert_eq!(settle(&named, Vec::new(), Some(wrong)).verdict, Verdict::Cold);
 
         let manager = Named {
             people: vec![NamedPerson {
@@ -2380,12 +2988,91 @@ mod tests {
             }],
             ..named
         };
-        let (verdict, people, note) = settle(&manager, Vec::new(), Some(Lookup::Found(Vec::new())));
-        assert_eq!(verdict, Verdict::HiringManager);
-        assert_eq!(people[0].title, "Engineering Manager");
-        assert_eq!(people[0].profile_url, None);
-        assert_eq!(note.as_deref(), Some("no LinkedIn profile link found for Cy Lead"));
+        let settled = settle(&manager, Vec::new(), Some(Lookup::Found(Vec::new())));
+        assert_eq!(settled.verdict, Verdict::HiringManager);
+        assert_eq!(settled.hiring_managers[0].title, "Engineering Manager");
+        assert_eq!(settled.hiring_managers[0].profile_url, None);
+        assert_eq!(
+            settled.note.as_deref(),
+            Some("no LinkedIn profile link found for Cy Lead")
+        );
         assert_eq!(people_query(&manager), "Cy Lead");
+    }
+
+    #[test]
+    fn settle_and_reach_tiers_separate_hiring_manager_and_three_linkedin_tiers() {
+        let named = Named {
+            team: Some("Payments".into()),
+            function: "backend engineering".into(),
+            people: vec![NamedPerson {
+                name: "Pat Manager".into(),
+                role: "Engineering Manager".into(),
+            }],
+        };
+        let connections = [
+            connection("Ada", "Example Co", "Senior Payments Engineer"),
+            connection("Ben", "Example Co", "Staff Infrastructure Engineer"),
+        ];
+        let linked = connections_at("Example Co", named.team.as_deref(), &connections);
+        let page_people = vec![
+            person("Pat Manager", "Engineering Manager, Payments"),
+            person("Cara", "Software Engineer, Payments"),
+            person("Dan", "Software Engineer, Search"),
+            person("Eve", "Technical Recruiter"),
+            Person {
+                name: "Ada Sample".into(),
+                title: "Senior Payments Engineer".into(),
+                profile_url: Some("https://www.linkedin.com/in/ada-sample/".into()),
+                degree: Some("1st".into()),
+            },
+        ];
+        let settled = settle(&named, linked, Some(Lookup::Found(page_people)));
+        assert_eq!(settled.verdict, Verdict::Connection);
+        assert_eq!(settled.hiring_managers.len(), 1);
+        assert_eq!(settled.hiring_managers[0].name, "Pat Manager");
+        assert!(settled.hiring_managers[0].profile_url.is_some());
+
+        let saved = Check {
+            posting_link: "https://example.com/jobs/1".into(),
+            verdict: settled.verdict,
+            team: named.team.clone(),
+            hiring_managers: settled.hiring_managers,
+            people: settled.people,
+            lookup_deferred: false,
+            note: settled.note,
+            checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
+        };
+        let tiers = reach_tiers(Some(&saved), saved.team.as_deref(), "Example Co", &connections);
+        fn names(list: &[Person]) -> Vec<&str> {
+            list.iter().map(|p| p.name.as_str()).collect()
+        }
+        assert_eq!(names(&tiers.hiring_managers), ["Pat Manager"]);
+        assert_eq!(names(&tiers.team_connected), ["Ada Sample"]);
+        assert_eq!(names(&tiers.team_unconnected), ["Cara"]);
+        assert_eq!(names(&tiers.company_general), ["Ben Sample", "Dan", "Eve"]);
+
+        let unclear = reach_tiers(Some(&saved), None, "Example Co", &connections);
+        assert_eq!(names(&unclear.hiring_managers), ["Pat Manager"]);
+        assert!(unclear.team_connected.is_empty());
+        assert!(unclear.team_unconnected.is_empty());
+        assert_eq!(
+            names(&unclear.company_general),
+            ["Ada Sample", "Ben Sample", "Cara", "Dan", "Eve"]
+        );
+
+        let legacy = Check {
+            posting_link: "https://example.com/jobs/2".into(),
+            verdict: Verdict::HiringManager,
+            team: None,
+            hiring_managers: Vec::new(),
+            people: vec![person("Pat Manager", "Engineering Manager")],
+            lookup_deferred: false,
+            note: None,
+            checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
+        };
+        let legacy_tiers = reach_tiers(Some(&legacy), None, "Example Co", &[]);
+        assert_eq!(names(&legacy_tiers.hiring_managers), ["Pat Manager"]);
+        assert!(legacy_tiers.company_general.is_empty());
     }
 
     #[test]
@@ -2463,6 +3150,8 @@ mod tests {
                 primarily_frontend: false,
                 us_location: true,
                 advisory: Vec::new(),
+                requirements: Vec::new(),
+                work: Vec::new(),
             },
         }
     }
@@ -2527,6 +3216,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at.parse().unwrap(),
             updated_at: at.parse().unwrap(),
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let post = || About::Post("https://www.linkedin.com/feed/update/urn:li:activity:1/".into());
         let drafts = [
@@ -2568,6 +3260,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: read,
             updated_at: read,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let first = store.add_draft(&inmail("one")).unwrap().unwrap();
         let second = store.add_draft(&inmail("two")).unwrap().unwrap();
@@ -2601,18 +3296,27 @@ mod tests {
             poster_url: Some("https://www.linkedin.com/in/sam-poster/".into()),
             headline: "Engineer at Example Co".into(),
             degree: Some("2nd".into()),
-            text: "We are hiring a backend engineer.".into(),
+            text: "We are hiring a backend engineer. Apply: https://jobs.example.test/1".into(),
             complete: true,
+            links: vec!["https://jobs.example.test/1".into()],
         };
         store.save_post_reading(link, &post, at).unwrap();
         assert_eq!(store.post_reading(link).unwrap(), Some(post.clone()));
-        // A later reading replaces the earlier one.
+        // A later reading replaces the earlier one, and its links with it.
         let longer = Post {
-            text: "We are hiring a backend engineer in Seattle.".into(),
+            text: "We are hiring a backend engineer in Seattle. Apply: lnkd.in/abc".into(),
+            links: vec!["https://example.test/form".into()],
             ..post
         };
         store.save_post_reading(link, &longer, at).unwrap();
-        assert_eq!(store.post_reading(link).unwrap(), Some(longer));
+        assert_eq!(store.post_reading(link).unwrap(), Some(longer.clone()));
+        assert_eq!(store.post_readings().unwrap().get(link), Some(&longer));
+        // A post read before links were kept gives the addresses written in its text.
+        store.db.execute("UPDATE post_readings SET links = '[]'", []).unwrap();
+        assert_eq!(
+            store.post_reading(link).unwrap().unwrap().links,
+            ["https://lnkd.in/abc"]
+        );
         assert!(post_without_a_page("https://www.linkedin.com/search/results/content/?keywords=hiring").is_some());
         assert_eq!(post_without_a_page(link), None);
     }
@@ -2671,44 +3375,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_post_stays_rejected_when_the_sheet_still_says_not_started() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
-        let post = |outreach: Outreach| HiringPost {
-            post_link: "https://www.linkedin.com/posts/sam-poster_1/".into(),
-            role: "Backend Engineer".into(),
-            found_at: "2026-11-23T17:00:00Z".parse().unwrap(),
-            poster: "Sam Poster".into(),
-            company: "Example Co".into(),
-            score: 82,
-            variant: "Backend/Infra".into(),
-            outreach,
-            notes: None,
-        };
-        let sheet = |outreach: Outreach| crate::tracker::Tracker {
-            postings: Vec::new(),
-            applications: Vec::new(),
-            hiring_posts: vec![post(outreach)],
-            unreadable: Vec::new(),
-        };
-        let status = |store: &Store| store.hiring_posts().unwrap()[0].outreach;
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        store
-            .set_post_outreach(&post(Outreach::NotStarted).post_link, Outreach::Skipped)
-            .unwrap();
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        assert_eq!(status(&store), Outreach::Skipped);
-        // Taken back, it is found again; a note the sheet says went out moves it on.
-        store
-            .set_post_outreach(&post(Outreach::NotStarted).post_link, Outreach::NotStarted)
-            .unwrap();
-        store.save_tracker(&sheet(Outreach::NotStarted)).unwrap();
-        assert_eq!(status(&store), Outreach::NotStarted);
-        store.save_tracker(&sheet(Outreach::Sent)).unwrap();
-        assert_eq!(status(&store), Outreach::Sent);
-    }
-
-    #[test]
     fn checks_drafts_and_connections_survive_in_the_store() {
         let scratch = tempfile::tempdir().unwrap();
         let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
@@ -2751,6 +3417,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let id = store.add_draft(&draft).unwrap().unwrap();
         assert_eq!(store.add_draft(&draft).unwrap(), None);
@@ -2860,6 +3529,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let context = redraft_context("the Backend Engineer role at Example Co", &draft);
         assert!(context.contains("Backend Engineer role at Example Co"));
@@ -2884,6 +3556,9 @@ mod tests {
             status: Outreach::Drafted,
             created_at: at,
             updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         };
         let mut store = Store::open(&database).unwrap();
         let first = store
@@ -2912,5 +3587,61 @@ mod tests {
             Store::open(&database).unwrap().draft(second).unwrap().unwrap().status,
             Outreach::Drafted
         );
+    }
+
+    #[test]
+    fn email_drafts_coexist_with_linkedin_drafts_and_save_gmail_metadata() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let at: Timestamp = "2026-12-03T18:00:00Z".parse().unwrap();
+        let posting = "https://simplify.jobs/p/1";
+        let linkedin_draft = Draft {
+            id: 0,
+            about: About::Posting(posting.into()),
+            person: "Bo Sample".into(),
+            headline: "Storage Engineer".into(),
+            profile_url: "https://www.linkedin.com/in/bo-sample/".into(),
+            slot: Slot::Note,
+            subject: None,
+            text: "Hi Bo, saw the storage role.".into(),
+            status: Outreach::Drafted,
+            created_at: at,
+            updated_at: at,
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
+        };
+        let email_draft = Draft {
+            id: 0,
+            about: About::Posting(posting.into()),
+            person: "Bo Sample".into(),
+            headline: "Storage Engineer".into(),
+            profile_url: "https://www.linkedin.com/in/bo-sample/".into(),
+            slot: Slot::Email,
+            subject: Some("Backend Engineer - Storage".into()),
+            text: "Hi Bo,\n\nI applied to the backend role and attached my resume.".into(),
+            status: Outreach::Drafted,
+            created_at: at,
+            updated_at: at,
+            recipient_email: Some("bo.sample@example.com".into()),
+            gmail_draft_id: None,
+            gmail_account: None,
+        };
+        let li_id = store.add_draft(&linkedin_draft).unwrap().unwrap();
+        let em_id = store.add_draft(&email_draft).unwrap().unwrap();
+        assert_ne!(li_id, em_id);
+        // Duplicate email draft for the same posting + email is ignored.
+        assert_eq!(store.add_draft(&email_draft).unwrap(), None);
+
+        store.save_gmail_draft(em_id, "r-12345", "me@gmail.com", at).unwrap();
+        let saved = store.draft(em_id).unwrap().unwrap();
+        assert_eq!(saved.status, Outreach::Typed);
+        assert_eq!(saved.gmail_draft_id.as_deref(), Some("r-12345"));
+        assert_eq!(saved.gmail_account.as_deref(), Some("me@gmail.com"));
+        // Saving a Gmail draft does not mark the LinkedIn profile as messaged.
+        assert!(messaged(&store.drafts().unwrap()).is_empty());
+        // Email drafts require a subject and do not switch forms.
+        assert!(check_written(None, "Hi Bo.", Slot::Email).is_err());
+        assert_eq!(Slot::Email.switched(), None);
     }
 }

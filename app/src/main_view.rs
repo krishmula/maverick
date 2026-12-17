@@ -25,7 +25,7 @@ use crate::connections::Connections;
 use crate::connections::OpenSetup;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
-use crate::outreach::OutreachView;
+use crate::outreach::{OutreachView, PostsEvent};
 use crate::pane_widths::Pane;
 use crate::report;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
@@ -56,8 +56,8 @@ enum Showing {
     Posts,
     /// What Maverick and the user did with each posting.
     Activity,
-    /// The Google profiles, TickTick, the model and Chrome.
-    Connections,
+    /// Connections to Google, TickTick, the models and Chrome, auto-apply, and today's stats.
+    Settings,
     /// The first-run guide.
     Setup,
 }
@@ -80,6 +80,10 @@ pub struct MainView {
     band: Band,
     /// What the last funnel pass did, for the bar.
     funnel_status: Option<String>,
+    /// A newer GitHub release when one is available.
+    update: Option<maverick_core::update::Release>,
+    pending_funnel: Option<Funnel>,
+    background_started: bool,
     _funnel: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _drift: Task<()>,
@@ -111,7 +115,8 @@ impl MainView {
         let setup = cx.new(|cx| Setup::new(connections.clone(), cx));
         let _subscriptions = vec![
             cx.subscribe_in(&setup, window, |this, _, _: &Finished, window, cx| {
-                this.show(Showing::Connections, window, cx);
+                this.start_pending_background(window, cx);
+                this.show(Showing::Settings, window, cx);
             }),
             cx.subscribe_in(&connections, window, |this, _, _: &OpenSetup, window, cx| {
                 this.show(Showing::Setup, window, cx);
@@ -119,6 +124,18 @@ impl MainView {
             // The bar counts what is due and what waits on a decision.
             cx.observe(&mav, |_, _, cx| cx.notify()),
             cx.observe(&outreach, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &outreach,
+                window,
+                |this, _, event: &PostsEvent, window, cx| match event {
+                    PostsEvent::JobAdded => this.board.update(cx, |board, cx| board.reload(window, cx)),
+                    PostsEvent::ShowJob(address) => {
+                        this.show(Showing::Jobs, window, cx);
+                        this.board
+                            .update(cx, |board, cx| board.select_posting(address, window, cx));
+                    }
+                },
+            ),
             cx.observe_in(&browser, window, |this, browser, window, cx| {
                 this.show_current_tabs(window, cx);
                 // A job's cell turns applied once its application went through.
@@ -176,6 +193,9 @@ impl MainView {
             followed_up: 0,
             band: Band::new(cells),
             funnel_status: None,
+            update: None,
+            pending_funnel: None,
+            background_started: false,
             _funnel: None,
             _subscriptions,
             _drift,
@@ -212,7 +232,7 @@ impl MainView {
                 outreach.reload();
                 cx.notify();
             }),
-            Showing::Connections => self.connections.update(cx, |connections, cx| {
+            Showing::Settings => self.connections.update(cx, |connections, cx| {
                 connections.show_only(None, cx);
                 connections.refresh(window, cx);
             }),
@@ -250,25 +270,31 @@ impl MainView {
                    count: Option<usize>,
                    showing: Showing,
                    cx: &mut Context<Self>| {
+            let active = showing_now == showing;
             let ink = palette.ink;
-            let face = h_flex()
-                .gap(px(5.))
-                .text_color(if showing_now == showing {
-                    palette.ink
-                } else {
-                    palette.faint
-                })
-                .hover(move |face| face.text_color(ink))
-                .child(word)
-                .children(count.map(|count| {
-                    div()
-                        .text_color(palette.faint)
-                        .child(SharedString::from(count.to_string()))
-                }));
+            let accent = palette.accent;
+            let base = h_flex().gap(px(6.)).px(px(9.)).py(px(4.)).rounded(px(2.)).border_1();
+            let face = if active {
+                base.font_weight(FontWeight::SEMIBOLD)
+                    .border_color(palette.line)
+                    .bg(accent)
+                    .text_color(ink)
+            } else {
+                base.border_color(gpui_kit::transparent_black())
+                    .text_color(palette.muted)
+                    .hover(move |face| face.text_color(ink).bg(accent.opacity(0.6)))
+            }
+            .child(word)
+            .children(count.map(|count| {
+                div()
+                    .text_color(if active { palette.ink } else { palette.faint })
+                    .child(SharedString::from(count.to_string()))
+            }));
             ui::button(id, name, face)
                 .on_click(cx.listener(move |this, _, window, cx| this.show(showing, window, cx)))
                 .into_any_element()
         };
+        let sep = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette.line);
         let tabs = match self.browser.read(cx).state() {
             BrowserState::Connected { tabs } => Some(tabs.len()),
             BrowserState::Disconnected => None,
@@ -278,7 +304,8 @@ impl MainView {
             .pr(px(14.))
             .child(
                 h_flex()
-                    .gap_5()
+                    .gap_4()
+                    .items_center()
                     .child(
                         h_flex().ml_1().gap(px(6.)).child(self.icon_picker(palette, cx)).child(
                             div()
@@ -289,9 +316,11 @@ impl MainView {
                                 .child("MAVERICK"),
                         ),
                     )
+                    .child(sep())
                     .child(
                         h_flex()
-                            .gap_4()
+                            .gap_1()
+                            .items_center()
                             .child({
                                 let pending = self.board.read(cx).pending(cx);
                                 tab(
@@ -327,7 +356,8 @@ impl MainView {
             )
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap_3()
+                    .items_center()
                     .min_w_0()
                     .children(self.funnel_status.clone().map(|status| {
                         let tip = SharedString::from(status.clone());
@@ -340,21 +370,70 @@ impl MainView {
                                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                             })
                             .text_xs()
-                            .text_color(palette.faint)
+                            .text_color(palette.muted)
                             .max_w(px(380.))
                             .truncate()
                             .child(status)
                     }))
+                    .children(self.update.clone().map(|release| {
+                        let url = release.url.clone();
+                        let label = format!("update v{}", release.version);
+                        ui::button(
+                            "update-available",
+                            format!("Download Maverick v{}", release.version),
+                            ui::caps(label).text_color(palette.signal(Signal::Done)),
+                        )
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
+                        })
+                    }))
                     .child(self.link(palette, cx))
+                    .child(sep())
                     .child(tab(
-                        "show-connections",
-                        "Connections".to_owned(),
-                        "connections",
+                        "show-settings",
+                        "Settings".to_owned(),
+                        "settings",
                         None,
-                        Showing::Connections,
+                        Showing::Settings,
                         cx,
                     )),
             )
+    }
+
+    /// Starts the funnel and outreach schedules, or holds them until first-run Setup finishes.
+    pub fn start_background(&mut self, funnel: Option<Funnel>, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_for_update(cx);
+        self.pending_funnel = funnel;
+        if self.showing != Showing::Setup {
+            self.start_pending_background(window, cx);
+        }
+    }
+
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        let background = self.browser.read(cx).background();
+        let checked = background.spawn(maverick_core::update::check(env!("CARGO_PKG_VERSION")));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(release)) = checked.await {
+                this.update(cx, |this, cx| {
+                    this.update = Some(release);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_pending_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.background_started {
+            return;
+        }
+        if let Some(funnel) = self.pending_funnel.take() {
+            self.background_started = true;
+            self.run_funnel(funnel, window, cx);
+            self.run_outreach(window, cx);
+            self.run_telegram(window, cx);
+        }
     }
 
     /// Runs the funnel a minute from now and then every hour, and shows what each pass found.
@@ -492,6 +571,7 @@ impl MainView {
                 .gap(px(9.))
                 .px(px(14.))
                 .py(px(7.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::square(palette.signal(signal)).mt(px(6.)))
@@ -625,8 +705,8 @@ impl MainView {
                         .child(ui::serif(title.to_owned()).text_color(palette.ink))
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .line_height(px(15.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
                                 .text_color(palette.muted)
                                 .child(SharedString::from(why.to_owned())),
                         ),
@@ -796,7 +876,7 @@ pub(crate) fn header(tag: &str, title: &str, score: Option<Option<u8>>, palette:
                 .flex_1()
                 .min_w_0()
                 .gap(px(7.))
-                .child(h_flex().child(ui::boxed(tag, palette.faint).truncate()))
+                .child(h_flex().child(ui::boxed(tag, palette.muted).truncate()))
                 .child(
                     div()
                         .font_family(ui::SERIF)
@@ -866,7 +946,7 @@ impl Render for MainView {
                 div().flex_1().min_h_0().child(self.outreach.clone()).into_any_element()
             } else if self.showing == Showing::Activity {
                 div().flex_1().min_h_0().child(self.activity.clone()).into_any_element()
-            } else if self.showing == Showing::Connections {
+            } else if self.showing == Showing::Settings {
                 div()
                     .flex_1()
                     .min_h_0()

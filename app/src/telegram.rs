@@ -1047,7 +1047,10 @@ mod tests {
         let edited = fake.got("editMessageText");
         let last = edited.iter().rfind(about_ready).unwrap();
         let text = last["text"].as_str().unwrap();
-        assert!(text.contains("\n\nApproved. ") || text.contains("\n\nIn Errors: "), "{text}");
+        assert!(
+            text.contains("\n\nApproved. ") || text.contains("\n\nIn Errors: "),
+            "{text}"
+        );
         assert!(!last.to_string().contains("\"Approve\""));
 
         // The Activity log says the user approved it, the same as a click does.

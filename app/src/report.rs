@@ -233,8 +233,8 @@ pub fn sections(report: &Report, palette: &Palette) -> Div {
                 .child(
                     div()
                         .font_family(ui::MONO)
-                        .text_size(px(11.))
-                        .line_height(px(15.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
                         .text_color(palette.muted)
                         .child(SharedString::from(listed(&plain))),
                 )
@@ -279,8 +279,8 @@ fn line(signal: Signal, title: &str, why: String, palette: &Palette) -> Div {
                 .children((!why.is_empty()).then(|| {
                     div()
                         .font_family(ui::MONO)
-                        .text_size(px(11.))
-                        .line_height(px(15.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
                         .text_color(palette.muted)
                         .child(SharedString::from(why))
                 })),

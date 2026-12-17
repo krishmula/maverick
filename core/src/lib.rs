@@ -10,6 +10,8 @@ pub mod calendar;
 pub mod chats;
 pub mod credentials;
 pub mod description;
+pub mod eightfold;
+pub mod email;
 pub mod extension;
 pub mod funnel;
 pub mod google;
@@ -25,17 +27,21 @@ pub mod mav;
 pub mod model;
 pub mod outreach;
 pub mod page;
+pub mod paste;
 pub mod platform;
 pub mod providers;
 pub mod relay;
+pub mod resumes;
 pub mod rules;
 pub mod score;
 pub mod sheet;
+pub mod stats;
 pub mod store;
 pub mod telegram;
 pub mod text;
 pub mod ticktick;
 pub mod tracker;
+pub mod update;
 pub mod voice;
 pub mod workday;
 pub mod xlsx;
@@ -57,6 +63,11 @@ pub fn database_path() -> Option<PathBuf> {
 /// The user's standard answers for application forms.
 pub fn answers_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("answers.json"))
+}
+
+/// The user's outreach and application voice rules and examples.
+pub fn voice_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("voice.json"))
 }
 
 /// The socket the app listens on and the relay connects to.

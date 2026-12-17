@@ -1,13 +1,17 @@
-//! Sign-in codes that a site emails to the user, read from their connected Gmail.
+//! Gmail helpers: reading sign-in codes from connected Gmail and creating Gmail drafts
+//! (with an optional resume attachment) without sending.
 
+use std::path::Path;
 use std::time::Duration;
 
+use base64::Engine as _;
 use jiff::Timestamp;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::google::{self, Client, GMAIL_READ};
+use crate::google::{self, Account, Client, GMAIL_COMPOSE, GMAIL_READ};
 
 const MESSAGES: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+const DRAFTS: &str = "https://gmail.googleapis.com/gmail/v1/users/me/drafts";
 /// How long a site may take to send the code.
 const CODE_WAIT: Duration = Duration::from_secs(90);
 
@@ -47,6 +51,169 @@ pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<
     Ok(None)
 }
 
+/// An outgoing email to save into Gmail's Drafts folder. Maverick never sends it directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailDraft<'a> {
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    pub attachment: Option<&'a Path>,
+}
+
+/// A draft created in Gmail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedDraft {
+    pub id: String,
+    pub account: String,
+}
+
+impl SavedDraft {
+    /// Opens Gmail's Drafts view in the browser signed in to `account`.
+    pub fn drafts_url(&self) -> String {
+        gmail_drafts_url(&self.account)
+    }
+}
+
+/// The Gmail Drafts address for `account`.
+pub fn gmail_drafts_url(account: &str) -> String {
+    format!(
+        "https://mail.google.com/mail/u/?authuser={}#drafts",
+        crate::http::form_encoded(account)
+    )
+}
+
+/// Picks which connected Google profile receives new Gmail drafts: the one marked `sends_email`,
+/// otherwise the first connected profile that has `GMAIL_COMPOSE`.
+pub fn draft_account(accounts: &[Account]) -> Result<Account, String> {
+    if accounts.is_empty() {
+        return Err("No Google profile is connected. Connect one in Settings, under Connections.".into());
+    }
+    if let Some(chosen) = accounts.iter().find(|account| account.sends_email) {
+        if chosen.can(GMAIL_COMPOSE) {
+            return Ok(chosen.clone());
+        }
+        return Err(format!(
+            "{} needs Gmail draft permission. Sign in again for {} in Settings, under Connections.",
+            chosen.name(),
+            chosen.name()
+        ));
+    }
+    if let Some(ready) = accounts.iter().find(|account| account.can(GMAIL_COMPOSE)) {
+        return Ok(ready.clone());
+    }
+    Err(
+        "None of your Google profiles has Gmail draft permission yet. Sign in again in Settings, under Connections."
+            .into(),
+    )
+}
+
+/// Creates a Gmail draft in the chosen connected Profile, attaching `draft.attachment` if present.
+/// Never sends the email.
+pub async fn create_draft(draft: &EmailDraft<'_>) -> Result<SavedDraft, String> {
+    let file = google::accounts_path().ok_or("this system has no application data directory")?;
+    let accounts = google::accounts(&file)?;
+    let account = draft_account(&accounts)?;
+    let client = Client::stored().await?.ok_or("Google is not set up")?;
+    let token = google::access_token(&client, &account.email).await?;
+    let raw = build_mime_message(&account.email, draft)?;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+    let payload = json!({
+        "message": {
+            "raw": encoded,
+        }
+    });
+    let reply = google::call(&token, "POST", DRAFTS, Some(&payload)).await?;
+    let id = reply["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Gmail did not return a draft id")?
+        .to_owned();
+    Ok(SavedDraft {
+        id,
+        account: account.email,
+    })
+}
+
+/// Builds an RFC 2822 MIME message (plain text, or `multipart/mixed` when an attachment is given).
+pub fn build_mime_message(from: &str, draft: &EmailDraft<'_>) -> Result<String, String> {
+    let clean_header = |value: &str| value.replace(['\r', '\n'], " ").trim().to_owned();
+    let to = clean_header(draft.to);
+    if to.is_empty() || !to.contains('@') {
+        return Err("the email draft has no valid recipient address".into());
+    }
+    let from = clean_header(from);
+    let subject = encode_header(&clean_header(draft.subject));
+    let body = draft.body.replace("\r\n", "\n").replace('\n', "\r\n");
+
+    let Some(path) = draft.attachment else {
+        return Ok(format!(
+            "From: {from}\r\n\
+             To: {to}\r\n\
+             Subject: {subject}\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=\"UTF-8\"\r\n\
+             \r\n\
+             {body}\r\n"
+        ));
+    };
+
+    let bytes = std::fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.replace(['"', '\r', '\n', '\\'], "_"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "resume.pdf".to_owned());
+    let content_type = if filename.to_ascii_lowercase().ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    };
+    let boundary = format!("maverick-boundary-{:016x}", fastrand::u64(..));
+    let encoded_attachment = wrap_base64(&base64::engine::general_purpose::STANDARD.encode(&bytes));
+    Ok(format!(
+        "From: {from}\r\n\
+         To: {to}\r\n\
+         Subject: {subject}\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\
+         \r\n\
+         --{boundary}\r\n\
+         Content-Type: text/plain; charset=\"UTF-8\"\r\n\
+         Content-Transfer-Encoding: 8bit\r\n\
+         \r\n\
+         {body}\r\n\
+         --{boundary}\r\n\
+         Content-Type: {content_type}; name=\"{filename}\"\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         {encoded_attachment}\r\n\
+         --{boundary}--\r\n"
+    ))
+}
+
+/// Encodes non-ASCII header values using RFC 2047 UTF-8 Base64 so subjects render cleanly everywhere.
+fn encode_header(value: &str) -> String {
+    if value.is_ascii() {
+        value.to_owned()
+    } else {
+        format!(
+            "=?UTF-8?B?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+        )
+    }
+}
+
+fn wrap_base64(encoded: &str) -> String {
+    encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ASCII"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 /// The code in a Gmail message, if it arrived after `since`.
 fn code_after(message: &Value, since: Timestamp) -> Option<String> {
     let arrived: i64 = message["internalDate"].as_str()?.parse().ok()?;
@@ -58,7 +225,6 @@ fn code_after(message: &Value, since: Timestamp) -> Option<String> {
 
 /// Every text part of a message payload, decoded.
 fn body(part: &Value) -> String {
-    use base64::Engine as _;
     let own = part["body"]["data"]
         .as_str()
         .filter(|_| part["mimeType"].as_str().is_some_and(|kind| kind.starts_with("text/")))
@@ -103,5 +269,69 @@ mod tests {
             code_after(&message, Timestamp::from_millisecond(500).unwrap()),
             Some("123456".into())
         );
+    }
+
+    #[test]
+    fn mime_builder_handles_plain_and_pdf_attachments() {
+        let plain = build_mime_message(
+            "me@example.com",
+            &EmailDraft {
+                to: "ada@stripe.com",
+                subject: "Backend Engineer role",
+                body: "Hi Ada,\n\nI applied to the role.",
+                attachment: None,
+            },
+        )
+        .unwrap();
+        assert!(plain.contains("From: me@example.com\r\n"));
+        assert!(plain.contains("To: ada@stripe.com\r\n"));
+        assert!(plain.contains("Subject: Backend Engineer role\r\n"));
+        assert!(plain.contains("Hi Ada,\r\n\r\nI applied to the role."));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let pdf = scratch.path().join("Krishna Resume.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 fake resume bytes").unwrap();
+        let with_pdf = build_mime_message(
+            "me@example.com",
+            &EmailDraft {
+                to: "ada@stripe.com",
+                subject: "Backend Engineer — Systems",
+                body: "Hi Ada, resume attached.",
+                attachment: Some(&pdf),
+            },
+        )
+        .unwrap();
+        assert!(with_pdf.contains("Content-Type: multipart/mixed; boundary=\"maverick-boundary-"));
+        assert!(with_pdf.contains("Subject: =?UTF-8?B?"));
+        assert!(with_pdf.contains("Content-Type: application/pdf; name=\"Krishna Resume.pdf\""));
+        assert!(with_pdf.contains("Content-Disposition: attachment; filename=\"Krishna Resume.pdf\""));
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 fake resume bytes");
+        assert!(with_pdf.contains(&expected_b64));
+    }
+
+    #[test]
+    fn draft_account_prefers_marked_profile_and_requires_compose_scope() {
+        let plain = Account {
+            email: "old@example.com".into(),
+            scopes: vec![GMAIL_READ.into()],
+            ..Account::default()
+        };
+        let ready = Account {
+            email: "work@example.com".into(),
+            scopes: vec![GMAIL_READ.into(), GMAIL_COMPOSE.into()],
+            ..Account::default()
+        };
+        let marked = Account {
+            email: "personal@example.com".into(),
+            scopes: vec![GMAIL_READ.into(), GMAIL_COMPOSE.into()],
+            sends_email: true,
+            ..Account::default()
+        };
+        assert!(draft_account(std::slice::from_ref(&plain)).is_err());
+        assert_eq!(
+            draft_account(&[plain.clone(), ready.clone()]).unwrap().email,
+            "work@example.com"
+        );
+        assert_eq!(draft_account(&[ready, marked]).unwrap().email, "personal@example.com");
     }
 }

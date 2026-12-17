@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::text::{decoded, plain};
-use crate::{apply, ashby, greenhouse, workday};
+use crate::{apply, ashby, eightfold, greenhouse, workday};
 
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)";
@@ -26,6 +26,7 @@ pub enum Source {
     Lever,
     Workday,
     Amazon,
+    Eightfold,
 }
 
 impl Source {
@@ -38,6 +39,7 @@ impl Source {
             _ if ashby::is_posting(address) => Self::Ashby,
             _ if greenhouse::is_posting(address) => Self::Greenhouse,
             _ if workday::is_posting(address) => Self::Workday,
+            _ if eightfold::is_posting(address) => Self::Eightfold,
             _ => return None,
         })
     }
@@ -59,6 +61,8 @@ pub struct Description {
     pub text: String,
     /// The posting's own address, when the source is a board that links to it.
     pub address: Option<String>,
+    /// The hiring company's name, when the source gives one.
+    pub company: Option<String>,
 }
 
 /// Reads the posting at `address`. An address no source covers is an error.
@@ -104,6 +108,11 @@ pub async fn fetch(address: &str) -> Result<Fetched, String> {
             let api = format!("https://www.amazon.jobs/en/search.json?job_id_icims[]={id}&result_limit=5");
             let (status, body) = get(&api).await?;
             amazon_reply(status, &body, id)
+        }
+        Source::Eightfold => {
+            let api = eightfold::job_data_address(address).ok_or("not an Eightfold posting")?;
+            let (status, body) = get(&api).await?;
+            eightfold_reply(status, &body)
         }
     }
 }
@@ -199,6 +208,7 @@ fn simplify(status: u16, page: &str) -> Result<Fetched, String> {
         location: (!locations.is_empty()).then(|| locations.join("; ")),
         text: text.trim().to_owned(),
         address: None,
+        company: text_of(&posting["job"]["company"]["name"]),
     })
 }
 
@@ -248,6 +258,7 @@ fn ashby_page(status: u16, page: &str) -> Result<Fetched, String> {
         location: (!places.is_empty()).then(|| places.join("; ")),
         text,
         address: None,
+        company: text_of(&data["organization"]["name"]),
     })
 }
 
@@ -270,6 +281,7 @@ fn greenhouse_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: text_of(&job["location"]["name"]),
         text: plain(&decoded(job["content"].as_str().unwrap_or(""))),
         address: None,
+        company: text_of(&job["company_name"]),
     })
 }
 
@@ -309,6 +321,7 @@ fn lever_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: text_of(&posting["categories"]["location"]),
         text,
         address: None,
+        company: None,
     })
 }
 
@@ -336,6 +349,36 @@ fn workday_reply(status: u16, body: &str) -> Result<Fetched, String> {
         location: (!places.is_empty()).then(|| places.join("; ")),
         text: plain(info["jobDescription"].as_str().unwrap_or("")),
         address: None,
+        // Workday adds a legal suffix after an underscore, such as `Example, Inc._USA Company`.
+        company: text_of(&reply["hiringOrganization"]["name"])
+            .map(|name| name.split('_').next().unwrap_or_default().trim().to_owned())
+            .filter(|name| !name.is_empty()),
+    })
+}
+
+// Eightfold: the posting's public data, which the career site's own pages read.
+
+fn eightfold_reply(status: u16, body: &str) -> Result<Fetched, String> {
+    if status == 404 {
+        return Ok(Fetched::Closed);
+    }
+    let posting = json(status, body)?;
+    let places: Vec<String> = posting["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(text_of)
+        .collect();
+    open(Description {
+        title: text_of(&posting["posting_name"])
+            .or_else(|| text_of(&posting["name"]))
+            .unwrap_or_default(),
+        location: (!places.is_empty())
+            .then(|| places.join("; "))
+            .or_else(|| text_of(&posting["location"])),
+        text: plain(posting["job_description"].as_str().unwrap_or("")),
+        address: None,
+        company: None,
     })
 }
 
@@ -371,6 +414,7 @@ fn amazon_reply(status: u16, body: &str, id: &str) -> Result<Fetched, String> {
         location: text_of(&job["normalized_location"]).or_else(|| text_of(&job["location"])),
         text,
         address: None,
+        company: Some("Amazon".to_owned()),
     })
 }
 
@@ -461,6 +505,10 @@ mod tests {
                 "https://www.amazon.jobs/en/jobs/3012345/software-dev-engineer",
                 Some(Source::Amazon),
             ),
+            (
+                "https://example.eightfold.ai/careers/job/137484449509",
+                Some(Source::Eightfold),
+            ),
             ("https://careers.example.com/jobs/42", None),
         ];
         for (address, source) in cases {
@@ -501,11 +549,13 @@ mod tests {
             "desirable": ["Kubernetes"],
             "locations": [{ "value": "Austin, TX" }, { "value": "Remote in USA" }],
             "url": "https://simplify.jobs/jobs/click/1",
+            "job": { "company": { "name": "Example Co" } },
         } } } });
         let page = format!("<html><script id=\"__NEXT_DATA__\" type=\"application/json\">{data}</script></html>");
         let got = description(simplify(200, &page).unwrap());
         assert_eq!(got.title, "Backend Engineer");
         assert_eq!(got.location.as_deref(), Some("Austin, TX; Remote in USA"));
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
         assert!(got.text.starts_with("We are looking"));
         assert!(
             got.text
@@ -522,7 +572,7 @@ mod tests {
 
     #[test]
     fn an_ashby_page_gives_the_posting_and_a_null_posting_is_closed() {
-        let data = json!({ "organization": {}, "posting": {
+        let data = json!({ "organization": { "name": "Example Co" }, "posting": {
             "title": "Platform Engineer",
             "locationName": "New York",
             "secondaryLocationNames": ["Remote - US"],
@@ -535,6 +585,7 @@ mod tests {
         assert_eq!(got.title, "Platform Engineer");
         assert_eq!(got.location.as_deref(), Some("New York; Remote - US"));
         assert!(got.text.ends_with("Workplace: Hybrid"));
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
 
         let closed = format!(
             "<script>\n  window.__appData = {};\n</script>",
@@ -547,11 +598,13 @@ mod tests {
     fn greenhouse_content_is_unescaped_before_its_markup_is_removed() {
         let body = json!({
             "title": "Software Engineer",
+            "company_name": "Example Co",
             "location": { "name": "Remote" },
             "content": format!("&lt;p&gt;{FILLER} &amp;amp; more&lt;/p&gt;"),
         });
         let got = description(greenhouse_reply(200, &body.to_string()).unwrap());
         assert!(got.text.ends_with("AWS. & more"), "{}", got.text);
+        assert_eq!(got.company.as_deref(), Some("Example Co"));
         assert_eq!(greenhouse_reply(404, ""), Ok(Fetched::Closed));
     }
 
@@ -577,11 +630,10 @@ mod tests {
     fn workday_and_amazon_say_closed_when_the_posting_is_gone() {
         let open_job = json!({ "jobPostingInfo": {
             "title": "Engineer", "location": "Austin", "canApply": true, "jobDescription": format!("<p>{FILLER}</p>"),
-        } });
-        assert_eq!(
-            description(workday_reply(200, &open_job.to_string()).unwrap()).title,
-            "Engineer"
-        );
+        }, "hiringOrganization": { "name": "Example, Inc._USA Company" } });
+        let got = description(workday_reply(200, &open_job.to_string()).unwrap());
+        assert_eq!(got.title, "Engineer");
+        assert_eq!(got.company.as_deref(), Some("Example, Inc."));
         let shut = json!({ "jobPostingInfo": { "title": "Engineer", "canApply": false } });
         assert_eq!(workday_reply(200, &shut.to_string()), Ok(Fetched::Closed));
 
@@ -595,6 +647,21 @@ mod tests {
         }] });
         let got = description(amazon_reply(200, &hit.to_string(), "3012345").unwrap());
         assert!(got.text.ends_with("Basic qualifications:\n- 1+ years of coding"));
+    }
+
+    #[test]
+    fn eightfold_reads_the_posting_and_says_closed_on_404() {
+        let posting = json!({
+            "name": "Engineer II", "posting_name": "Engineer", "location": "Austin",
+            "locations": ["Austin, Texas, United States", "Remote"],
+            "job_description": format!("<p>{FILLER}</p>"),
+        });
+        let got = description(eightfold_reply(200, &posting.to_string()).unwrap());
+        assert_eq!(got.title, "Engineer");
+        assert_eq!(got.location.as_deref(), Some("Austin, Texas, United States; Remote"));
+        assert!(got.text.starts_with("We are looking"), "{}", got.text);
+        let gone = json!({ "message": "Job with ID 1 not found" });
+        assert_eq!(eightfold_reply(404, &gone.to_string()), Ok(Fetched::Closed));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use crate::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
@@ -230,6 +230,97 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX activity_by_address ON activity (address);
 ",
+    // The sweep once left posts whose author works elsewhere in Found. It now rejects them.
+    "
+    UPDATE hiring_posts SET outreach = 'skipped'
+    WHERE outreach = 'not_started'
+        AND (notes LIKE 'Poster check failed:%' OR notes LIKE 'Poster check unclear:%');
+",
+    // Posts the tracker sheet's earlier agent logged were never read by Maverick, so no one checked
+    // where their posters work. They leave Found for Rejected, where the user can restore one.
+    "
+    UPDATE hiring_posts SET outreach = 'skipped'
+    WHERE outreach = 'not_started'
+        AND NOT EXISTS (SELECT 1 FROM post_readings WHERE post_readings.post_link = hiring_posts.post_link);
+",
+    "
+    CREATE TABLE resumes (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE,
+        variants TEXT NOT NULL,
+        is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
+        added_at TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX one_default_resume ON resumes (is_default) WHERE is_default = 1;
+
+    CREATE TABLE resume_picks (
+        address TEXT PRIMARY KEY,
+        resume_id INTEGER NOT NULL REFERENCES resumes (id) ON DELETE CASCADE
+    ) STRICT;
+",
+    "
+    ALTER TABLE post_readings ADD COLUMN links TEXT NOT NULL DEFAULT '[]';
+",
+    "
+    CREATE TABLE person_emails (
+        person_key TEXT PRIMARY KEY,
+        email TEXT,
+        status TEXT NOT NULL CHECK (status IN ('verified', 'likely', 'not_found')),
+        source TEXT NOT NULL
+            CHECK (source IN ('post_text', 'posting_text', 'connections', 'linkedin', 'github', 'apollo', 'hunter', 'pattern')),
+        checked_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE company_domains (
+        company TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        pattern TEXT,
+        found_at TEXT NOT NULL
+    ) STRICT;
+",
+    "
+    CREATE TABLE outreach_drafts_email (
+        id INTEGER PRIMARY KEY,
+        about_kind TEXT NOT NULL CHECK (about_kind IN ('posting', 'post')),
+        about TEXT NOT NULL,
+        person TEXT NOT NULL,
+        headline TEXT NOT NULL,
+        profile_url TEXT NOT NULL,
+        slot TEXT NOT NULL CHECK (slot IN ('note', 'message', 'inmail', 'email')),
+        text TEXT NOT NULL,
+        status TEXT NOT NULL
+            CHECK (status IN ('not_started', 'skipped', 'drafted', 'typed', 'sent', 'replied')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        subject TEXT,
+        recipient_email TEXT,
+        gmail_draft_id TEXT,
+        gmail_account TEXT
+    ) STRICT;
+    INSERT INTO outreach_drafts_email
+        (id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject)
+        SELECT id, about_kind, about, person, headline, profile_url, slot, text, status, created_at, updated_at, subject
+        FROM outreach_drafts;
+    DROP TABLE outreach_drafts;
+    ALTER TABLE outreach_drafts_email RENAME TO outreach_drafts;
+    CREATE UNIQUE INDEX outreach_drafts_linkedin
+        ON outreach_drafts (about, profile_url) WHERE slot != 'email';
+    CREATE UNIQUE INDEX outreach_drafts_email_unique
+        ON outreach_drafts (about, recipient_email) WHERE slot = 'email';
+",
+    "
+    ALTER TABLE outreach_checks ADD COLUMN hiring_managers TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE outreach_checks ADD COLUMN lookup_deferred INTEGER NOT NULL DEFAULT 0;
+",
+    "
+    CREATE TABLE posting_breakdowns (
+        posting_link TEXT PRIMARY KEY,
+        requirements TEXT NOT NULL,
+        work TEXT NOT NULL,
+        scored_at TEXT NOT NULL
+    ) STRICT;
+",
     "
     CREATE TABLE telegram_chat (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -268,15 +359,26 @@ impl Store {
         let mut db = Connection::open(path)?;
         // The app and a funnel pass each open the store. A short wait lets one finish its write.
         db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        // The switch to WAL takes the database alone and skips the busy wait, so a new database
+        // that another opener holds is tried again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(error) = db.pragma_update(None, "journal_mode", "WAL") {
+            let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+            if !busy || std::time::Instant::now() > deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         db.pragma_update(None, "foreign_keys", true)?;
-        let applied: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // Two openers can race on a new schema version, so each one takes the write lock before
+        // it reads the version it has to bring up to date.
+        let step = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let applied: u32 = step.pragma_query_value(None, "user_version", |row| row.get(0))?;
         for (version, migration) in (1u32..).zip(MIGRATIONS).skip(applied as usize) {
-            let step = db.transaction()?;
             step.execute_batch(migration)?;
             step.pragma_update(None, "user_version", version)?;
-            step.commit()?;
         }
+        step.commit()?;
         Ok(Self { db })
     }
 
@@ -327,30 +429,6 @@ impl Store {
                     sent.applied_on.to_string(),
                     sent.status.as_str(),
                     sent.notes,
-                ])?;
-            }
-
-            let mut hiring_post = write.prepare(
-                "INSERT INTO hiring_posts (post_link, role, found_at, poster, company, score, variant, outreach, notes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT (post_link, role) DO UPDATE SET
-                     found_at = excluded.found_at, poster = excluded.poster, company = excluded.company,
-                     score = excluded.score, variant = excluded.variant, notes = excluded.notes,
-                     -- A sheet row saying not started never undoes what the user did in Maverick, such as a rejection.
-                     outreach = CASE WHEN excluded.outreach = 'not_started' THEN hiring_posts.outreach
-                                     ELSE excluded.outreach END",
-            )?;
-            for post in &tracker.hiring_posts {
-                hiring_post.execute(params![
-                    post.post_link,
-                    post.role,
-                    post.found_at.to_string(),
-                    post.poster,
-                    post.company,
-                    post.score,
-                    post.variant,
-                    post.outreach.as_str(),
-                    post.notes,
                 ])?;
             }
         }
@@ -632,6 +710,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openers_racing_on_a_new_database_each_get_the_whole_schema() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("maverick.db");
+        let openers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || Store::open(&path).map(|_| ()).map_err(|error| error.to_string()))
+            })
+            .collect();
+        for opener in openers {
+            assert_eq!(opener.join().unwrap(), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_failure_is_kept_until_it_is_cleared_and_a_new_one_replaces_it() {
         let scratch = tempfile::tempdir().unwrap();
         let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
@@ -736,6 +829,109 @@ mod tests {
             .db
             .execute("UPDATE hiring_posts SET outreach = 'typed'", [])
             .unwrap();
+    }
+
+    #[test]
+    fn found_posts_by_someone_at_another_company_move_to_rejected() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("maverick.db");
+        let before = 12;
+        {
+            let db = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..before] {
+                db.execute_batch(migration).unwrap();
+            }
+            db.pragma_update(None, "user_version", before as u32).unwrap();
+            for (n, outreach, notes) in [
+                (
+                    1,
+                    "not_started",
+                    "Poster check failed: the headline (Recruiter at Agency) names another employer",
+                ),
+                (
+                    2,
+                    "not_started",
+                    "Poster check unclear: the headline (Recruiter) names no employer; no draft",
+                ),
+                (
+                    3,
+                    "not_started",
+                    "Added by you; Poster check failed: the headline (Recruiter at Agency)",
+                ),
+                (
+                    4,
+                    "drafted",
+                    "Poster check failed: the headline (Recruiter at Agency) names another employer",
+                ),
+                (5, "not_started", "From the tracker"),
+            ] {
+                let link = format!("https://example.test/post/{n}");
+                db.execute(
+                    "INSERT INTO hiring_posts (post_link, role, found_at, poster, company, score, variant, outreach, notes)
+                     VALUES (?1, 'Backend Engineer', '2026-11-20T17:00:00Z', 'Sam Poster', 'Example Co', 81,
+                         'Backend/Infra', ?2, ?3)",
+                    params![link, outreach, notes],
+                )
+                .unwrap();
+                // Maverick read each of them, so the later migration for unread posts leaves them alone.
+                db.execute(
+                    "INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at)
+                     VALUES (?1, 'Sam Poster', NULL, 'Recruiter at Agency', NULL, 'Hiring.', '2026-11-20T17:00:00Z')",
+                    [&link],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let states: Vec<String> = store
+            .db
+            .prepare("SELECT outreach FROM hiring_posts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // A post the user added or already drafted for stays where it was.
+        assert_eq!(states, ["skipped", "skipped", "not_started", "drafted", "not_started"]);
+    }
+
+    #[test]
+    fn found_posts_maverick_never_read_move_to_rejected() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("maverick.db");
+        let before = 13;
+        {
+            let db = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..before] {
+                db.execute_batch(migration).unwrap();
+            }
+            db.pragma_update(None, "user_version", before as u32).unwrap();
+            db.execute_batch(
+                "INSERT INTO hiring_posts (post_link, role, found_at, poster, company, score, variant, outreach, notes)
+                 VALUES
+                     ('https://example.test/post/1', 'Engineer', '2026-11-20T17:00:00Z', 'Sam', 'Example Co', 81,
+                         'R', 'not_started', 'From the sheet'),
+                     ('https://example.test/post/2', 'Engineer', '2026-11-20T17:00:00Z', 'Ada', 'Example Co', 81,
+                         'R', 'not_started', NULL),
+                     ('https://example.test/post/3', 'Engineer', '2026-11-20T17:00:00Z', 'Bo', 'Example Co', 81,
+                         'R', 'sent', 'From the sheet');
+                 INSERT INTO post_readings (post_link, poster, poster_url, headline, degree, text, read_at)
+                 VALUES ('https://example.test/post/2', 'Ada', 'https://www.linkedin.com/in/ada/',
+                     'Engineer at Example Co', '2nd', 'We are hiring.', '2026-11-20T17:00:00Z');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let states: Vec<String> = store
+            .db
+            .prepare("SELECT outreach FROM hiring_posts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // A post Maverick read stays in Found, and a note already sent stays sent.
+        assert_eq!(states, ["skipped", "not_started", "sent"]);
     }
 
     #[test]

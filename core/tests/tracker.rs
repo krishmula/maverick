@@ -2,9 +2,7 @@ use std::io::{Cursor, Write};
 
 use jiff::Timestamp;
 use jiff::civil::date;
-use maverick_core::jobs::{
-    Application, ApplicationStatus, Decision, HiringPost, Outreach, Posting, Sponsorship, Stage,
-};
+use maverick_core::jobs::{Application, ApplicationStatus, Decision, Outreach, Posting, Sponsorship, Stage};
 use maverick_core::store::{Store, Summary};
 use maverick_core::tracker::{self, RowProblem, Tracker, TrackerError};
 use zip::ZipWriter;
@@ -252,7 +250,7 @@ fn at(time: &str) -> Timestamp {
 }
 
 #[test]
-fn the_tracker_is_read_from_all_three_tabs() {
+fn the_tracker_is_read_from_the_applications_and_postings_tabs() {
     let tracker = tracker::read(tracker_file()).unwrap();
 
     assert_eq!(
@@ -329,33 +327,11 @@ fn the_tracker_is_read_from_all_three_tabs() {
             },
         ]
     );
-    assert_eq!(
-        tracker.hiring_posts,
-        [
-            HiringPost {
-                post_link: "https://social.example.com/posts/1".into(),
-                role: "Platform Engineer".into(),
-                found_at: at("2026-11-17T08:52:00Z"),
-                poster: "Pat Poster".into(),
-                company: "Example Corp".into(),
-                score: 84,
-                variant: "Resume".into(),
-                outreach: Outreach::Replied,
-                notes: Some("[referral in progress] Asked for a resume.".into()),
-            },
-            HiringPost {
-                post_link: "https://social.example.com/posts/2".into(),
-                role: "ML Infrastructure Engineer".into(),
-                found_at: at("2026-07-04T16:30:00Z"),
-                poster: "Sam Sender".into(),
-                company: "Sample Systems".into(),
-                score: 61,
-                variant: "Resume".into(),
-                outreach: Outreach::NotStarted,
-                notes: None,
-            },
-        ]
-    );
+    // Hiring posts come from Maverick's own sweep, so the tab another tool fills is not read.
+    let imported = Store::open(&tempfile::tempdir().unwrap().path().join("maverick.db"))
+        .and_then(|mut store| store.save_tracker(&tracker).and_then(|()| store.hiring_posts()))
+        .unwrap();
+    assert!(imported.is_empty());
 }
 
 #[test]
@@ -364,12 +340,10 @@ fn a_row_that_cannot_be_read_is_reported_and_the_rest_are_kept() {
     applications[2][2] = Text("Ghosted");
     let mut postings = posting_rows();
     postings[1][8] = Number("82.5");
-    let mut hiring_posts = hiring_post_rows();
-    hiring_posts[2][1] = Text("2026-07-04 09:30 PT");
     let file = workbook(&[
         ("Sheet1", applications),
         ("Found", postings),
-        ("Hiring Posts", hiring_posts),
+        ("Hiring Posts", hiring_post_rows()),
     ]);
 
     let tracker = tracker::read(file).unwrap();
@@ -387,32 +361,23 @@ fn a_row_that_cannot_be_read_is_reported_and_the_rest_are_kept() {
                 row: 2,
                 problem: r#"the score "82.5" is not a whole number from 0 to 100"#.into()
             },
-            RowProblem {
-                sheet: "Hiring Posts",
-                row: 3,
-                problem: r#""2026-07-04 09:30 PT" is not a web address"#.into()
-            },
         ]
     );
     let kept_rows: Vec<u32> = tracker.applications.iter().filter_map(|sent| sent.sheet_row).collect();
     assert_eq!(kept_rows, [2, 4, 5]);
     let kept_links: Vec<&str> = tracker.postings.iter().map(|found| found.link.as_str()).collect();
     assert_eq!(kept_links, ["https://links.example.net/b/2"]);
-    let kept_posts: Vec<&str> = tracker
-        .hiring_posts
-        .iter()
-        .map(|post| post.post_link.as_str())
-        .collect();
-    assert_eq!(kept_posts, ["https://social.example.com/posts/1"]);
 }
 
 #[test]
 fn a_missing_tab_or_column_stops_the_import() {
-    let no_posts = workbook(&[("Sheet1", application_rows()), ("Found", posting_rows())]);
+    let no_postings = workbook(&[("Sheet1", application_rows()), ("Hiring Posts", hiring_post_rows())]);
     assert!(matches!(
-        tracker::read(no_posts),
-        Err(TrackerError::MissingSheet("Hiring Posts"))
+        tracker::read(no_postings),
+        Err(TrackerError::MissingSheet("Found"))
     ));
+    // A sheet without the hiring posts tab imports fine.
+    assert!(tracker::read(workbook(&[("Sheet1", application_rows()), ("Found", posting_rows())])).is_ok());
 
     let mut postings = posting_rows();
     postings[0][7] = Text("State");
@@ -455,12 +420,12 @@ fn a_repeated_import_changes_nothing_and_an_edited_row_updates_in_place() {
             applications: vec![(ApplicationStatus::Pending, 3), (ApplicationStatus::Rejected, 1)],
             applications_without_role: 1,
             hiring_posts: vec![
-                (Outreach::NotStarted, 1),
+                (Outreach::NotStarted, 0),
                 (Outreach::Skipped, 0),
                 (Outreach::Drafted, 0),
                 (Outreach::Typed, 0),
                 (Outreach::Sent, 0),
-                (Outreach::Replied, 1),
+                (Outreach::Replied, 0),
             ],
         }
     );
@@ -468,7 +433,6 @@ fn a_repeated_import_changes_nothing_and_an_edited_row_updates_in_place() {
 
     tracker.postings[1].stage = Stage::Skipped;
     tracker.applications[0].status = ApplicationStatus::Rejected;
-    tracker.hiring_posts[1].outreach = Outreach::Drafted;
     let edited = summary_of(&tracker, &mut store);
     assert_eq!(
         edited.postings,
@@ -483,17 +447,6 @@ fn a_repeated_import_changes_nothing_and_an_edited_row_updates_in_place() {
     assert_eq!(
         edited.applications,
         [(ApplicationStatus::Pending, 2), (ApplicationStatus::Rejected, 2)]
-    );
-    assert_eq!(
-        edited.hiring_posts,
-        [
-            (Outreach::NotStarted, 0),
-            (Outreach::Skipped, 0),
-            (Outreach::Drafted, 1),
-            (Outreach::Typed, 0),
-            (Outreach::Sent, 0),
-            (Outreach::Replied, 1)
-        ]
     );
 
     drop(store);

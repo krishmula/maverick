@@ -57,6 +57,15 @@ pub fn apply_ready(count: usize) -> Option<Notice> {
     })
 }
 
+/// The notice for a source of postings that went quiet, such as an email that stopped coming.
+pub fn quiet_source(source: &str, since: &str) -> Notice {
+    Notice {
+        title: format!("No new postings from {source} since {since}"),
+        body: "Settings shows it under Stats. Check that the source still sends postings.".into(),
+        group: "jobs",
+    }
+}
+
 /// The notice for a hiring-post sweep that drafted notes.
 pub fn post_drafts(count: usize) -> Option<Notice> {
     let title = match count {

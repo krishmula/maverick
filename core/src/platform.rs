@@ -6,8 +6,8 @@ use crate::apply::{self, System};
 use crate::jobs::{self, Posting};
 
 /// Where a posting takes applications. Maverick fills and submits forms on Ashby, Greenhouse,
-/// Lever and Workday, fills iCIMS and Amazon Jobs up to the last step, and opens the rest for the
-/// user.
+/// Lever and Workday, fills iCIMS and Amazon Jobs up to the last step and Eightfold up to its Submit,
+/// and opens the rest for the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Platform {
     Ashby,
@@ -16,6 +16,7 @@ pub enum Platform {
     Icims,
     Lever,
     AmazonJobs,
+    Eightfold,
     OracleCloud,
     Simplify,
     LinkedIn,
@@ -23,13 +24,14 @@ pub enum Platform {
 }
 
 impl Platform {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ashby,
         Self::Greenhouse,
         Self::Workday,
         Self::Icims,
         Self::Lever,
         Self::AmazonJobs,
+        Self::Eightfold,
         Self::OracleCloud,
         Self::Simplify,
         Self::LinkedIn,
@@ -46,6 +48,7 @@ impl Platform {
                 System::Workday => Self::Workday,
                 System::Icims => Self::Icims,
                 System::Amazon => Self::AmazonJobs,
+                System::Eightfold => Self::Eightfold,
             };
         }
         let host = host(address);
@@ -78,6 +81,7 @@ impl Platform {
             Self::Icims => "iCIMS",
             Self::Lever => "Lever",
             Self::AmazonJobs => "Amazon Jobs",
+            Self::Eightfold => "Eightfold",
             Self::OracleCloud => "Oracle Cloud",
             Self::Simplify => "Simplify",
             Self::LinkedIn => "LinkedIn",
@@ -122,6 +126,7 @@ mod tests {
                 Platform::OracleCloud,
             ),
             ("https://jobs.lever.co/example/1", Platform::Lever),
+            ("https://example.eightfold.ai/careers/job/123", Platform::Eightfold),
             ("https://simplify.jobs/p/9", Platform::Simplify),
             ("https://careers.example.com/jobs/1", Platform::CompanySite),
         ] {

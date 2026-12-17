@@ -11,7 +11,7 @@ use crate::connections::{Connections, Section};
 use crate::ui::{self, Palette, Signal};
 
 /// The steps, in order, with what each one is for.
-const STEPS: [(Section, &str, &str, bool); 4] = [
+const STEPS: [(Section, &str, &str, bool); 5] = [
     (
         Section::Models,
         "Choose a model",
@@ -37,6 +37,13 @@ const STEPS: [(Section, &str, &str, bool); 4] = [
         "Connect Chrome",
         "Maverick opens job applications and fills their forms in your Chrome, through its extension. You click \
          submit.",
+        false,
+    ),
+    (
+        Section::Answers,
+        "Add your details",
+        "Maverick uses your contact info, target roles and resume to score postings and fill application forms. \
+         Skip this if you only want Mav for planning.",
         false,
     ),
 ];
@@ -94,8 +101,10 @@ impl Setup {
             }
             let _ = std::fs::write(file, "");
         }
-        self.connections
-            .update(cx, |connections, cx| connections.show_only(None, cx));
+        self.connections.update(cx, |connections, cx| {
+            connections.save_answers_if_dirty(cx);
+            connections.show_only(None, cx);
+        });
         cx.emit(Finished);
     }
 
@@ -113,25 +122,34 @@ impl Render for Setup {
         let last = self.step + 1 == STEPS.len();
         let rail = STEPS.iter().enumerate().map(|(index, (part, name, _, _))| {
             let set = self.connections.read(cx).is_set_up(*part, cx);
-            let color = if index == self.step {
+            let active = index == self.step;
+            let color = if active {
                 palette.ink
             } else if set {
                 palette.signal(Signal::Done)
             } else {
-                palette.faint
+                palette.muted
             };
-            ui::button(("setup-step", index), format!("Step {}: {name}", index + 1), {
-                h_flex()
-                    .gap(px(8.))
-                    .py(px(4.))
-                    .child(ui::square(if set {
-                        palette.signal(Signal::Done)
-                    } else {
-                        palette.line
-                    }))
-                    .child(ui::caps(format!("{} {name}", index + 1)).text_color(color))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| this.go(index, window, cx)))
+            let face = h_flex()
+                .gap(px(8.))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(if active {
+                    palette.line
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .child(ui::square(if set {
+                    palette.signal(Signal::Done)
+                } else {
+                    palette.line
+                }))
+                .child(ui::caps(format!("{} {name}", index + 1)).text_color(color));
+            let face = if active { face.bg(palette.accent) } else { face };
+            ui::button(("setup-step", index), format!("Step {}: {name}", index + 1), face)
+                .on_click(cx.listener(move |this, _, window, cx| this.go(index, window, cx)))
         });
         let next_word = if last {
             "finish"
@@ -165,11 +183,12 @@ impl Render for Setup {
             .child(
                 v_flex()
                     .flex_none()
-                    .w(px(220.))
+                    .w(px(230.))
                     .h_full()
-                    .px(px(20.))
-                    .py(px(24.))
-                    .gap(px(6.))
+                    .bg(palette.surface)
+                    .px(px(14.))
+                    .py(px(20.))
+                    .gap(px(4.))
                     .border_r_1()
                     .border_color(palette.line)
                     .child(ui::caps("set up maverick").text_color(palette.muted).pb(px(10.)))
@@ -265,7 +284,7 @@ mod tests {
             assert!(window.try_find("setup-next").is_none());
 
             let models = setup.read(cx).connections.read(cx).models();
-            let ready = HashMap::from([(Provider::Codex, Status::Present("installed".into()))]);
+            let ready = HashMap::from([(Provider::ClaudeCode, Status::Present("installed".into()))]);
             models.update(cx, |models, cx| models.show(ready, Choices::default(), window, cx));
             window.render_frame(cx);
             assert_eq!(window.find("setup-title").label(), Some("Choose a model · ready"));

@@ -13,6 +13,7 @@ use crate::main_view::header;
 use crate::outreach::{OutreachView, draft_state, person_line, verdict_signal};
 use crate::queue::{Run, Step};
 use crate::report;
+use crate::resumes::Library;
 use crate::tabs::host_of;
 use crate::ui::{self, Palette, Signal};
 use crate::verdict::Verdict;
@@ -31,8 +32,10 @@ use maverick_core::jobs::{
 };
 use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
+use maverick_core::paste::{self, Added};
 use maverick_core::platform::{Platform, address_of};
-use maverick_core::score::APPLY_READY;
+use maverick_core::resumes::{self, Reason};
+use maverick_core::score::{self, APPLY_READY, Breakdown, Profile, REVIEW_SCORE, RequirementItem};
 use maverick_core::store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -446,14 +449,15 @@ fn reach_line(check: Option<&Check>, messaged: impl Fn(&Person) -> bool, palette
             .truncate()
             .text_color(palette.faint);
     };
-    let Some(first) = check.people.first().filter(|_| check.verdict.found_people()) else {
+    let all: Vec<&Person> = check.all_people().collect();
+    let Some(first) = all.first().copied().filter(|_| check.verdict.found_people()) else {
         let said = match check.verdict {
             maverick_core::outreach::Verdict::Deferred => "outreach: lookup deferred",
             _ => "outreach: no one, apply cold",
         };
         return ui::caps(said).truncate().text_color(palette.faint);
     };
-    let fresh: Vec<&Person> = check.people.iter().filter(|person| !messaged(person)).collect();
+    let fresh: Vec<&Person> = all.into_iter().filter(|person| !messaged(person)).collect();
     let Some(next) = fresh.first() else {
         return ui::caps(format!("already messaged {}", person_line(first)))
             .truncate()
@@ -506,9 +510,9 @@ impl ListDelegate for Rows {
                 let run = self.browser.read(cx).queue().get(&entry.address).cloned();
                 let tone = match (entry.decision, entry.score) {
                     _ if selected => palette.ink,
-                    (Some(_), _) => palette.faint,
-                    (None, Some(score)) if score < 60 => palette.faint,
-                    _ => palette.muted,
+                    (Some(_), _) => palette.muted,
+                    (None, Some(score)) if score < 60 => palette.muted,
+                    _ => palette.ink.opacity(0.9),
                 };
                 let company_tone = if selected { palette.ink } else { palette.muted };
                 let mut more = vec![entry.found_at.strftime("%b %-d").to_string()];
@@ -576,13 +580,17 @@ impl ListDelegate for Rows {
             }
             Section::Submitted => {
                 let sent = self.submitted.get(ix.row)?;
-                let tone = if selected { palette.ink } else { palette.muted };
+                let tone = if selected {
+                    palette.ink
+                } else {
+                    palette.ink.opacity(0.9)
+                };
                 h_flex()
                     .gap_3()
                     .child(
                         ui::caps(sent.applied_on.strftime("%b %-d").to_string())
-                            .w(px(52.))
-                            .text_color(palette.faint),
+                            .w(px(58.))
+                            .text_color(palette.muted),
                     )
                     .child(
                         v_flex()
@@ -640,6 +648,13 @@ impl ListDelegate for Rows {
     }
 }
 
+/// What adding a pasted job is doing.
+enum Adding {
+    Working,
+    /// What it came to.
+    Said(Signal, String),
+}
+
 pub struct Board {
     browser: Entity<Browser>,
     outreach: Entity<OutreachView>,
@@ -650,6 +665,10 @@ pub struct Board {
     filter: CompanyFilter,
     /// The search box over both lists.
     search: Entity<InputState>,
+    /// The box a job's link is pasted into to add it.
+    adder: Entity<InputState>,
+    /// What adding a pasted job is doing, or what it came to.
+    adding: Option<Adding>,
     /// Where the hidden companies are saved.
     filter_file: Option<PathBuf>,
     /// Each set of decisions made in this run, newest last, with the decision each replaced.
@@ -661,6 +680,17 @@ pub struct Board {
     moved: usize,
     /// The address last copied, so its button can say so.
     copied: Option<String>,
+    resumes: Entity<Library>,
+    /// Parsed JD breakdowns (Requirements and The Work) by posting link.
+    breakdowns: HashMap<String, Breakdown>,
+    /// Posting links whose Requirements section is currently collapsed.
+    collapsed_requirements: HashSet<String>,
+    /// Posting links whose The Work section is currently collapsed.
+    collapsed_work: HashSet<String>,
+    /// Posting links currently running an on-demand JD breakdown.
+    analyzing_jd: HashSet<String>,
+    /// Why an on-demand JD breakdown failed, by posting link.
+    analyze_error: HashMap<String, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -689,12 +719,23 @@ impl Board {
             failure_filter: None,
         };
         let list = cx.new(|cx| ListState::new(rows, window, cx));
+        let resumes = Library::shared(database.clone(), cx);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search: amazon, apple")
                 .clean_on_escape()
         });
+        let adder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste a job link to add it")
+                .clean_on_escape()
+        });
         let _subscriptions = vec![
+            cx.subscribe_in(&adder, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_job(window, cx);
+                }
+            }),
             cx.subscribe_in(
                 &search,
                 window,
@@ -719,6 +760,7 @@ impl Board {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
             }),
+            cx.observe(&resumes, |_, _, cx| cx.notify()),
             // A check or a draft changes what the cards say about outreach.
             cx.observe(&outreach, |this, _, cx| {
                 this.list.update(cx, |_, cx| cx.notify());
@@ -729,8 +771,11 @@ impl Board {
             .as_ref()
             .and_then(|database| Some(database.parent()?.join("company-filter.json")));
         let mut board = Self {
+            resumes,
             filter: CompanyFilter::load(filter_file.as_deref()),
             search,
+            adder,
+            adding: None,
             filter_file,
             browser,
             outreach,
@@ -743,14 +788,110 @@ impl Board {
             focus: cx.focus_handle(),
             moved: 0,
             copied: None,
+            breakdowns: HashMap::new(),
+            collapsed_requirements: HashSet::new(),
+            collapsed_work: HashSet::new(),
+            analyzing_jd: HashSet::new(),
+            analyze_error: HashMap::new(),
             _subscriptions,
         };
         board.replace(data, window, cx);
         board
     }
 
+    fn reload_breakdowns(&mut self) {
+        let loaded = self
+            .database
+            .as_deref()
+            .filter(|path| path.is_file())
+            .and_then(|path| Store::open(path).ok())
+            .and_then(|store| store.breakdowns().ok());
+        if let Some(breakdowns) = loaded {
+            self.breakdowns = breakdowns;
+        }
+    }
+
+    fn toggle_requirements(&mut self, link: String, cx: &mut Context<Self>) {
+        if !self.collapsed_requirements.remove(&link) {
+            self.collapsed_requirements.insert(link);
+        }
+        cx.notify();
+    }
+
+    fn toggle_work(&mut self, link: String, cx: &mut Context<Self>) {
+        if !self.collapsed_work.remove(&link) {
+            self.collapsed_work.insert(link);
+        }
+        cx.notify();
+    }
+
+    fn analyze_jd(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let Some(answers) = self.browser.read(cx).answers_file() else {
+            self.analyze_error
+                .insert(entry.link, "No answers file is configured.".to_owned());
+            cx.notify();
+            return;
+        };
+        let profile = match Profile::load(&answers) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.analyze_error
+                    .insert(entry.link, format!("Could not load your resume profile: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        if !self.analyzing_jd.insert(entry.link.clone()) {
+            return;
+        }
+        self.analyze_error.remove(&entry.link);
+        cx.notify();
+        let link = entry.link.clone();
+        let company = entry.company.clone();
+        let title = entry.title.clone();
+        let address = entry.address.clone();
+        let location = entry.location.clone();
+        let background = self.browser.read(cx).background();
+        cx.spawn(async move |this, cx| {
+            let result = background
+                .spawn(async move {
+                    score::analyze_posting(
+                        &database,
+                        &link,
+                        &company,
+                        &title,
+                        &address,
+                        location.as_deref(),
+                        &profile,
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_else(|error| Err(format!("the JD analysis task failed: {error}")));
+            let _ = this.update(cx, |this, cx| {
+                this.analyzing_jd.remove(&entry.link);
+                match result {
+                    Ok(breakdown) => {
+                        this.breakdowns.insert(entry.link.clone(), breakdown);
+                        this.collapsed_requirements.remove(&entry.link);
+                        this.collapsed_work.remove(&entry.link);
+                    }
+                    Err(error) => {
+                        this.analyze_error.insert(entry.link.clone(), error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Shows what the database holds now, keeping the section and the orders.
     pub fn replace(&mut self, data: BoardData, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_breakdowns();
         let (order, submitted_order) = (self.order, self.submitted_order);
         let filter = self.filter.clone();
         let reachable = self.outreach.read(cx).reachable();
@@ -891,6 +1032,102 @@ impl Board {
             select_row(list, 0, window, cx);
         });
         cx.notify();
+    }
+
+    /// Reads the lists again from the database, as after a job was added somewhere else.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lists = crate::schedule::stored_lists(self.database.as_deref());
+        self.replace(lists.board, window, cx);
+    }
+
+    /// Adds the job whose link is in the add box: Maverick reads and scores it off the main
+    /// thread, then selects it, so Approve applies to it like any other posting.
+    fn add_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.adding, Some(Adding::Working)) {
+            return;
+        }
+        let pasted = self.adder.read(cx).value().to_string();
+        if let Err(why) = paste::pasted_job_link(&pasted) {
+            self.adding = Some(Adding::Said(Signal::Failed, why));
+            cx.notify();
+            return;
+        }
+        let Some(database) = self.database.clone() else {
+            self.adding = Some(Adding::Said(
+                Signal::Failed,
+                "This system has no application data directory.".into(),
+            ));
+            cx.notify();
+            return;
+        };
+        let answers = self.browser.read(cx).answers_file();
+        self.adding = Some(Adding::Working);
+        cx.notify();
+        let done = self.browser.read(cx).background().spawn(async move {
+            let profile = answers.and_then(|answers| Profile::load_optional(&answers).ok().flatten());
+            let added = paste::add_job(&database, profile.as_ref(), &pasted).await?;
+            let lists = tokio::task::spawn_blocking(move || crate::schedule::stored_lists(Some(&database)))
+                .await
+                .map_err(|stopped| stopped.to_string())?;
+            Ok::<_, String>((added, lists.board))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = done.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
+            this.update_in(cx, |this, window, cx| {
+                this.adding = Some(match outcome {
+                    Ok((added, data)) => {
+                        this.adder.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.replace(data, window, cx);
+                        let (posting, new) = match added {
+                            Added::New(posting) => (posting, true),
+                            Added::Known(posting) => (posting, false),
+                        };
+                        let role = format!("{} at {}", posting.title, posting.company);
+                        let said = if posting.stage == Stage::Applied {
+                            format!("You already applied to {role}.")
+                        } else if !this.select_posting(&address_of(&posting), window, cx) {
+                            format!("Maverick has {role}, but the Jobs tab does not list it.")
+                        } else if new {
+                            format!("Added {role}. Approve it to apply.")
+                        } else {
+                            format!("Maverick already had {role}; it is selected.")
+                        };
+                        Adding::Said(Signal::Done, said)
+                    }
+                    Err(why) => Adding::Said(Signal::Failed, why),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows the list that holds the posting at `address` and selects it, with the search and the
+    /// company filter set aside. False when the board does not list it.
+    pub fn select_posting(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.search.update(cx, |search, cx| search.set_value("", window, cx));
+        let (order, filter) = (self.order, CompanyFilter::default());
+        let reachable = self.outreach.read(cx).reachable();
+        let shown = self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            let Some(section) = rows
+                .all()
+                .find(|entry| entry.address == address)
+                .map(|entry| rows.section_of(entry))
+            else {
+                return false;
+            };
+            rows.section = section;
+            rows.search = Search::default();
+            rows.refilter(&filter);
+            sort(&mut rows.entries, order, &reachable, Timestamp::now());
+            let row = rows.entries.iter().position(|entry| entry.address == address);
+            select_row(list, row.unwrap_or(0), window, cx);
+            row.is_some()
+        });
+        cx.notify();
+        shown
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1171,10 +1408,104 @@ impl Board {
                 .id("posting-activity")
                 .test_support()
                 .pb(px(14.))
-                .child(ui::caps("activity").pb(px(8.)).text_color(palette.faint))
+                .child(
+                    ui::caps("activity")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .pb(px(8.))
+                        .text_color(palette.muted),
+                )
                 .child(crate::activity::timeline(entries, None, palette))
                 .into_any_element()
         })
+    }
+
+    /// The resumes to pick from for the posting, with the one its application sends marked.
+    fn resume_section(&self, entry: &Entry, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let library = self.resumes.read(cx);
+        let resumes = library.resumes().to_vec();
+        let heading = ui::caps("resume")
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(palette.muted);
+        let section = v_flex()
+            .id("posting-resume")
+            .test_support()
+            .gap(px(8.))
+            .pb(px(14.))
+            .mb(px(14.))
+            .border_b_1()
+            .border_color(palette.line);
+        let Some(chosen) = resumes::pick(&resumes, library.picked(&entry.address), entry.variant.as_deref()) else {
+            return section
+                .child(heading)
+                .child(
+                    ui::serif("Add your resumes in Settings to pick one here.")
+                        .text_size(px(13.5))
+                        .text_color(palette.muted),
+                )
+                .into_any_element();
+        };
+        let (sent_id, reason) = (chosen.resume.id, chosen.reason);
+        let why = match reason {
+            Reason::Picked => "picked by you".to_owned(),
+            Reason::Variant => format!("for {}", entry.variant.clone().unwrap_or_default()),
+            Reason::Default => "default".to_owned(),
+        };
+        let chips = resumes.iter().enumerate().map(|(index, resume)| {
+            let sent = resume.id == sent_id;
+            let color = if resume.is_missing() {
+                palette.signal(Signal::Failed)
+            } else if sent {
+                palette.ink
+            } else {
+                palette.muted
+            };
+            let face = ui::boxed(&resume.name, color).py(px(3.));
+            let face = if sent {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                let accent = palette.accent;
+                face.hover(move |face| face.bg(accent))
+            };
+            // The picked resume, clicked again, goes back to the one Maverick would choose.
+            let (pick, name) = if sent && reason == Reason::Picked {
+                (None, format!("Stop picking {}", resume.name))
+            } else {
+                (Some(resume.id), format!("Send {}", resume.name))
+            };
+            let (address, link, resume_name) = (entry.address.clone(), entry.link.clone(), resume.name.clone());
+            ui::button(("resume-pick", index), name, face)
+                .tip(if pick.is_none() {
+                    "Let Maverick choose the resume again."
+                } else {
+                    "Send this resume with the application."
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(problem) = this.resumes.update(cx, |library, cx| library.pick(&address, pick, cx)) {
+                        this.problem = Some(problem);
+                        cx.notify();
+                        return;
+                    }
+                    let what = match pick {
+                        Some(_) => format!("Picked the resume {resume_name}"),
+                        None => "Let Maverick choose the resume".to_owned(),
+                    };
+                    this.log_decision(&link, &what, cx);
+                }))
+        });
+        section
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(heading)
+                    .child(ui::caps(why).text_color(palette.faint)),
+            )
+            .child(h_flex().gap(px(4.)).flex_wrap().children(chips))
+            .children(profile_resume_note(&entry.address).map(|note| {
+                ui::serif(note)
+                    .text_size(px(13.5))
+                    .text_color(palette.signal(Signal::Yours))
+            }))
+            .into_any_element()
     }
 
     /// Adds what the user did with the posting at `link` to the activity log.
@@ -1369,9 +1700,9 @@ impl Board {
                         .flex_1()
                         .min_w_0()
                         .font_family(ui::MONO)
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .truncate()
-                        .text_color(palette.faint)
+                        .text_color(palette.muted)
                         .hover(move |face| face.text_color(ink))
                         .child(SharedString::from(shown)),
                 )
@@ -1381,9 +1712,10 @@ impl Board {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Letters typed into a draft or the search are text, not decisions.
-        let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
-        if self.outreach.read(cx).is_editing() || searching {
+        // Letters typed into a draft, the search or the add box are text, not decisions.
+        let typing = self.search.read(cx).focus_handle(cx).is_focused(window)
+            || self.adder.read(cx).focus_handle(cx).is_focused(window);
+        if self.outreach.read(cx).is_editing() || typing {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -1408,6 +1740,59 @@ impl Board {
     }
 
     /// The board's controls: which list, its order, and undo.
+    /// The box a job's link is pasted into, its add button, and what the last add came to.
+    fn add_box(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let button = match self.adding {
+            Some(Adding::Working) => ui::boxed("reading the job…", palette.signal(Signal::Model)).into_any_element(),
+            _ => ui::button("add-job", "Add the job", ui::primary_face("add", None, palette))
+                .on_click(cx.listener(|this, _, window, cx| this.add_job(window, cx)))
+                .into_any_element(),
+        };
+        let said = match &self.adding {
+            Some(Adding::Said(signal, text)) => Some((*signal, text.clone())),
+            _ => None,
+        };
+        v_flex()
+            .flex_none()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.adder)
+                                .id("job-adder")
+                                .aria_label("Paste a job link to add it")
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(button),
+            )
+            .children(said.map(|(signal, text)| {
+                h_flex()
+                    .id("job-added")
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(text.clone())
+                    .items_start()
+                    .gap(px(8.))
+                    .child(ui::square(palette.signal(signal)).mt(px(5.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(palette.signal(signal))
+                            .child(SharedString::from(text)),
+                    )
+            }))
+    }
+
     fn toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let rows = self.list.read(cx).delegate();
         let section = rows.section;
@@ -1429,11 +1814,22 @@ impl Board {
             .map(|&failure| (failure, failures_of(failure)))
             .filter(|(_, count)| *count > 0)
             .collect();
+        let tab = |id: &'static str, name: String, word: String, chosen: bool| {
+            ui::button(id, name, ui::tab_face(word, chosen, palette))
+        };
         let choice = |id: &'static str, name: String, word: String, chosen: bool| {
             let ink = palette.ink;
             let face = ui::caps(word)
-                .text_color(if chosen { palette.ink } else { palette.faint })
+                .px(px(5.))
+                .py(px(2.))
+                .rounded(px(2.))
+                .text_color(if chosen { palette.ink } else { palette.muted })
                 .hover(move |face| face.text_color(ink));
+            let face = if chosen {
+                face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+            } else {
+                face
+            };
             ui::button(id, name, face)
         };
         let orders: Vec<AnyElement> = match section {
@@ -1485,13 +1881,15 @@ impl Board {
         };
         h_flex()
             .flex_none()
-            .gap_4()
+            .gap_2()
+            .items_center()
             .px(px(14.))
-            .py(px(8.))
+            .py(px(7.))
+            .bg(palette.surface)
             .border_b_1()
             .border_color(palette.line)
             .child(
-                choice(
+                tab(
                     "board-pending",
                     format!("Pending · {pending}"),
                     format!("pending {pending}"),
@@ -1500,7 +1898,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Pending, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-queue",
                     format!("Queue · {queued}"),
                     format!("queue {queued}"),
@@ -1509,7 +1907,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Queue, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-errors",
                     format!("Errors · {errors}"),
                     format!("errors {errors}"),
@@ -1518,7 +1916,7 @@ impl Board {
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Errors, window, cx))),
             )
             .child(
-                choice(
+                tab(
                     "board-submitted",
                     format!("Submitted · {sent}"),
                     format!("submitted {sent}"),
@@ -1528,6 +1926,7 @@ impl Board {
             )
             .child(div().flex_1())
             .children(self.queue_controls(palette, cx))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(palette.line))
             .child(ui::caps("sort").text_color(palette.faint))
             .children(orders)
             .children((!self.made.is_empty()).then(|| {
@@ -1549,6 +1948,7 @@ impl Board {
                 .gap_3()
                 .px(px(14.))
                 .py(px(6.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::square(palette.signal(Signal::Yours)))
@@ -1641,6 +2041,7 @@ impl Board {
                 .gap_2()
                 .px(px(14.))
                 .py(px(6.))
+                .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.line)
                 .child(ui::caps(label).text_color(palette.faint))
@@ -1821,12 +2222,15 @@ impl Board {
         let markable = marked == 0 && can_mark_submitted(run.as_ref().map(|run| &run.step));
         let link = entry.link.clone();
         let reported = run.as_ref().is_some_and(|run| run.report.is_some());
-        let scorer_note = Verdict::read(entry.notes.as_deref(), entry.flags.as_deref()).outreach;
+        let verdict = Verdict::read(entry.notes.as_deref(), entry.flags.as_deref());
         let (scorer, outreach) = self.outreach.update(cx, |outreach, cx| {
             let scorer = (!reported)
-                .then(|| outreach.scorer_section(&link, &scorer_note, palette, cx))
+                .then(|| outreach.scorer_section(&link, &verdict.outreach, palette, cx))
                 .flatten();
-            (scorer, outreach.posting_section(&link, palette, cx))
+            (
+                scorer,
+                outreach.posting_section(&link, verdict.team.as_deref(), palette, cx),
+            )
         });
         let reviewable = marked == 0
             && run
@@ -1890,10 +2294,17 @@ impl Board {
                         Some(report) => report::sections(report, palette),
                         None => verdict_view(&entry, palette),
                     })
+                    .child(self.jd_sections(&entry, palette, cx))
+                    .child(self.resume_section(&entry, palette, cx))
                     .children(scorer)
                     .child(outreach)
                     .children(self.activity_section(&entry.address, palette, cx))
-                    .child(ui::caps("details").pb(px(8.)).text_color(palette.faint))
+                    .child(
+                        ui::caps("details")
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .pb(px(8.))
+                            .text_color(palette.muted),
+                    )
                     .child(ui::facts(&facts, palette)),
             )
             .child(
@@ -1903,6 +2314,7 @@ impl Board {
                     .px_4()
                     .py(px(10.))
                     .min_h(px(46.))
+                    .bg(palette.surface)
                     .border_t_1()
                     .border_color(palette.line)
                     .children(primary)
@@ -1950,14 +2362,309 @@ impl Board {
                     ),
             )
     }
+
+    /// Collapsible Requirements (Minimum and Preferred) and The Work sections, with a 0-100
+    /// experience fit score on each item.
+    fn jd_sections(&self, entry: &Entry, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let link = entry.link.clone();
+        let breakdown = self.breakdowns.get(&link);
+        let req_collapsed = self.collapsed_requirements.contains(&link);
+        let work_collapsed = self.collapsed_work.contains(&link);
+        let analyzing = self.analyzing_jd.contains(&link);
+        let error = self.analyze_error.get(&link);
+
+        let analyze_action: Option<AnyElement> = if analyzing {
+            Some(
+                ui::caps("analyzing jd…")
+                    .text_color(palette.signal(Signal::Model))
+                    .into_any_element(),
+            )
+        } else if self.database.is_some() {
+            let label = if breakdown.is_some() {
+                "re-analyze"
+            } else {
+                "analyze jd"
+            };
+            let entry_for_click = entry.clone();
+            Some(
+                ui::button(
+                    SharedString::from(format!("analyze-jd-{link}")),
+                    "Parse and score full job description",
+                    ui::quiet_face(label, palette),
+                )
+                .tip("Parse Requirements and The Work from the full job description and score each item 0-100.")
+                .on_click(cx.listener(move |this, _, _, cx| this.analyze_jd(entry_for_click.clone(), cx)))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let req_count = breakdown.map_or(0, |b| b.requirements.len());
+        let req_avg = breakdown.and_then(Breakdown::average_requirements);
+        let missing_min = breakdown.map_or(0, Breakdown::missing_minimum);
+        let req_link = link.clone();
+        let req_toggle = ui::button(
+            SharedString::from(format!("toggle-requirements-{link}")),
+            if req_collapsed {
+                "Expand Requirements"
+            } else {
+                "Collapse Requirements"
+            },
+            h_flex()
+                .gap(px(6.))
+                .child(
+                    ui::caps(if req_collapsed {
+                        "▸ requirements"
+                    } else {
+                        "▾ requirements"
+                    })
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.muted),
+                )
+                .children((req_count > 0).then(|| ui::boxed(req_count.to_string(), palette.faint)))
+                .children(req_avg.map(|avg| ui::chip(fit_signal(avg), format!("avg {avg}"), palette)))
+                .children((missing_min > 0).then(|| {
+                    let word = if missing_min == 1 {
+                        "1 gap".to_owned()
+                    } else {
+                        format!("{missing_min} gaps")
+                    };
+                    ui::chip(Signal::Failed, word, palette)
+                })),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_requirements(req_link.clone(), cx)));
+
+        let req_body = (!req_collapsed).then(|| {
+            let mut body = v_flex()
+                .id(SharedString::from(format!("requirements-body-{link}")))
+                .test_support()
+                .gap(px(8.))
+                .pt(px(6.));
+            match breakdown {
+                Some(b) if !b.requirements.is_empty() => {
+                    let minimum: Vec<&RequirementItem> = b.minimum().collect();
+                    let preferred: Vec<&RequirementItem> = b.preferred().collect();
+                    if !minimum.is_empty() {
+                        body = body.child(
+                            v_flex()
+                                .gap(px(6.))
+                                .child(
+                                    ui::caps("minimum")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.faint),
+                                )
+                                .children(minimum.iter().enumerate().map(|(ix, item)| {
+                                    fit_item_row(
+                                        format!("req-min-{link}-{ix}"),
+                                        item.score,
+                                        &item.text,
+                                        item.note.as_deref(),
+                                        palette,
+                                    )
+                                })),
+                        );
+                    }
+                    if !preferred.is_empty() {
+                        body = body.child(
+                            v_flex()
+                                .gap(px(6.))
+                                .child(
+                                    ui::caps("preferred")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.faint),
+                                )
+                                .children(preferred.iter().enumerate().map(|(ix, item)| {
+                                    fit_item_row(
+                                        format!("req-pref-{link}-{ix}"),
+                                        item.score,
+                                        &item.text,
+                                        item.note.as_deref(),
+                                        palette,
+                                    )
+                                })),
+                        );
+                    }
+                }
+                Some(_) => {
+                    body = body.child(
+                        ui::serif("No requirements listed in the posting.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+                None => {
+                    body = body.child(
+                        ui::serif("Not parsed yet. Click analyze jd to score every requirement against your resume.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+            }
+            body
+        });
+
+        let work_count = breakdown.map_or(0, |b| b.work.len());
+        let work_avg = breakdown.and_then(Breakdown::average_work);
+        let work_link = link.clone();
+        let work_toggle = ui::button(
+            SharedString::from(format!("toggle-work-{link}")),
+            if work_collapsed {
+                "Expand The Work"
+            } else {
+                "Collapse The Work"
+            },
+            h_flex()
+                .gap(px(6.))
+                .child(
+                    ui::caps(if work_collapsed { "▸ the work" } else { "▾ the work" })
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
+                .children((work_count > 0).then(|| ui::boxed(work_count.to_string(), palette.faint)))
+                .children(work_avg.map(|avg| ui::chip(fit_signal(avg), format!("avg {avg}"), palette))),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_work(work_link.clone(), cx)));
+
+        let work_body = (!work_collapsed).then(|| {
+            let mut body = v_flex()
+                .id(SharedString::from(format!("work-body-{link}")))
+                .test_support()
+                .gap(px(6.))
+                .pt(px(6.));
+            match breakdown {
+                Some(b) if !b.work.is_empty() => {
+                    body = body.children(b.work.iter().enumerate().map(|(ix, item)| {
+                        fit_item_row(
+                            format!("work-item-{link}-{ix}"),
+                            item.score,
+                            &item.text,
+                            item.note.as_deref(),
+                            palette,
+                        )
+                    }));
+                }
+                Some(_) => {
+                    body = body.child(
+                        ui::serif("No responsibilities or team work listed in the posting.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+                None => {
+                    body = body.child(
+                        ui::serif("Not parsed yet. Click analyze jd to parse what you'll do and score your fit.")
+                            .text_size(px(13.))
+                            .text_color(palette.faint),
+                    );
+                }
+            }
+            body
+        });
+
+        v_flex()
+            .gap(px(10.))
+            .pb(px(12.))
+            .mb(px(12.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(req_toggle)
+                            .child(div().flex_1())
+                            .children(analyze_action),
+                    )
+                    .children(error.map(|why| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.signal(Signal::Failed))
+                            .child(SharedString::from(why.clone()))
+                    }))
+                    .children(req_body),
+            )
+            .child(v_flex().gap(px(4.)).child(work_toggle).children(work_body))
+    }
+}
+
+fn fit_signal(score: u8) -> Signal {
+    if score >= maverick_core::score::APPLY_SCORE {
+        Signal::Done
+    } else if score >= REVIEW_SCORE {
+        Signal::Model
+    } else {
+        Signal::Failed
+    }
+}
+
+fn fit_item_row(id: String, score: u8, text: &str, note: Option<&str>, palette: &Palette) -> AnyElement {
+    let signal = fit_signal(score);
+    let badge = div()
+        .flex_none()
+        .w(px(34.))
+        .mt(px(2.))
+        .py(px(1.))
+        .rounded(px(2.))
+        .bg(palette.signal(signal).opacity(0.14))
+        .font_family(ui::MONO)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(palette.signal(signal))
+        .flex()
+        .justify_center()
+        .child(SharedString::from(score.to_string()));
+    let content = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .font_family(ui::SERIF)
+                .text_size(px(13.5))
+                .line_height(px(19.))
+                .text_color(palette.ink.opacity(0.92))
+                .child(ui::selectable(format!("{id}-text"), text)),
+        )
+        .children(note.map(|note| {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(palette.muted)
+                .child(SharedString::from(note.to_owned()))
+        }));
+    h_flex()
+        .id(SharedString::from(id))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(format!("{score}/100: {text}"))
+        .items_start()
+        .gap(px(10.))
+        .child(badge)
+        .child(content)
+        .into_any_element()
 }
 
 /// A word in the toolbar that picks a list, an order or a filter.
 fn choice_owned(id: String, name: String, word: String, chosen: bool, palette: &Palette) -> ui::Button {
     let ink = palette.ink;
     let face = ui::caps(word)
-        .text_color(if chosen { palette.ink } else { palette.faint })
+        .px(px(5.))
+        .py(px(2.))
+        .rounded(px(2.))
+        .text_color(if chosen { palette.ink } else { palette.muted })
         .hover(move |face| face.text_color(ink));
+    let face = if chosen {
+        face.font_weight(gpui_kit::FontWeight::SEMIBOLD).bg(palette.accent)
+    } else {
+        face
+    };
     ui::button(SharedString::from(id), name, face)
 }
 
@@ -2025,7 +2732,11 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
         (!items.is_empty()).then(|| {
             v_flex()
                 .gap(px(5.))
-                .child(ui::caps(label).text_color(palette.faint))
+                .child(
+                    ui::caps(label)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .children(items.iter().enumerate().map(|(ix, item)| {
                     h_flex()
                         .items_start()
@@ -2033,13 +2744,12 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
                         .child(ui::square(mark).mt(px(7.)))
                         .child(
                             reading(13.5, 19.)
-                                .text_color(palette.muted)
+                                .text_color(palette.ink.opacity(0.9))
                                 .child(ui::selectable(format!("{id}-{ix}"), item)),
                         )
                 }))
         })
     };
-    let team: Vec<String> = verdict.team.iter().cloned().collect();
     v_flex()
         .gap(px(12.))
         .pb(px(14.))
@@ -2049,9 +2759,13 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
         .child(
             h_flex()
                 .gap(px(8.))
-                .child(ui::caps("verdict").text_color(palette.faint))
+                .child(
+                    ui::caps("verdict")
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted),
+                )
                 .child(status)
-                .children(entry.variant.clone().map(|variant| ui::boxed(variant, palette.faint))),
+                .children(entry.variant.clone().map(|variant| ui::boxed(variant, palette.muted))),
         )
         .children((!verdict.reason.is_empty()).then(|| {
             reading(15., 22.)
@@ -2065,7 +2779,6 @@ fn verdict_view(entry: &Entry, palette: &Palette) -> Div {
             palette.signal(Signal::Yours),
         ))
         .children(points("advisory", "watch for", &verdict.advisory, palette.muted))
-        .children(points("team", "team", &team, palette.faint))
 }
 
 /// Where a queued posting is, and the fill report's map once there is one.
@@ -2188,6 +2901,7 @@ impl Render for Board {
                                             .cleanable(true),
                                     ),
                             )
+                            .child(self.add_box(&palette, cx))
                             .child(div().flex_1().min_h_0().child(List::new(&self.list))),
                     )
                     .child(
@@ -2199,6 +2913,19 @@ impl Render for Board {
                             .child(self.pane(&palette, cx)),
                     ),
             )
+    }
+}
+
+/// What the Jobs tab says on a posting whose site sends the resume on the user's profile there,
+/// whichever one is picked.
+fn profile_resume_note(address: &str) -> Option<&'static str> {
+    match System::of(address)? {
+        System::Amazon => Some("Amazon sends the resume on your Amazon profile, not the one picked here."),
+        System::Icims => Some(
+            "iCIMS sends the resume already on your iCIMS profile. Maverick uploads the one picked here only \
+             when the profile has none.",
+        ),
+        _ => None,
     }
 }
 
@@ -2455,6 +3182,91 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_resume_picked_on_the_posting_is_the_one_its_application_sends(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let (postings, _) = sample();
+        let mut store = Store::open(&database).unwrap();
+        store.add_found(&postings).unwrap();
+        let file = |name: &str| {
+            let path = scratch.path().join(format!("{name}.pdf"));
+            std::fs::write(&path, b"%PDF").unwrap();
+            path
+        };
+        let (general, infra, agents) = (file("General"), file("Infra"), file("Agents"));
+        for path in [&general, &infra, &agents] {
+            store.add_resume(path).unwrap();
+        }
+        let infra_id = store.resumes().unwrap()[2].id;
+        store.toggle_resume_variant(infra_id, "Backend/Infra").unwrap();
+        drop(store);
+        let sent = || maverick_core::resumes::file_for(&database, READY_ASHBY, &general).unwrap();
+        // Ready is a Backend/Infra posting, so the resume marked for that goes with no pick.
+        assert_eq!(sent(), infra);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Err("none".into()),
+                    None,
+                    None,
+                    cx,
+                )
+            })
+        });
+        let (window, _board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(900.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let label = |cx: &mut TestAppContext, index: usize| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("resume-pick", index)).label().map(str::to_owned)
+            })
+            .unwrap()
+        };
+        // The default comes first, then the rest by name: General, Agents, Infra.
+        assert_eq!(label(cx, 1).as_deref(), Some("Send Agents"));
+        cx.update_window(window, |_, window, cx| window.click(("resume-pick", 1usize), cx))
+            .unwrap();
+        assert_eq!(sent(), agents);
+        assert_eq!(label(cx, 1).as_deref(), Some("Stop picking Agents"));
+
+        // Clicking the picked resume again lets Maverick choose.
+        cx.update_window(window, |_, window, cx| window.click(("resume-pick", 1usize), cx))
+            .unwrap();
+        assert_eq!(sent(), infra);
+
+        // A resume whose file is gone stops the application instead of sending another.
+        std::fs::remove_file(&infra).unwrap();
+        let stopped = maverick_core::resumes::file_for(&database, READY_ASHBY, &general).unwrap_err();
+        assert!(stopped.starts_with("The resume Infra is no longer at"), "{stopped}");
     }
 
     #[gpui_kit::test]
@@ -2859,6 +3671,108 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_pasted_link_to_a_job_scoring_skipped_brings_it_back_selected(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let skipped = Posting {
+            notes: Some("Skipped - title".into()),
+            address: Some(ASHBY.into()),
+            ..posting("https://simplify.jobs/p/9", "Set aside", Stage::Skipped, None, "20")
+        };
+        let postings = vec![
+            posting(READY_ASHBY, "Ready", Stage::Review, Some(90), "10"),
+            posting(HIGH_ASHBY, "High", Stage::Review, Some(80), "10"),
+            skipped,
+        ];
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, None, cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(640.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let said = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("job-added")
+                    .and_then(|label| label.label().map(str::to_owned))
+            })
+            .unwrap()
+        };
+
+        // Text that is not a link is refused before anything is read.
+        cx.update_window(window, |_, window, cx| {
+            board.update(cx, |board, cx| {
+                board
+                    .adder
+                    .update(cx, |input, cx| input.set_value("Set aside at Example Co", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("add-job", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            said(cx).as_deref(),
+            Some("That is not a link. Copy the job's address from the browser and paste it here.")
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            board.update(cx, |board, cx| {
+                let pasted = format!("{ASHBY}/application?utm_source=friend");
+                board.adder.update(cx, |input, cx| input.set_value(pasted, window, cx));
+            });
+            window.click("add-job", cx);
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while said(cx).is_none_or(|text| text.starts_with("That is not")) {
+            assert!(Instant::now() < deadline, "timed out waiting for the add");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            said(cx).as_deref(),
+            Some("Maverick already had Set aside at Example Co; it is selected.")
+        );
+        let selected = board.read_with(cx, |board, cx| {
+            board.selected_entry(cx).map(|entry| entry.title.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("Set aside"));
+        let held = Store::open(&database).unwrap().postings().unwrap();
+        assert_eq!(held.len(), 3);
+        assert!(held.iter().all(|posting| posting.stage == Stage::Review));
+        let pasted_box = board.read_with(cx, |board, cx| board.adder.read(cx).value().to_string());
+        assert_eq!(pasted_box, "");
+    }
+
+    #[gpui_kit::test]
     fn hiding_a_company_takes_its_postings_out_until_it_is_shown_again(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let scratch = tempfile::tempdir().unwrap();
@@ -3025,5 +3939,132 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(shown(cx, &board).0, "Big two");
+    }
+
+    #[gpui_kit::test]
+    fn requirements_and_the_work_show_itemized_scores_and_collapse_on_click(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let link = "https://job-boards.greenhouse.io/acme/jobs/1";
+        let store = Store::open(&database).unwrap();
+        store
+            .save_breakdown(
+                link,
+                &Breakdown {
+                    requirements: vec![
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Minimum,
+                            text: "Strong Rust and SQL experience".into(),
+                            score: 90,
+                            note: Some("Matches core stack".into()),
+                        },
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Minimum,
+                            text: "5 years operating Kafka clusters".into(),
+                            score: 25,
+                            note: Some("Missing production Kafka".into()),
+                        },
+                        RequirementItem {
+                            kind: maverick_core::score::RequirementKind::Preferred,
+                            text: "Experience with GPUI".into(),
+                            score: 80,
+                            note: None,
+                        },
+                    ],
+                    work: vec![maverick_core::score::FitItem {
+                        text: "Build reliable backend ingestion pipelines".into(),
+                        score: 85,
+                        note: Some("Direct match".into()),
+                    }],
+                },
+                "2026-12-01T12:00:00Z".parse().unwrap(),
+            )
+            .unwrap();
+        drop(store);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = runtime.handle().clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    maverick_core::bridge::Bridge::new(),
+                    background,
+                    Ok("/x".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        let data = BoardData {
+            entries: vec![Entry {
+                link: link.into(),
+                company: "Acme".into(),
+                title: "Backend Engineer".into(),
+                score: Some(82),
+                variant: Some("Backend/Infra".into()),
+                flags: None,
+                notes: Some("Review - 82, Backend/Infra: good match.".into()),
+                sponsorship: Sponsorship::Unknown,
+                location: Some("Remote, US".into()),
+                found_at: "2026-12-01T10:00:00Z".parse().unwrap(),
+                source: "Board".into(),
+                address: link.into(),
+                apply_ready: false,
+                decision: None,
+            }],
+            applications: Vec::new(),
+            failures: HashMap::new(),
+        };
+        let (window, _board) = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .unwrap()
+        });
+
+        let req_body_id = SharedString::from(format!("requirements-body-{link}"));
+        let work_body_id = SharedString::from(format!("work-body-{link}"));
+        let req_toggle_id = SharedString::from(format!("toggle-requirements-{link}"));
+        let work_toggle_id = SharedString::from(format!("toggle-work-{link}"));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_some());
+            assert!(window.try_find(work_body_id.clone()).is_some());
+            assert_eq!(
+                window.find(SharedString::from(format!("req-min-{link}-0"))).label(),
+                Some("90/100: Strong Rust and SQL experience")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("req-min-{link}-1"))).label(),
+                Some("25/100: 5 years operating Kafka clusters")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("req-pref-{link}-0"))).label(),
+                Some("80/100: Experience with GPUI")
+            );
+            assert_eq!(
+                window.find(SharedString::from(format!("work-item-{link}-0"))).label(),
+                Some("85/100: Build reliable backend ingestion pipelines")
+            );
+
+            window.click(req_toggle_id.clone(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_none());
+            assert!(window.try_find(work_body_id.clone()).is_some());
+
+            window.click(work_toggle_id.clone(), cx);
+            window.click(req_toggle_id.clone(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(req_body_id.clone()).is_some());
+            assert!(window.try_find(work_body_id.clone()).is_none());
+        })
+        .unwrap();
     }
 }

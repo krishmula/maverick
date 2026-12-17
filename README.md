@@ -6,23 +6,37 @@ Maverick is a personal desktop app for macOS, written in Rust with [GPUI](https:
 
 Today it lists every open Chrome tab, updates the list as tabs change, and switches Chrome to the tab you pick.
 
-## Requirements
-
-- macOS with Xcode installed.
-- Rust 1.89 or later. The code is tested on Rust 1.100.
-- Google Chrome 116 or later.
-
 ## Install
 
-1. Download the `.dmg` for the latest version from [Releases](https://github.com/krishmula/maverick/releases). Builds are for Apple silicon.
+Requirements: macOS 11 or later, and Chrome 116+ (or Arc, Brave, Vivaldi, Edge, or Chromium).
+
+1. Download the `.dmg` for the latest version from [Releases](https://github.com/krishmula/maverick/releases). One build runs on Apple silicon and Intel Macs.
 2. Open it and drag **Maverick** into **Applications**. Start it from there, not from the disk image: Chrome stores the app's path when it first runs.
-3. The app is not notarized by Apple, so macOS blocks the first launch. Open **System Settings > Privacy & Security** and click **Open Anyway**, or run:
+3. The app is not notarized by Apple, so macOS blocks the first launch with "Maverick Not Opened". Click **Done**, open **System Settings > Privacy & Security**, and click **Open Anyway** next to "Maverick was blocked". Or run:
 
    ```sh
    xattr -dr com.apple.quarantine /Applications/Maverick.app
    ```
 
+When a newer release is available on GitHub, the top bar shows **update vX.Y.Z**. Click it to open the release page.
+
+### Command line
+
+Most setup and daily actions live in the window. For the optional CLI commands below (`maverick ...`), run the binary inside the app bundle:
+
+```sh
+/Applications/Maverick.app/Contents/MacOS/maverick <command>
+```
+
+Or link it once so `maverick` works in any terminal:
+
+```sh
+ln -sf /Applications/Maverick.app/Contents/MacOS/maverick /usr/local/bin/maverick
+```
+
 ## Run from source
+
+Building from source requires Xcode and Rust 1.89 or later (tested on Rust 1.100).
 
 ```sh
 cargo run --release -p maverick
@@ -44,7 +58,7 @@ After an app update, Maverick asks the extension to reload itself. Extension 0.2
 
 ## The window
 
-The bar at the top switches between the **jobs** tab, the **tabs** list, the **mav** view and the **posts** tab, and shows the link to Chrome. **connections** at the right end sets up Google, TickTick, the model and Chrome. The number next to **jobs** counts the postings that wait on a decision. The number next to **mav** counts the TickTick tasks that are overdue or due today. The number next to **posts** counts the hiring-post notes that wait on you. Click the link to measure the round trip again.
+The bar at the top switches between the **jobs** tab, the **tabs** list, the **mav** view and the **posts** tab, and shows the link to Chrome. **settings** at the right end sets up Google, TickTick, the model and Chrome, and shows today's stats. The number next to **jobs** counts the postings that wait on a decision. The number next to **mav** counts the TickTick tasks that are overdue or due today. The number next to **posts** counts the hiring-post notes that wait on you. Click the link to measure the round trip again.
 
 On the jobs tab and the tabs list, the band is under the bar. Each cell is one posting from your tracker, oldest at the left:
 
@@ -94,6 +108,7 @@ Answers come from two places:
 - A Claude model then answers what the rules left, using only the `facts` in your answers file. It runs through the `claude` command you are signed in to, so there is no API key. With no facts in the file, no model is asked.
 
 - For essay questions, the model writes a draft from the `background` in your answers file, which holds your resume as text, and from the job description. Read each draft before you submit. With no background in the file, essays are left for you.
+- An application that sends another resume from Settings, under resumes, takes its essays' background and each job's description from that resume's text, not from the answers file. Maverick reads the PDF with `pdftotext` (`brew install poppler`), finds each job of `work` by its title in order, and takes the points under it. When a job's title is not in that resume, the application stops and says so, so no form gets another resume's points.
 
 The model leaves pay questions, demographic questions and agreements for you, unless your answers file says otherwise under `standing` (see [Auto-submit](#auto-submit)). Maverick lists every answer and every draft the model gave, with what it used, and every field it left.
 
@@ -142,7 +157,7 @@ Maverick also fills applications on Workday sites, at `*.myworkdayjobs.com` and 
 
 ### Sign in to Workday
 
-Each employer has its own Workday site with its own accounts. Maverick uses one email address and one password for all of them, and reads them from your macOS Keychain. Store them once, in Terminal:
+Each employer has its own Workday site with its own accounts. Maverick uses one email address and one password for all of them, and keeps them in your macOS Keychain. Save them in **settings > connections > workday**, or from Terminal:
 
 ```sh
 security add-generic-password -s dev.maverick.workday -a <email> -w
@@ -187,33 +202,35 @@ Check every answer before you continue. This is how far each part is verified:
 The job funnel keeps its records in a local SQLite database at `~/Library/Application Support/dev.maverick.app/maverick.db`. To copy the tracker spreadsheet into it, export the Google Sheet as `.xlsx` and run:
 
 ```sh
-cargo run --release -p maverick -- import-tracker "/path/to/tracker.xlsx"
+maverick import-tracker "/path/to/tracker.xlsx"
 ```
 
-The import reads three tabs: `Sheet1` (applications), `Found` (postings), and `Hiring Posts`. It updates records the database already holds, so you can repeat it after the sheet changes. It lists each row it cannot read and leaves that row out.
+The import reads two tabs: `Sheet1` (applications) and `Found` (postings). It leaves out the `Hiring Posts` tab, because hiring posts come from Maverick's own searches. It updates records the database already holds, so you can repeat it after the sheet changes. It lists each row it cannot read and leaves that row out.
 
 ## Check the rules against stored decisions
 
 Code rules skip a posting from its title and location alone, and spot a posting that repeats an earlier one. To compare them with the decisions the database already holds, run:
 
 ```sh
-cargo run --release -p maverick -- check-rules
+maverick check-rules
 ```
 
 The report counts what the rules would skip and lists each posting where the rules and the stored decision disagree.
 
 ## Connect Google accounts
 
-Maverick can connect any number of Google accounts and use Sheets, Drive, Gmail and Calendar for each one. Calendar access includes adding events, which Mav uses for planned blocks. It signs in with your own OAuth client, so first create one:
+Maverick can connect any number of Google accounts and use Sheets, Drive, Gmail and Calendar for each one. Calendar access includes adding events, which Mav uses for planned blocks. It signs in with your own OAuth client. **settings** walks through making one, with a link to each page of the [Google Cloud console](https://console.cloud.google.com/):
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the Google Sheets, Google Drive, Gmail and Google Calendar APIs.
-2. Set up the OAuth consent screen as **External**, add each account you will connect as a test user, and publish the app. Sign-ins to an app that stays in testing expire after 7 days.
-3. Create a client of type **Desktop app**.
+1. [Create a project](https://console.cloud.google.com/projectcreate).
+2. [Enable the Calendar, Gmail, Sheets and Drive APIs](https://console.cloud.google.com/flows/enableapi?apiid=calendar-json.googleapis.com,gmail.googleapis.com,sheets.googleapis.com,drive.googleapis.com) for it.
+3. In [Branding](https://console.cloud.google.com/auth/branding), click **Get started**, name the app, and choose **External**.
+4. In [Audience](https://console.cloud.google.com/auth/audience), click **Publish app**. Sign-ins to an app that stays in testing expire after 7 days.
+5. In [Clients](https://console.cloud.google.com/auth/clients), create a client of type **Desktop app** and click **Download JSON**.
 
-Then store the client and connect each account:
+Then click **use downloaded file** in **settings**. It reads the newest `client_secret_*.json` in Downloads, or asks for the file when there is none. You can also paste the client ID and secret. From the command line:
 
 ```sh
-maverick google client <client id> < file-with-the-client-secret
+maverick google client ~/Downloads/client_secret_….json   # or: maverick google client <client id> < file-with-the-client-secret
 maverick google add      # opens the Google sign-in in your browser; repeat for each account
 maverick google list
 maverick google check    # proves that each account still signs in
@@ -254,16 +271,31 @@ maverick mav "find me 2 hours tomorrow for take-home prep"
 
 ### First start
 
-The first time Maverick opens, a guide walks through four steps: choose a model, connect TickTick, connect Google, and connect Chrome. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** under **connections** opens it again. Each step shows the same controls as **connections**.
+The first time Maverick opens, a guide walks through five steps: choose a model, connect TickTick, connect Google, connect Chrome, and add your details. Only the model is required; the rest can be skipped, and **later** closes the guide. **run setup again** in **settings** opens it again. Each step shows the same controls as **settings**.
 
-### Connections
+### Settings
 
-**connections** in the bar shows everything Maverick is linked to:
+**settings** in the bar lists seven panels down its left side: **connections**, **models**, **answers**, **voice**, **resumes**, **auto-apply** and **stats**. **run setup again** sits below them.
 
-- **Google profiles.** Before the first account, paste the ID and secret of your Google OAuth client (a Desktop app client from the Google Cloud console; see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
+**connections** shows everything Maverick is linked to. Setup steps show only for something that is not connected yet. Click a profile to open its pane, and click it again or **close** to shut the pane:
+
+- **Google profiles.** Before the first account, Maverick needs your Google OAuth client. Five numbered steps, each with an **open** button for its Google Cloud console page, end with **use downloaded file**, which stores the client from the file the console downloads (see [Connect Google accounts](#connect-google-accounts)). Up to 5 Google accounts, each named by you, such as Work or School. Click a profile to rename it, choose which of its calendars Mav reads (the primary one unless you choose others), and mark the one profile new calendar blocks go to. Mav knows the names, so "put it on my school calendar" goes to School. **sign in again** in orange means the account has not granted something Maverick now asks for, such as adding events. **+ add account** opens the Google sign-in in your browser.
 - **TickTick.** Paste your API token to connect. Choose the list new tasks go to, and which lists Mav shows.
-- **Models.** Which model providers can run, and which provider and model each job uses: Mav chat, form filling and scoring. See [Choose the models](#choose-the-models).
-- **Chrome.** Whether Chrome is connected.
+- **Chrome.** Whether Chrome (or Arc, Brave, Vivaldi, Edge, or Chromium) is connected, with **show folder** to reveal the extension directory.
+- **Email finder.** Optional Apollo and Hunter API keys kept in the Keychain.
+- **Workday.** Save or forget your Workday email and password in the Keychain.
+
+**models** lists the providers that are ready and, for each job (Mav chat, form filling and scoring), the provider and model it uses. **+ add an API key** shows the providers that are not set up. See [Choose the models](#choose-the-models).
+
+**answers** edits `answers.json` (contact info, rules, facts, background, disclosures, target roles, and standing answers).
+
+**voice** edits `voice.json` (outreach message rules and examples, plus application essay rules and examples).
+
+**resumes** manages your resume files, default resume, and variant tags.
+
+**auto-apply** holds the auto-apply switch, the platforms it covers, and the companies it leaves out. It covers every company except the ones listed. Type in the search box to find a company with postings waiting, and click it to leave it out. Click a listed company to bring it back.
+
+**stats** counts what happened today, in Pacific time. For jobs: the postings found, by source, and how many you approved or skipped, how many Maverick applied to, and how many went to Errors. For hiring posts: the posts found and where they are now (in Found, with a note, rejected because the poster works elsewhere, skipped by the sweep's rules, or rejected by you), and the notes to posters drafted and sent. When a source sends no postings for longer than it usually goes (12 hours for Notify.careers, 48 for SWE List, 24 for the rest), **stats** says so at the top, and an hourly check posts a macOS notification once.
 
 ### Choose the models
 
@@ -291,7 +323,7 @@ maverick models use scoring codex [model]   # jobs: mav, forms, scoring
 
 ### Connect TickTick
 
-Maverick uses a personal API token. In TickTick on the web, open **Settings**, then **Account**, then **API Token**, and create one. Paste it under **connections**, or store it from the terminal:
+Maverick uses a personal API token. In TickTick on the web, open **Settings**, then **Account**, then **API Token**, and create one. Paste it in **settings**, or store it from the terminal:
 
 ```sh
 maverick ticktick token < file-with-the-token   # checks the token with TickTick, then stores it
@@ -303,7 +335,7 @@ The token is kept in the macOS Keychain under `dev.maverick.ticktick`.
 
 ### Connect your calendar
 
-Mav reads the calendars you chose in each Google profile under **connections** (see also [Connect Google accounts](#connect-google-accounts)). It adds blocks to the profile you name, or else to the one marked for new blocks. An account connected before that permission was added only allows reading: click **sign in again** on its profile.
+Mav reads the calendars you chose in each Google profile in **settings** (see also [Connect Google accounts](#connect-google-accounts)). It adds blocks to the profile you name, or else to the one marked for new blocks. An account connected before that permission was added only allows reading: click **sign in again** on its profile.
 
 Free time is counted between 8:00 and 22:00. Events marked free do not block time.
 
@@ -331,6 +363,7 @@ A decision goes only into a row whose Status still says Found when Maverick writ
 - Sort by **latest** found, by **top score** (apply-ready first, the default), or by **outreach** (postings with someone to reach first, then by top score). Decided rows always sort below pending ones.
 - Press `a` to approve the selected posting and `s` to skip it, or click **approve** or **skip**. The selection moves to the next pending posting. `⌘Z` or **undo** takes back the last decision.
 - **Submitted** lists the applications, latest first or by company.
+- To add a job Maverick did not find, paste its link in the box under the search and press Enter or **add**. Maverick reads the posting, scores it, and selects it in **Pending**, so **approve** applies to it like any other posting. A pasted job stays in Pending even when scoring would skip it; the verdict says why. A job Maverick already holds is selected instead of added again. A closed posting is refused.
 
 ### Auto-submit
 
@@ -388,9 +421,11 @@ Every hour while the app is open, Maverick looks on LinkedIn for people at the c
 
 ## Answer hiring posts
 
-**posts** in the bar opens the posts tab. Every two hours while the app is open, Maverick runs five LinkedIn searches for posts about hiring software, backend and ML infrastructure engineers and new grads. It scrolls each result page up to three times and reads at most 40 new posts. It drafts a note to the poster for each post that fits, up to 10 a day. Each draft works the same way as a draft on the jobs tab: approve it, and Maverick types it, and you click Send. **check and sweep now** runs the people lookup and the post search at once.
+**posts** in the bar opens the posts tab. Every two hours while the app is open, Maverick runs ten LinkedIn searches for posts about hiring software, backend, ML infrastructure and agentic AI engineers and new grads. It scrolls each result page up to three times and reads at most 80 new posts. A post whose poster's headline does not name the hiring company goes to **rejected**, since a recruiter or job board posted it. It drafts a note to the poster for each other post that fits, up to 40 a day. Each draft works the same way as a draft on the jobs tab: approve it, and Maverick types it, and you click Send. **check and sweep now** runs the people lookup and the post search at once.
 
-Below the drafts, **found, no draft** lists the newest 100 hiring posts that were not skipped and have no draft, from Maverick's searches and from the tracker's `Hiring Posts` tab. Each one shows why it has no draft, and **open post** opens it in your browser.
+Below the drafts, **found, no draft** lists the newest 100 hiring posts that were not skipped and have no draft. Each card names where the poster works, from their headline, and the role and company they are hiring for. It also shows why the post has no draft, and **open post** opens it in your browser.
+
+Click a post's card to read it in a side pane: the poster, their headline, the full post and its links. When the post gives a link to apply, the pane shows it. A post that lists several roles gives the link next to the role Maverick read. **add to jobs** reads the job and adds it to the jobs tab, where approving it applies; a `lnkd.in` link is followed to the job first. Then tell the poster you applied, or ask them for a referral. A post with no apply link says to ask for a referral. Click the card again, or **close**, to close the pane.
 
 **draft** on a found post writes a message to its author. Maverick opens the post in a background tab to read it and to find the author. A post that the tracker links to a search page has no **draft**, because Maverick cannot tell who posted it.
 
@@ -400,11 +435,11 @@ Maverick picks the form of every draft by who it goes to:
 - Anyone else gets an InMail while an InMail credit is free, and a connection note when none is. LinkedIn's message window shows the credits left. Maverick reads that number there, and an InMail draft that is not sent yet holds one credit.
 - A person whose message window says **Free message** gets an InMail, which uses no credit.
 
-An InMail is 50 to 100 words with a subject. A connection note is at most 280 characters. When Maverick types a message or an InMail, it attaches the resume named in `answers.json`. Remove it in LinkedIn before you click Send if you do not want it.
+An InMail is 50 to 100 words with a subject. A connection note is at most 280 characters. When Maverick types a message or an InMail about a posting, it attaches the resume an application to that posting sends, and the draft is written from that resume. A message about a hiring post attaches the default resume. Remove it in LinkedIn before you click Send if you do not want it.
 
 ### Make drafts sound like you
 
-Put your rules and messages you sent in `~/Library/Application Support/dev.maverick.app/voice.json`. Every draft is written from them. Without the file, drafts are written from your resume alone.
+Edit your rules and past messages in **settings > voice**, or directly in `~/Library/Application Support/dev.maverick.app/voice.json`. Every draft is written from them. Without the file, drafts are written from your resume alone.
 
 ```json
 {
@@ -429,7 +464,7 @@ Intake reads [Simplify's new-grad list](https://github.com/SimplifyJobs/New-Grad
 To run one pass now at any hour, run:
 
 ```sh
-cargo run --release -p maverick -- run
+maverick run
 ```
 
 Notify.careers postings still arrive only by email, so they still come in through the tracker import.
@@ -439,7 +474,7 @@ Notify.careers postings still arrive only by email, so they still come in throug
 Scoring reads the description of each posting still marked found and decides whether it is worth applying to:
 
 ```sh
-cargo run --release -p maverick -- score
+maverick score
 ```
 
 A run takes these steps, cheapest first:
@@ -516,7 +551,7 @@ That test reads the job, opens the application and expects the sign-in stop. It 
    git tag v0.2.0 && git push origin v0.2.0
    ```
 
-The `Release` workflow builds `Maverick.app` and attaches a `.dmg` and a `.zip` to a new GitHub release. The tag must match the version. To build the same files locally, run `scripts/bundle.sh`; they land in `target/dist`.
+The `Release` workflow builds a universal `Maverick.app` (Apple silicon and Intel) and attaches a `.dmg` and a `.zip` to a new GitHub release, with first-launch steps from `scripts/first-launch.txt` above the generated notes. The tag must match the version. To build the same files locally, run `scripts/bundle.sh`; they land in `target/dist`.
 
 Each icon is an SVG in `assets/icon`. After editing one, run `assets/icon/build.sh` (needs `brew install librsvg`) and commit the PNGs and `Maverick.icns` it writes. Sunset is the bundle icon.
 

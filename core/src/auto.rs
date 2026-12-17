@@ -15,6 +15,7 @@ use crate::jobs::{Decision, Outreach, Posting, Stage};
 use crate::linkedin::{self, Delivery, Pacing};
 use crate::outreach::{self, About, Check, Draft};
 use crate::platform::{Platform, address_of};
+use crate::resumes;
 use crate::score::{APPLY_SCORE, Profile};
 use crate::store::{Store, StoreError};
 
@@ -171,7 +172,9 @@ pub fn to_reach(
     let sent_today = drafts
         .iter()
         .filter(|draft| {
-            draft.status == Outreach::Sent && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
+            draft.slot != linkedin::Slot::Email
+                && draft.status == Outreach::Sent
+                && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
         })
         .count();
     let room = SENDS_PER_DAY.saturating_sub(sent_today).min(SENDS_PER_RUN);
@@ -183,7 +186,8 @@ pub fn to_reach(
     };
     let mut company_sends: HashMap<String, usize> = HashMap::new();
     for draft in drafts {
-        if let About::Posting(link) = &draft.about
+        if draft.slot != linkedin::Slot::Email
+            && let About::Posting(link) = &draft.about
             && draft.status == Outreach::Sent
             && outreach::pacific_day(draft.updated_at) == outreach::pacific_day(now)
             && let Some(company) = company_of(link)
@@ -205,7 +209,8 @@ pub fn to_reach(
     let reached = |profile: &str| {
         let profile = linkedin::profile_address(profile);
         drafts.iter().any(|draft| {
-            linkedin::profile_address(&draft.profile_url) == profile
+            draft.slot != linkedin::Slot::Email
+                && linkedin::profile_address(&draft.profile_url) == profile
                 && !matches!(draft.status, Outreach::Drafted | Outreach::NotStarted)
         })
     };
@@ -218,8 +223,7 @@ pub fn to_reach(
             continue;
         }
         let people = check
-            .people
-            .iter()
+            .all_people()
             .filter_map(|person| person.profile_url.as_deref())
             .take(PEOPLE_PER_POSTING);
         let company = posting.company.trim().to_lowercase();
@@ -233,7 +237,8 @@ pub fn to_reach(
             }
             *sends += 1;
             let waiting = drafts.iter().find(|draft| {
-                draft.profile_url == profile
+                draft.slot != linkedin::Slot::Email
+                    && draft.profile_url == profile
                     && draft.status == Outreach::Drafted
                     && draft.about == About::Posting(posting.link.clone())
             });
@@ -246,7 +251,11 @@ pub fn to_reach(
     }
     let mut posts: Vec<&Draft> = drafts
         .iter()
-        .filter(|draft| matches!(draft.about, About::Post(_)) && draft.status == Outreach::Drafted)
+        .filter(|draft| {
+            draft.slot != linkedin::Slot::Email
+                && matches!(draft.about, About::Post(_))
+                && draft.status == Outreach::Drafted
+        })
         .collect();
     posts.sort_by_key(|draft| std::cmp::Reverse(draft.created_at));
     let mut post_picks: Vec<Pick> = Vec::new();
@@ -313,7 +322,7 @@ pub async fn reach(
     database: &Path,
     profile: &Profile,
     bridge: Arc<Bridge>,
-    resume: Option<&Path>,
+    answers_resume: Option<&Path>,
 ) -> Result<ReachRun, String> {
     let said = |error: StoreError| format!("the database failed: {error}");
     let picks = {
@@ -354,6 +363,18 @@ pub async fn reach(
                 }
             }
         };
+        // A message attaches the resume an application to the posting sends. A resume that cannot
+        // be sent stops the run and leaves the draft waiting.
+        let resume = match answers_resume
+            .map(|answers_resume| resumes::file_for_message(database, &draft.about, answers_resume))
+            .transpose()
+        {
+            Ok(resume) => resume,
+            Err(why) => {
+                run.stopped = Some(format!("{}: {why}", draft.person));
+                break;
+            }
+        };
         let sent = match outreach::check_written(draft.subject.as_deref(), &draft.text, draft.slot) {
             Ok(written) => {
                 linkedin::send_draft(
@@ -362,7 +383,7 @@ pub async fn reach(
                     draft.slot,
                     written.subject.as_deref(),
                     &written.text,
-                    resume,
+                    resume.as_deref(),
                 )
                 .await
             }
@@ -449,7 +470,9 @@ mod tests {
             posting_link: link.into(),
             verdict: Verdict::TeamMember,
             team: None,
+            hiring_managers: Vec::new(),
             people: people.iter().map(|handle| person(handle)).collect(),
+            lookup_deferred: false,
             note: None,
             checked_at: "2026-11-22T18:00:00Z".parse().unwrap(),
         }
@@ -468,6 +491,9 @@ mod tests {
             status,
             created_at: at.parse().unwrap(),
             updated_at: at.parse().unwrap(),
+            recipient_email: None,
+            gmail_draft_id: None,
+            gmail_account: None,
         }
     }
 

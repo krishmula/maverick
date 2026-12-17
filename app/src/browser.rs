@@ -900,6 +900,19 @@ async fn applied_before(answers_file: &Path) -> Option<String> {
     tokio::task::spawn_blocking(read).await.ok().flatten()
 }
 
+/// The answers an application to `address` sends: the resume the user picked, else the one for the
+/// posting's variant, else the default, with what the form says about the user's work read from it.
+async fn answers_for(answers_file: &Path, address: &str, answers: Answers) -> Result<Answers, String> {
+    let database = answers_file.with_file_name("maverick.db");
+    if !database.is_file() {
+        return Ok(answers);
+    }
+    let address = address.to_owned();
+    tokio::task::spawn_blocking(move || maverick_core::resumes::answers_for(&database, &address, answers))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 /// Records an application the system confirmed.
 async fn applied(database: Option<PathBuf>, title: String, address: String) -> Applied {
     let (role, link) = (title.clone(), address.clone());
@@ -1045,7 +1058,7 @@ async fn fill_form(
     }
     let answers_file = answers_file.ok_or("This system has no application data directory.")?;
     // Read on every run, so an edit to the file counts at once.
-    let mut answers = Answers::load(&answers_file)?;
+    let answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let (tab, form, source) = match target {
         Target::Tab(tab) => {
@@ -1097,6 +1110,7 @@ async fn fill_form(
         .and_then(|system| system.posting_address(&source))
         .or_else(|| system.posting_address(on))
         .ok_or(not_fillable)?;
+    let mut answers = answers_for(&answers_file, &address, answers).await?;
     let page = Page::attach(bridge.clone(), &tab)
         .await
         .map_err(|error| error.to_string())?;
@@ -1332,7 +1346,10 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let socket = scratch.path().join("bridge.sock");
         let answers = scratch.path().join("answers.json");
-        std::fs::write(&answers, r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/tmp/ada.pdf" }"#).unwrap();
+        let resume = scratch.path().join("ada.pdf");
+        std::fs::write(&resume, b"%PDF").unwrap();
+        let file = serde_json::json!({ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": resume });
+        std::fs::write(&answers, file.to_string()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
