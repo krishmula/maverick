@@ -37,6 +37,7 @@ pub mod score;
 pub mod sheet;
 pub mod stats;
 pub mod store;
+pub mod telegram;
 pub mod text;
 pub mod ticktick;
 pub mod tracker;

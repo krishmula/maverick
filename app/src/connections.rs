@@ -29,6 +29,7 @@ use crate::browser::Browser;
 use crate::models::Models;
 use crate::pane_widths::Pane;
 use crate::resumes::Library;
+use crate::telegram::Remote;
 use crate::ui::{self, Palette, Signal};
 use crate::voice::VoiceEditor;
 
@@ -177,6 +178,8 @@ pub struct Connections {
     panel: Panel,
     /// Whether the selected profile's detail pane is open beside Connections.
     detail_open: bool,
+    /// The Telegram bot's section, which the window adds.
+    telegram: Option<Entity<Remote>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -270,8 +273,13 @@ impl Connections {
             only: None,
             panel: Panel::Connections,
             detail_open: false,
+            telegram: None,
             _subscriptions,
         }
+    }
+
+    pub fn set_telegram(&mut self, telegram: Entity<Remote>) {
+        self.telegram = Some(telegram);
     }
 
     /// Shows one section alone, or all of them with `None`.
@@ -1181,6 +1189,11 @@ impl Render for Connections {
                     .child(self.email_finder(&palette, cx))
                     .child(rule(&palette))
                     .child(self.workday(&palette, cx))
+                    .children(
+                        self.telegram
+                            .clone()
+                            .map(|telegram| v_flex().gap(px(22.)).child(rule(&palette)).child(telegram)),
+                    )
             }
             Panel::Models => content("models-page")
                 .child(status)
@@ -1999,7 +2012,7 @@ fn rule(palette: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(palette.line)
 }
 
-fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+pub(crate) fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
     div()
         .id(id)
         .test_support()
@@ -2008,7 +2021,7 @@ fn heading(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
         .child(ui::caps(text).text_color(color))
 }
 
-fn status_line(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
+pub(crate) fn status_line(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
     div()
         .id(id)
         .test_support()
