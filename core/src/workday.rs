@@ -976,6 +976,8 @@ async fn press(page: &Page, button: &str, typed: &Typed<'_>, doing: &'static str
 const MOST_PAGES: usize = 12;
 /// The most looks one fill takes at a page.
 const MOST_LOOKS: usize = 4;
+/// How many looks at a page try again an answer that could not be entered.
+const FAILED_RETRIES: usize = 2;
 /// The only text on the button at the foot of a page that Maverick presses.
 const NEXT: &str = "Save and Continue";
 /// How often in a row the page must look the same after a press of the button, before what it
@@ -1054,7 +1056,11 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             let stale = |outcome: &Outcome| {
                 filled_some && matches!(outcome.result, FieldResult::Left(Unanswered::NoSuchOption(_)))
             };
-            let again = |name: &String, outcome: &Outcome| lost(name, outcome) || stale(outcome);
+            // An answer that could not be entered gets another try after the rest of the page is
+            // in. On live forms the Country list would not move on a first visit to an employer,
+            // and a second fill of the same page entered it.
+            let failed = |outcome: &Outcome| look <= FAILED_RETRIES && matches!(outcome.result, FieldResult::Failed(_));
+            let again = |name: &String, outcome: &Outcome| lost(name, outcome) || stale(outcome) || failed(outcome);
             if look < MOST_LOOKS {
                 done.retain(|name| {
                     !entered
@@ -1528,11 +1534,14 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
         let id = field.id.filter(|id| field.unique && plain(id)).unwrap_or_default();
         let unsupported = |kind: &str| Kind::Unsupported(kind.to_owned());
         let named = !field.options.is_empty() && field.options.iter().all(|option| !option.is_empty());
+        // The first entry of the languages list is answered from the user's facts. Its fields
+        // are titled "Language" and "Level", so each title says what the entry is about.
+        let spoken = id.starts_with("language-") && field.entry == Some(0);
         let kind = match field.control.as_str() {
             _ if voluntary && !disclose => unsupported("voluntary disclosure"),
             _ if id.is_empty() => unsupported("unidentified"),
             // The same question repeats for each job and each school, and each needs its own answer.
-            _ if in_a_list(&id) && entry_role(&id, field.entry).is_none() => unsupported("repeated entry"),
+            _ if in_a_list(&id) && entry_role(&id, field.entry).is_none() && !spoken => unsupported("repeated entry"),
             "text" => text_kind(&id, &field.title, field.input.as_deref()),
             "textarea" => Kind::LongText,
             "dropdown" => Kind::Choice { options: Vec::new() },
@@ -1549,13 +1558,19 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
             text.contains("resume") || text.contains("cv")
         };
         let resume = (kind == Kind::File && (about_resume(&id) || about_resume(&field.title))).then_some(Role::Resume);
-        let role = resume.or_else(|| role_of(&id)).or_else(|| entry_role(&id, field.entry));
+        let role = resume
+            .or_else(|| role_of(&id))
+            .or_else(|| entry_role(&id, field.entry))
+            .or_else(|| titled_role(&field.title));
         Field {
             path: id,
             required: field.required,
             held: field.held,
             question: Question {
-                title: field.title,
+                title: match spoken {
+                    true => format!("{} (about the language you speak best)", field.title),
+                    false => field.title,
+                },
                 kind,
                 role,
             },
@@ -1583,6 +1598,20 @@ fn role_of(id: &str) -> Option<Role> {
         "skills--skills" => Role::Skills,
         "selfIdentifiedDisabilityData--name" => Role::Name,
         "selfIdentifiedDisabilityData--dateSignedOn" => Role::Today,
+        _ => return None,
+    })
+}
+
+/// What a question an employer wrote itself is for, where its title is a part of the address.
+/// Such a question has no id of Workday's own. A title may add a hint in brackets, such as
+/// "Postal Code (Please enter your ZIP/postal code.)".
+fn titled_role(title: &str) -> Option<Role> {
+    let named = title.split('(').next().unwrap_or(title);
+    let named = named.trim().trim_end_matches(['*', ':']).trim().to_lowercase();
+    Some(match named.as_str() {
+        "address line 1" | "address" | "street address" | "home address" => Role::Street,
+        "city" | "city/town" => Role::City,
+        "postal code" | "zip code" | "zip" | "zip/postal code" | "zip / postal code" => Role::PostalCode,
         _ => return None,
     })
 }
@@ -1884,11 +1913,28 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             if page.evaluate(&format!("!!({})", listed.as_script())).await? == true {
                 return Ok(name);
             }
-            // Workday keeps a file from an earlier application. Replacing it means deleting it first.
+            // Workday keeps a file from an earlier application or an earlier try. The application
+            // sends the resume chosen for it, so each other file is deleted first.
             let other = within(id, "[data-automation-id=\"file-upload-item\"]");
+            let delete = within(
+                id,
+                "[data-automation-id=\"file-upload-item\"] [data-automation-id=\"delete-file\"]",
+            );
+            for _ in 0..MOST_OLD_FILES {
+                if page.evaluate(&format!("!!({})", delete.as_script())).await? != true {
+                    break;
+                }
+                let held = format!(
+                    "({}?.querySelectorAll('[data-automation-id=\"file-upload-item\"]') ?? []).length",
+                    container(id)
+                );
+                let before = page.evaluate(&held).await?;
+                page.click(&delete).await?;
+                settles(page, &format!("{held} !== {before}")).await?;
+            }
             if page.evaluate(&format!("!!({})", other.as_script())).await? == true {
                 return Err(Problem::Mismatch(
-                    "another file is attached already, so this one was not added",
+                    "another file is attached already and could not be removed, so this one was not added",
                 ));
             }
             page.upload(&within(id, "input[type=\"file\"]"), &[file]).await?;
@@ -2049,6 +2095,9 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
 
 /// What a search list says when it left its field as it was.
 const NO_SEARCH_ROW: &str = "the search found no option, or several options and none of them spelled like the answer";
+
+/// How many files of an earlier try are taken off an upload field before the new one goes in.
+const MOST_OLD_FILES: usize = 5;
 
 /// How many times `choose` counts the rows again and presses the keys left.
 const CHOOSE_ROUNDS: usize = 5;
@@ -2267,6 +2316,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_question_titled_as_a_part_of_the_address_is_answered_from_it() {
+        assert_eq!(
+            titled_role("Address Line 1 (Please enter Address line 1)"),
+            Some(Role::Street)
+        );
+        assert_eq!(
+            titled_role("Postal Code (Please enter your ZIP/postal code.)"),
+            Some(Role::PostalCode)
+        );
+        assert_eq!(titled_role("City*"), Some(Role::City));
+        assert_eq!(titled_role("Why do you want to work in this city?"), None);
+    }
+
+    #[test]
     fn a_posting_address_is_recognized_on_both_hosts_and_at_each_stage() {
         let own = "https://example-co.wd5.myworkdayjobs.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042";
         fn at(address: &str) -> Option<(&str, &str, &str, Stage)> {
@@ -2472,6 +2535,7 @@ mod tests {
             entry("education-20--degree", "Degree", "dropdown", 0),
             entry("education-20--fieldOfStudy", "Field of Study", "prompt", 0),
             entry("language-4--language", "Language", "dropdown", 0),
+            entry("language-9--language", "Language", "dropdown", 1),
         ] });
         let read: Vec<(Kind, Option<Role>)> = fields(&seen, false)
             .unwrap()
@@ -2489,6 +2553,8 @@ mod tests {
                     Some(Role::School(0, SchoolPart::Degree))
                 ),
                 (Kind::Search, Some(Role::School(0, SchoolPart::Field))),
+                // The first language is answered from the user's facts, a second one is not.
+                (Kind::Choice { options: vec![] }, None),
                 (unsupported("repeated entry"), None),
             ]
         );
