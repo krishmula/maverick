@@ -3,6 +3,7 @@
 //! goes into its page.
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::amazon;
@@ -236,14 +237,17 @@ impl System {
     }
 
     /// Fills the form in a tab that is on a posting of this system or on its form.
-    /// It never submits.
-    pub async fn fill(self, page: &Page, answers: &Answers) -> Result<Report, FillError> {
+    ///
+    /// It never presses a button that it knows to submit. On iCIMS the button of any step can
+    /// send the application, so there the fill goes past a step only while `may_submit` holds,
+    /// and it ends with `End::Sent` when a press sent the application.
+    pub async fn fill(self, page: &Page, answers: &Answers, may_submit: &AtomicBool) -> Result<Report, FillError> {
         match self {
             Self::Ashby => ashby::fill(page, answers).await,
             Self::Greenhouse => greenhouse::fill(page, answers).await,
             Self::Lever => lever::fill(page, answers).await,
             Self::Workday => workday::fill(page, answers).await,
-            Self::Icims => icims::fill(page, answers).await,
+            Self::Icims => icims::fill(page, answers, may_submit).await,
             Self::Amazon => amazon::fill(page, answers).await,
             Self::Eightfold => eightfold::fill(page, answers).await,
         }
@@ -376,8 +380,11 @@ impl Report {
             1 => format!("1 {one}"),
             count => format!("{count} {many}"),
         };
-        if let End::Stopped(why) = &self.end {
-            return Some(why.clone());
+        match &self.end {
+            End::Stopped(why) => return Some(why.clone()),
+            // Nothing is left to hold back once the application is in.
+            End::Sent => return None,
+            End::Page | End::Review => {}
         }
         if let Some(problem) = &self.model_problem {
             return Some(format!("The model could not be asked: {problem}"));
@@ -438,6 +445,9 @@ pub enum End {
     Stopped(String),
     /// The form has several pages, and the fill reached the last one, which only asks to submit.
     Review,
+    /// A button on the way through the form's pages sent the application, and the system showed
+    /// that it is in.
+    Sent,
 }
 
 /// Where an answer came from.
@@ -731,6 +741,7 @@ async fn entered(
             Err(during(format!("filling {:?}", field.question.title))(error))
         }
         Err(Problem::NotNeeded) => Ok(FieldResult::Left(Unanswered::NotNeeded)),
+        Err(Problem::NoSuchRow(answer)) if !field.required => Ok(FieldResult::Left(Unanswered::NoSuchOption(answer))),
         Err(problem) => Ok(FieldResult::Failed(problem.to_string())),
     }
 }
@@ -741,6 +752,9 @@ pub enum Problem {
     /// The field does not show what was entered.
     Shows(String),
     Mismatch(&'static str),
+    /// A list that is searched has no row for this answer. A field the form does not require
+    /// is then left as it was.
+    NoSuchRow(String),
     /// The page took the field away because of another answer.
     NotNeeded,
 }
@@ -752,6 +766,7 @@ impl fmt::Display for Problem {
             Self::Shows(shown) if shown.is_empty() => f.write_str("the field stayed empty"),
             Self::Shows(shown) => write!(f, "the field shows {shown:?} instead"),
             Self::Mismatch(problem) => f.write_str(problem),
+            Self::NoSuchRow(answer) => write!(f, "the list has no row for {answer:?}"),
             Self::NotNeeded => Unanswered::NotNeeded.fmt(f),
         }
     }
@@ -940,6 +955,12 @@ mod tests {
                 basis: "the resume".into(),
             }),
         );
-        assert!(report(vec![own(), draft], End::Review).held_for_the_user().is_some());
+        assert!(
+            report(vec![own(), draft.clone()], End::Review)
+                .held_for_the_user()
+                .is_some()
+        );
+        // An application that is in has nothing left to hold back.
+        assert_eq!(report(vec![own(), left(), draft], End::Sent).held_for_the_user(), None);
     }
 }

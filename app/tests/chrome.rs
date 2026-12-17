@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use maverick_core::answers::Answers;
@@ -1464,7 +1465,7 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
     let page = Page::attach(bridge.clone(), &tab).await.unwrap();
     // The app opens the form's address, whatever shape the posting's link had.
     page.navigate(&system.form_address(&posting).unwrap()).await.unwrap();
-    let report = system.fill(&page, &answers).await.unwrap();
+    let report = system.fill(&page, &answers, &AtomicBool::new(false)).await.unwrap();
     assert_eq!(report.model_problem, None);
     let outcomes = report.outcomes;
     print_outcomes(&outcomes);
@@ -1503,7 +1504,11 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
     assert_eq!(has(system.submitted()).await, false);
 
     // A second run finds the standard answers already in place and changes none of them.
-    let again = system.fill(&page, &answers).await.unwrap().outcomes;
+    let again = system
+        .fill(&page, &answers, &AtomicBool::new(false))
+        .await
+        .unwrap()
+        .outcomes;
     let standard = |outcomes: &[Outcome]| -> Vec<Outcome> {
         let by_standard = |outcome: &&Outcome| {
             matches!(
@@ -1604,7 +1609,7 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
     let tab = background_tab(&bridge, tabs[0].connection).await;
     let page = Page::attach(bridge.clone(), &tab).await.unwrap();
     page.navigate(&system.posting_address(&posting).unwrap()).await.unwrap();
-    let report = system.fill(&page, &answers).await.unwrap();
+    let report = system.fill(&page, &answers, &AtomicBool::new(false)).await.unwrap();
     println!("note: {:?}\nmodel problem: {:?}", report.note, report.model_problem);
     let outcomes = report.outcomes;
     print_outcomes(&outcomes);
@@ -1791,12 +1796,15 @@ async fn survey_one(
             return line;
         }
     };
+    // On iCIMS a step's button can send the application, so only a run that may submit lets
+    // the fill press one.
+    let approved = AtomicBool::new(std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_some());
     let began = Instant::now();
     let opened = timeout(wait, page.navigate(&start)).await;
     line["open_seconds"] = json!(began.elapsed().as_secs_f64());
     let began = Instant::now();
     let filled = match opened {
-        Ok(Ok(())) => timeout(wait, system.fill(&page, answers)).await,
+        Ok(Ok(())) => timeout(wait, system.fill(&page, answers, &approved)).await,
         Ok(Err(error)) => Ok(Err(error.into())),
         Err(elapsed) => Err(elapsed),
     };
@@ -1837,7 +1845,11 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
-            may_submit = report.held_for_the_user().is_none();
+            // A fill that sent the application itself leaves no Submit to press.
+            match report.end {
+                End::Sent => line["sent"] = json!("confirmed"),
+                _ => may_submit = report.held_for_the_user().is_none(),
+            }
         }
     }
     // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
