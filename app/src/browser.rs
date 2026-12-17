@@ -386,16 +386,20 @@ impl Browser {
         }
         let (bridge, database) = (self.bridge.clone(), self.database.clone());
         let recorded = self.background.spawn(async move {
-            let confirmation = system.submitted();
-            let watched = submitted(
-                &bridge,
-                tab.connection,
-                tab.tab.id,
-                confirmation,
-                SUBMIT_CHECK_GAP,
-                SUBMIT_SLOW_AFTER,
-            )
-            .await;
+            let watched = if system == System::Generic {
+                submitted_by_tab(&bridge, tab.connection, tab.tab.id, &tab.tab.url, &tab.tab.title).await
+            } else {
+                let confirmation = system.submitted();
+                submitted(
+                    &bridge,
+                    tab.connection,
+                    tab.tab.id,
+                    confirmation,
+                    SUBMIT_CHECK_GAP,
+                    SUBMIT_SLOW_AFTER,
+                )
+                .await
+            };
             match watched {
                 Watched::Submitted => Ok(applied(database, title, address).await),
                 Watched::Gone => Err(address),
@@ -805,7 +809,10 @@ impl Browser {
 /// What a posting's form and any tab on it have in common: the form's own address.
 fn form_key(address: &str) -> Option<String> {
     let system = System::of(address)?;
-    system.form_address(address).or_else(|| system.posting_address(address))
+    match system {
+        System::Generic => system.posting_address(address),
+        _ => system.form_address(address).or_else(|| system.posting_address(address)),
+    }
 }
 
 /// The approved postings with no application recorded, by `form_key`, with the name an
@@ -864,6 +871,52 @@ enum Watched {
     Submitted,
     /// The tab closed or Chrome went away.
     Gone,
+}
+
+/// Watches an unconfigured site's tab through Chrome's tab list (which needs no host permissions)
+/// until its URL or title changes to a confirmation page, or the tab closes.
+async fn submitted_by_tab(
+    bridge: &Bridge,
+    connection: ConnectionId,
+    tab_id: i32,
+    initial_url: &str,
+    initial_title: &str,
+) -> Watched {
+    let mut states = bridge.subscribe();
+    let mut seen_tab = false;
+    loop {
+        let outcome = match &*states.borrow_and_update() {
+            BrowserState::Connected { tabs } => {
+                match tabs
+                    .iter()
+                    .find(|held| held.connection == connection && held.tab.id == tab_id)
+                {
+                    Some(current) => {
+                        seen_tab = true;
+                        if maverick_core::generic::looks_submitted(
+                            initial_url,
+                            initial_title,
+                            &current.tab.url,
+                            &current.tab.title,
+                        ) {
+                            Some(Watched::Submitted)
+                        } else {
+                            None
+                        }
+                    }
+                    None if seen_tab => Some(Watched::Gone),
+                    None => None,
+                }
+            }
+            BrowserState::Disconnected => Some(Watched::Gone),
+        };
+        if let Some(watched) = outcome {
+            return watched;
+        }
+        if states.changed().await.is_err() {
+            return Watched::Gone;
+        }
+    }
 }
 
 /// Watches the tab until it shows the element at `confirmation`, which an application system
@@ -1060,7 +1113,7 @@ async fn fill_form(
     // Read on every run, so an edit to the file counts at once.
     let answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
-    let (tab, form, source) = match target {
+    let (mut tab, form, source) = match target {
         Target::Tab(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
@@ -1115,11 +1168,11 @@ async fn fill_form(
         .await
         .map_err(|error| error.to_string())?;
     answers.facts.extend(applied_before(&answers_file).await);
-    let report = match form {
+    let filled = match form {
         Some(form) => match page.navigate(&form).await {
             Ok(()) => {
                 progress(Progress::Filling);
-                system.fill(&page, &answers).await
+                system.fill_resolved(&page, &answers).await
             }
             Err(error) => Err(error.into()),
         },
@@ -1136,20 +1189,42 @@ async fn fill_form(
                 Some(form) => match page.navigate(&form).await {
                     Ok(()) => {
                         progress(Progress::Filling);
-                        system.fill(&page, &answers).await
+                        system.fill_resolved(&page, &answers).await
                     }
                     Err(error) => Err(error.into()),
                 },
                 None => {
                     progress(Progress::Filling);
-                    system.fill(&page, &answers).await
+                    system.fill_resolved(&page, &answers).await
                 }
             }
         }
     };
-    // Maverick submits only a form in which nothing is left for the user.
+    let (resolved_system, report) = match filled {
+        Ok((resolved, report)) => (resolved, Ok(report)),
+        Err(error) => (system, Err(error)),
+    };
+    // Keep the tab's current URL and title fresh so confirmation watching compares against the
+    // page Maverick stopped on.
+    if let Ok(current) = page
+        .evaluate(r#"({ url: location.href, title: document.title.replace(/^[\u2800-\u28ff] /, "") })"#)
+        .await
+    {
+        if let Some(url) = current["url"].as_str().filter(|url| !url.is_empty()) {
+            tab.tab.url = url.to_owned();
+        }
+        if let Some(title) = current["title"].as_str() {
+            tab.tab.title = title.to_owned();
+        }
+    }
+    // Maverick submits only a form in which nothing is left for the user, and only on systems it
+    // is allowed to submit.
     let sent = match &report {
-        Ok(report) if may_submit.load(Ordering::SeqCst) && report.held_for_the_user().is_none() => {
+        Ok(report)
+            if resolved_system.auto_submits()
+                && may_submit.load(Ordering::SeqCst)
+                && report.held_for_the_user().is_none() =>
+        {
             // A form in a background tab can sit on its submit until the tab shows, so the tab
             // comes forward for the press and the wait. One submit shows at a time.
             let _turn = SUBMIT_TURN.lock().await;
@@ -1161,7 +1236,7 @@ async fn fill_form(
                     window_id: tab.tab.window_id,
                 };
                 let _ = bridge.request(tab.connection, &forward).await;
-                Some(system.submit(&page).await.unwrap_or_else(|error| {
+                Some(resolved_system.submit(&page).await.unwrap_or_else(|error| {
                     Sent::Unconfirmed(format!(
                         "{error} Look at the tab before you do anything else: the application may have gone through."
                     ))
@@ -1193,7 +1268,7 @@ async fn fill_form(
     Ok(Filled {
         report,
         sent,
-        system,
+        system: resolved_system,
         tab,
         title,
         address,
@@ -1203,7 +1278,7 @@ async fn fill_form(
 /// When a Workday tab is on another page of the same employer's site (such as `/login` after
 /// email verification), returns the posting's `/apply` address so Maverick can re-enter the flow.
 fn workday_reentry(current: &str, address: &str) -> Option<String> {
-    if System::of(current).is_some() || current.contains("/jobTasks/completed/") {
+    if System::configured(current).is_some() || current.contains("/jobTasks/completed/") {
         return None;
     }
     fn host(url: &str) -> Option<&str> {
@@ -1373,12 +1448,14 @@ mod tests {
             })
         });
         let ashby = |id: u8| format!("https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb94{id:02}");
-        let elsewhere = "https://careers.example.com/jobs/7";
+        let company = "https://careers.example.com/jobs/8";
+        let elsewhere = "https://www.linkedin.com/jobs/view/7";
         browser.update(cx, |browser, cx| {
             browser.set_parallel(2, cx);
-            for id in 1..=4 {
+            for id in 1..=3 {
                 browser.enqueue(format!("Engineer {id} at Example Co"), ashby(id), cx);
             }
+            browser.enqueue("Engineer 8 at Example Co".into(), company.into(), cx);
             browser.enqueue("Engineer 7 at Example Co".into(), elsewhere.into(), cx);
         });
 
@@ -1406,13 +1483,11 @@ mod tests {
             Failure::Failed,
             "the page did not load: net::ERR_NAME_NOT_RESOLVED".into(),
         );
+        // Company sites now open and try to fill through the general filler, just like Ashby.
         assert_eq!(steps[..4], [failed.clone(), failed.clone(), failed.clone(), failed]);
         assert_eq!(
             steps[4],
-            Step::Failed(
-                Failure::Unfillable,
-                "Maverick cannot fill Company site forms yet.".into()
-            )
+            Step::Failed(Failure::Unfillable, "Maverick cannot fill LinkedIn forms yet.".into())
         );
         // Each posting's end is in the activity log, with why it failed.
         let logged = browser.read_with(cx, |browser, _| browser.activity().to_vec());
@@ -1424,13 +1499,13 @@ mod tests {
         assert!(
             logged.iter().any(|entry| entry.address == elsewhere
                 && entry.title == "Engineer 7 at Example Co"
-                && entry.what == "Maverick cannot fill Company site forms yet."),
+                && entry.what == "Maverick cannot fill LinkedIn forms yet."),
             "{logged:?}"
         );
         drop(runtime);
         let (most, opened) = chrome.join().unwrap();
         assert_eq!(most, 2, "two forms at most were open at once");
-        // A site Maverick cannot fill opens no tab.
+        // LinkedIn opens no tab; the three Ashby postings and the company site each open one.
         assert_eq!(opened.len(), 4);
         assert!(opened.iter().all(|request| request["active"] == false), "{opened:?}");
         assert!(opened.iter().all(|request| request["url"] != elsewhere), "{opened:?}");
@@ -1462,7 +1537,86 @@ mod tests {
             form_key(ashby),
             form_key("https://jobs.ashbyhq.com/example/9f8e7d6c-1111-4222-8333-444455556666")
         );
-        assert_eq!(form_key("https://www.example.com/careers"), None);
+        assert_eq!(
+            form_key("https://www.example.com/careers?job=1&utm_source=x#top"),
+            form_key("https://www.example.com/careers?job=1")
+        );
+        assert_eq!(form_key("https://www.linkedin.com/jobs/view/1"), None);
+        assert_eq!(form_key("chrome://extensions/"), None);
+    }
+
+    #[test]
+    fn generic_tab_watch_detects_confirmation_url_and_tab_close() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("bridge.sock");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::new();
+        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+        let mut chrome = UnixStream::connect(&socket).unwrap();
+        let send = |chrome: &mut UnixStream, message: Value| {
+            let body = serde_json::to_vec(&message).unwrap();
+            chrome
+                .write_all(&u32::try_from(body.len()).unwrap().to_ne_bytes())
+                .unwrap();
+            chrome.write_all(&body).unwrap();
+        };
+        let initial_url = "https://careers.example.com/jobs/42/apply";
+        let initial_title = "Apply - Backend Engineer";
+        send(
+            &mut chrome,
+            json!({
+                "kind": "tabs",
+                "tabs": [{ "id": 41, "windowId": 1, "title": initial_title, "url": initial_url, "active": true }]
+            }),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridge.connections().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let connection = bridge.connections()[0];
+        let watcher = {
+            let bridge = bridge.clone();
+            runtime.spawn(async move { submitted_by_tab(&bridge, connection, 41, initial_url, initial_title).await })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        send(
+            &mut chrome,
+            json!({
+                "kind": "tabs",
+                "tabs": [{
+                    "id": 41,
+                    "windowId": 1,
+                    "title": "Thank you for applying",
+                    "url": "https://careers.example.com/jobs/42/confirmation",
+                    "active": true
+                }]
+            }),
+        );
+        assert_eq!(runtime.block_on(watcher).unwrap(), Watched::Submitted);
+
+        // Closing the tab ends the watch with Watched::Gone.
+        send(
+            &mut chrome,
+            json!({
+                "kind": "tabs",
+                "tabs": [{ "id": 41, "windowId": 1, "title": "Apply", "url": "https://careers.example.com/jobs/99", "active": true }]
+            }),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let watcher = {
+            let bridge = bridge.clone();
+            runtime.spawn(async move {
+                submitted_by_tab(&bridge, connection, 41, "https://careers.example.com/jobs/99", "Apply").await
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        send(&mut chrome, json!({ "kind": "tabs", "tabs": [] }));
+        assert_eq!(runtime.block_on(watcher).unwrap(), Watched::Gone);
     }
 
     #[test]

@@ -637,7 +637,7 @@ impl MainView {
             .cloned();
         let host = host_of(&tab.tab.url);
         let platform = Platform::of(&tab.tab.url);
-        let tag = if System::of(&tab.tab.url).is_some() {
+        let tag = if System::configured(&tab.tab.url).is_some() {
             format!("{host} / {}", platform.name())
         } else {
             host.to_owned()
@@ -1175,11 +1175,12 @@ mod tests {
         let posting = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455";
         chrome.send(json!({ "kind": "tabs", "tabs": [
             { "id": 21, "windowId": 5, "title": "Backend Engineer @ Example Co", "url": posting, "active": false },
-            { "id": 22, "windowId": 5, "title": "Inbox", "url": "https://mail.example.com/", "active": true },
+            { "id": 22, "windowId": 5, "title": "Careers", "url": "https://careers.example.com/jobs/42", "active": true },
+            { "id": 23, "windowId": 5, "title": "Settings", "url": "chrome://settings/", "active": false },
         ] }));
         wait_until(
-            "the bridge holds two tabs",
-            || matches!(bridge.state(), BrowserState::Connected { tabs } if tabs.len() == 2),
+            "the bridge holds three tabs",
+            || matches!(bridge.state(), BrowserState::Connected { tabs } if tabs.len() == 3),
         );
         let answers_file = scratch.path().join("answers.json");
         let (window, browser) =
@@ -1191,9 +1192,11 @@ mod tests {
             window.click("show-tabs", cx);
             window.render_frame(cx);
             assert_eq!(window.find(fill_button_id(1, 21)).label(), Some("Fill form"));
+            // Any HTTP(S) job tab now offers Fill form via the general filler; browser chrome tabs do not.
+            assert_eq!(window.find(fill_button_id(1, 22)).label(), Some("Fill form"));
             // This Chrome never said its extension version, as versions before 0.3.0 do not.
             assert!(browser.read(cx).extension_is_outdated());
-            assert!(window.try_find(fill_button_id(1, 22)).is_none());
+            assert!(window.try_find(fill_button_id(1, 23)).is_none());
             assert!(window.try_find("close-fill-report").is_none());
             window.click(fill_button_id(1, 21), cx);
         })

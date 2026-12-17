@@ -230,7 +230,7 @@ mod tests {
                 (
                     "https://simplify.jobs/p/b",
                     "ML Engineer",
-                    Some("https://careers.example.com/2?utm_source=x")
+                    Some("https://careers.example.com/2")
                 ),
             ]
         );

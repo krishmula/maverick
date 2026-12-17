@@ -265,6 +265,12 @@ impl Page {
         }
     }
 
+    /// The URLs of every frame in this tab, top frame first, including cross-origin iframes.
+    pub async fn frame_urls(&self) -> Result<Vec<String>, PageError> {
+        let tree = self.send("Page.getFrameTree", json!({})).await?;
+        Ok(collect_frame_urls(&tree["frameTree"]))
+    }
+
     /// Runs a JavaScript expression in the page and returns its value. A promise is awaited.
     pub async fn evaluate(&self, expression: &str) -> Result<Value, PageError> {
         let mut reply = self
@@ -433,6 +439,22 @@ impl Page {
     }
 }
 
+fn collect_frame_urls(node: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    fn visit(node: &Value, urls: &mut Vec<String>) {
+        if let Some(url) = node["frame"]["url"].as_str().filter(|url| !url.is_empty()) {
+            urls.push(url.to_owned());
+        }
+        if let Some(children) = node["childFrames"].as_array() {
+            for child in children {
+                visit(child, urls);
+            }
+        }
+    }
+    visit(node, &mut urls);
+    urls
+}
+
 /// A string as a JavaScript literal.
 fn quoted(text: &str) -> String {
     serde_json::to_string(text).expect("a string is plain JSON")
@@ -441,5 +463,34 @@ fn quoted(text: &str) -> String {
 fn no_element(element: &Locator) -> PageError {
     PageError::NoElement {
         element: element.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_tree_collects_top_and_nested_frame_urls_in_order() {
+        let tree = json!({
+            "frame": { "id": "1", "url": "https://careers.example.com/jobs/42" },
+            "childFrames": [
+                {
+                    "frame": { "id": "2", "url": "https://boards.greenhouse.io/embed/job_app?token=42" },
+                    "childFrames": [
+                        { "frame": { "id": "3", "url": "https://challenges.cloudflare.com/turnstile" } }
+                    ]
+                },
+                { "frame": { "id": "4", "url": "" } }
+            ]
+        });
+        assert_eq!(
+            collect_frame_urls(&tree),
+            [
+                "https://careers.example.com/jobs/42",
+                "https://boards.greenhouse.io/embed/job_app?token=42",
+                "https://challenges.cloudflare.com/turnstile",
+            ]
+        );
     }
 }

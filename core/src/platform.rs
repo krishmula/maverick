@@ -40,7 +40,7 @@ impl Platform {
 
     /// The platform of the posting at `address`.
     pub fn of(address: &str) -> Self {
-        if let Some(system) = System::of(address) {
+        if let Some(system) = System::configured(address) {
             return match system {
                 System::Ashby => Self::Ashby,
                 System::Greenhouse => Self::Greenhouse,
@@ -49,6 +49,7 @@ impl Platform {
                 System::Icims => Self::Icims,
                 System::Amazon => Self::AmazonJobs,
                 System::Eightfold => Self::Eightfold,
+                System::Generic => Self::CompanySite,
             };
         }
         let host = host(address);
