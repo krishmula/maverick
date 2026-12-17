@@ -20,15 +20,43 @@ pub struct Resume {
     pub id: i64,
     /// The file's name without its extension, such as `Ada Example Backend`.
     pub name: String,
+    /// Where the user added the file from.
     pub path: PathBuf,
+    /// Maverick's own copy, so a file the user moves or deletes afterwards can still be sent.
+    /// `None` for a store that has no folder to keep copies in.
+    pub kept: Option<PathBuf>,
     /// The scoring variants this resume is meant for, such as `Backend/Infra`.
     pub variants: Vec<String>,
     pub is_default: bool,
 }
 
 impl Resume {
+    /// The file an application sends: the user's own file while it is there, else Maverick's copy.
+    pub fn file(&self) -> &Path {
+        match &self.kept {
+            Some(kept) if !self.path.is_file() && kept.is_file() => kept,
+            _ => &self.path,
+        }
+    }
+
     pub fn is_missing(&self) -> bool {
-        !self.path.is_file()
+        !self.file().is_file()
+    }
+
+    /// Copies the user's file into Maverick's folder when there is no copy or the file is newer.
+    /// A copy that cannot be made is left for the next time, since the user's file still serves.
+    fn keep_copy(&self) {
+        let Some(kept) = &self.kept else { return };
+        let changed = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+        let Some(theirs) = changed(&self.path).filter(|_| self.path.is_file()) else {
+            return;
+        };
+        if changed(kept).is_some_and(|ours| ours >= theirs) {
+            return;
+        }
+        if let Some(folder) = kept.parent() {
+            let _ = std::fs::create_dir_all(folder).and_then(|()| std::fs::copy(&self.path, kept));
+        }
     }
 }
 
@@ -73,13 +101,23 @@ pub fn pick<'a>(resumes: &'a [Resume], picked: Option<i64>, variant: Option<&str
 /// what the answers say about the user's work read from that resume. Read from the database at
 /// `database`, beside the answers file.
 pub fn answers_for(database: &Path, address: &str, answers: Answers) -> Result<Answers, String> {
-    let file = file_for(database, address, &answers.resume)?;
-    with_resume(answers, file)
+    let chosen = resume_for(database, address, &answers.resume)?;
+    if same_file(&chosen.path, &answers.resume) {
+        return Ok(Answers {
+            resume: chosen.file().to_owned(),
+            ..answers
+        });
+    }
+    with_resume(answers, chosen.file().to_owned())
 }
 
 /// The file an application to the posting at `address` sends, read from the database at `database`.
 /// `answers_resume` is the answers file's resume, which the library always holds.
 pub fn file_for(database: &Path, address: &str, answers_resume: &Path) -> Result<PathBuf, String> {
+    resume_for(database, address, answers_resume).map(|resume| resume.file().to_owned())
+}
+
+fn resume_for(database: &Path, address: &str, answers_resume: &Path) -> Result<Resume, String> {
     let said = |error: StoreError| format!("Could not read your resumes: {error}");
     let mut store = Store::open(database).map_err(said)?;
     store.keep_answers_resume(answers_resume).map_err(said)?;
@@ -100,7 +138,7 @@ pub fn file_for(database: &Path, address: &str, answers_resume: &Path) -> Result
             chosen.resume.path.display()
         ));
     }
-    Ok(chosen.resume.path.clone())
+    Ok(chosen.resume.clone())
 }
 
 /// The resume a message about `about` attaches: for a posting, the one its application sends; for
@@ -147,7 +185,7 @@ pub fn default_file(answers: &Path) -> Result<Option<PathBuf>, String> {
             resume.name,
             resume.path.display()
         )),
-        Some(resume) => Ok(Some(resume.path)),
+        Some(resume) => Ok(Some(resume.file().to_owned())),
         None => Ok(None),
     }
 }
@@ -418,18 +456,43 @@ fn name_of(path: &Path) -> String {
 const VARIANT_SEPARATOR: char = '\n';
 
 impl Store {
-    /// Every resume in the library, the default first, then by name.
+    /// Where Maverick keeps its copy of a resume: a folder beside the database, one per resume, so
+    /// the copy has the name the user gave the file.
+    fn kept_resume(&self, id: i64, path: &Path) -> Option<PathBuf> {
+        let database = Path::new(self.db.path().filter(|database| !database.is_empty())?);
+        Some(
+            self.resume_copies(database)?
+                .join(id.to_string())
+                .join(path.file_name()?),
+        )
+    }
+
+    fn resume_copies(&self, database: &Path) -> Option<PathBuf> {
+        Some(database.parent()?.join("resumes"))
+    }
+
+    /// Every resume in the library, the default first, then by name. Each one's copy is brought
+    /// up to date on the way.
     pub fn resumes(&self) -> Result<Vec<Resume>, StoreError> {
+        let resumes = self.stored_resumes()?;
+        resumes.iter().for_each(Resume::keep_copy);
+        Ok(resumes)
+    }
+
+    fn stored_resumes(&self) -> Result<Vec<Resume>, StoreError> {
         let mut select = self.db.prepare(
             "SELECT id, name, path, variants, is_default FROM resumes ORDER BY is_default DESC, name COLLATE NOCASE",
         )?;
         select
             .query_map([], |row| {
                 let variants: String = row.get(3)?;
+                let id = row.get(0)?;
+                let path = PathBuf::from(row.get::<_, String>(2)?);
                 Ok(Resume {
-                    id: row.get(0)?,
+                    id,
                     name: row.get(1)?,
-                    path: PathBuf::from(row.get::<_, String>(2)?),
+                    kept: self.kept_resume(id, &path),
+                    path,
                     variants: variants
                         .split(VARIANT_SEPARATOR)
                         .filter(|variant| !variant.is_empty())
@@ -451,7 +514,7 @@ impl Store {
              ON CONFLICT (path) DO NOTHING",
             params![name, path.to_string_lossy(), Timestamp::now().to_string()],
         )?;
-        Ok(())
+        self.resumes().map(|_| ())
     }
 
     /// Keeps the answers file's resume in the library. A file the library lacks comes in as the
@@ -479,6 +542,14 @@ impl Store {
 
     /// Takes a resume out of the library. When it was the default, the next one by name becomes it.
     pub fn remove_resume(&mut self, id: i64) -> Result<(), StoreError> {
+        let copies = self
+            .db
+            .path()
+            .filter(|database| !database.is_empty())
+            .and_then(|database| self.resume_copies(Path::new(database)));
+        if let Some(copies) = copies {
+            let _ = std::fs::remove_dir_all(copies.join(id.to_string()));
+        }
         let step = self.db.transaction()?;
         step.execute("DELETE FROM resumes WHERE id = ?1", [id])?;
         step.execute(
@@ -565,6 +636,27 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let store = Store::open(&scratch.path().join("maverick.db")).unwrap();
         (scratch, store)
+    }
+
+    #[test]
+    fn a_resume_the_user_deleted_is_still_sent_from_the_copy() {
+        let (scratch, mut store) = library();
+        let theirs = scratch.path().join("downloads").join("Ada Example.pdf");
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "first").unwrap();
+        store.add_resume(&theirs).unwrap();
+        let database = scratch.path().join("maverick.db");
+        assert_eq!(file_for(&database, "https://example.com/job", &theirs).unwrap(), theirs);
+
+        std::fs::remove_file(&theirs).unwrap();
+        let resume = store.resumes().unwrap().remove(0);
+        assert!(!resume.is_missing());
+        let sent = file_for(&database, "https://example.com/job", &theirs).unwrap();
+        assert_eq!(sent.file_name().unwrap(), "Ada Example.pdf");
+        assert_eq!(std::fs::read_to_string(&sent).unwrap(), "first");
+
+        store.remove_resume(resume.id).unwrap();
+        assert!(!sent.exists());
     }
 
     fn names(store: &Store) -> Vec<(String, bool)> {
@@ -761,6 +853,9 @@ mod tests {
         assert_eq!(default_file(&answers), Ok(Some(kept.clone())));
 
         std::fs::remove_file(&kept).unwrap();
+        let copy = default_file(&answers).unwrap().unwrap();
+        assert_ne!(copy, kept);
+        std::fs::remove_file(&copy).unwrap();
         let stopped = default_file(&answers).unwrap_err();
         assert!(
             stopped.starts_with("Your default resume Kept is no longer at"),
