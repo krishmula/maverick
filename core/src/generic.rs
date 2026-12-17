@@ -9,8 +9,8 @@
 //! 3. On multi-step flows or landing pages, ask the model which non-submit button to click next
 //!    (such as Apply or Continue) or when to stop.
 //!
-//! Maverick never presses Submit on an unconfigured site. A Rust guard blocks any Submit button
-//! even if the model asks to click it.
+//! Maverick never presses Submit on an unconfigured site. Whatever the model asks for, the code
+//! presses only a button whose words say it opens the form or moves to the next step.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -135,9 +135,18 @@ fn url_looks_submitted(url: &str) -> bool {
         "submitted",
         "success",
     ];
-    path.split('/')
-        .filter(|segment| !segment.is_empty())
-        .any(|segment| SEGMENTS.contains(&segment))
+    // Signing in and checking an email address end on pages with the same names.
+    const ACCOUNT: [&str; 12] = [
+        "auth", "login", "signin", "sign-in", "sso", "register", "signup", "sign-up", "verify", "email", "account",
+        "users",
+    ];
+    if path
+        .split('/')
+        .any(|segment| ACCOUNT.iter().any(|word| segment.starts_with(word)))
+    {
+        return false;
+    }
+    path.split('/').any(|segment| SEGMENTS.contains(&segment))
 }
 
 fn title_looks_submitted(title: &str) -> bool {
@@ -265,7 +274,9 @@ pub async fn fill_with(
             if snapshot.closed {
                 return Err(FillError::Closed);
             }
-            if snapshot.captcha {
+            // A captcha box beside the form stays on the page after the user solves it, and only Submit
+            // needs it, so it does not hold up the answers.
+            if snapshot.captcha && snapshot.fields.is_empty() {
                 break 'screens End::Stopped(
                     "The site shows a check that you are human. Solve it in the tab, then click Let Maverick finish."
                         .into(),
@@ -435,6 +446,14 @@ pub async fn fill_with(
                                     .into(),
                             )
                         };
+                    }
+                    let opening = !has_fields && screens_filled == 0;
+                    if !may_press(button, opening) {
+                        break 'screens End::Stopped(format!(
+                            "Maverick did not press {:?}, because it could send the application. Press it yourself \
+                             if it only goes on, then click Let Maverick finish.",
+                            button.text
+                        ));
                     }
                     if button.disabled {
                         break 'screens End::Stopped(format!(
@@ -804,19 +823,53 @@ pub fn is_final_submit(label: &str, has_fields: bool) -> bool {
 }
 
 fn is_advance_button(label: &str) -> bool {
+    starts_with_any(
+        label,
+        &[
+            "next",
+            "continue",
+            "save and continue",
+            "save & continue",
+            "save and next",
+            "save & next",
+            "go to next",
+            "proceed",
+            "review",
+        ],
+    )
+}
+
+/// Whether Maverick may press a button the model picked. Words it does not know count as a Submit.
+/// `opening` says nothing is filled yet and the page has no fields, so "Apply" opens the form.
+fn may_press(button: &ScannedButton, opening: bool) -> bool {
+    if is_final_submit(&button.text, !opening) {
+        return false;
+    }
+    if is_advance_button(&button.text) || starts_with_any(&button.text, &["add"]) {
+        return true;
+    }
+    let label = normalize(&button.text);
+    opening
+        && (button.href.is_some()
+            || label.split(|c: char| !c.is_alphanumeric()).any(|word| word == "apply")
+            || label.ends_with("interested")
+            || starts_with_any(
+                &label,
+                &[
+                    "start", "begin", "accept", "agree", "allow", "got it", "reject", "decline",
+                ],
+            ))
+}
+
+/// True when the label's first words are one of `openings`, past any leading "+" or arrow.
+fn starts_with_any(label: &str, openings: &[&str]) -> bool {
     let lower = normalize(label);
-    const ADVANCE: [&str; 7] = [
-        "next",
-        "continue",
-        "save and continue",
-        "save & continue",
-        "proceed",
-        "review",
-        "next step",
-    ];
-    ADVANCE
-        .iter()
-        .any(|word| lower == *word || lower.starts_with(&format!("{word} ")))
+    let lower = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
+    openings.iter().any(|opening| {
+        lower
+            .strip_prefix(opening)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    })
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -2528,6 +2581,51 @@ mod tests {
     }
 
     #[test]
+    fn only_buttons_that_open_or_move_on_may_be_pressed() {
+        let button = |text: &str| ScannedButton {
+            text: text.into(),
+            ..Default::default()
+        };
+        for text in [
+            "Next",
+            "Next \u{2192}",
+            "Save & Continue",
+            "+ Add another",
+            "Review application",
+        ] {
+            assert!(may_press(&button(text), false), "{text}");
+        }
+        for text in [
+            "Apply",
+            "Quick apply",
+            "I'm interested",
+            "Start application",
+            "Accept all cookies",
+        ] {
+            assert!(may_press(&button(text), true), "{text} opens the form");
+            assert!(!may_press(&button(text), false), "{text} on a form");
+        }
+        // A review page the user hands back has no fields, so it looks like a first page.
+        for text in [
+            "Finish",
+            "Confirm",
+            "Done",
+            "Send",
+            "Complete",
+            "Confirm and apply",
+            "Submit",
+        ] {
+            assert!(!may_press(&button(text), true), "{text} on a page without fields");
+        }
+        let link = ScannedButton {
+            href: Some("https://careers.example.com/bewerben".into()),
+            ..button("Jetzt bewerben")
+        };
+        assert!(may_press(&link, true));
+        assert!(!may_press(&link, false));
+    }
+
+    #[test]
     fn looks_submitted_requires_a_change_to_a_confirmation_url_or_title() {
         let initial_url = "https://careers.example.com/jobs/42/apply";
         let initial_title = "Apply - Backend Engineer";
@@ -2544,6 +2642,18 @@ mod tests {
             initial_url,
             "Thank you for applying - Example Co"
         ));
+        // A sign-in or an email check that went through is not an application that went through.
+        for address in [
+            "https://careers.example.com/auth/success",
+            "https://careers.example.com/login/success?next=apply",
+            "https://careers.example.com/users/confirmation?token=abc",
+            "https://careers.example.com/verify-email/confirmed",
+        ] {
+            assert!(
+                !looks_submitted(initial_url, initial_title, address, initial_title),
+                "{address}"
+            );
+        }
         // If the page already started on a URL with "success", do not false-positive.
         assert!(!looks_submitted(
             "https://careers.example.com/customer-success/apply",

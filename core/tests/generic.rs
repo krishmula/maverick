@@ -542,3 +542,101 @@ async fn generic_follows_target_blank_apply_and_embedded_form_iframe_and_conditi
         Some("ada@example.com")
     );
 }
+
+/// A form on one screen whose buttons and captcha box the test picks. Returns the report's end,
+/// the labels pressed, and what ended up in the First Name field.
+async fn run_one_form(button: &'static str, captcha: bool) -> (End, Vec<String>, Option<String>) {
+    #[derive(Default)]
+    struct State {
+        first_name: Option<String>,
+        pressed: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let browser = state.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut state = browser.lock().unwrap();
+        match command {
+            "Page.getFrameTree" => json!({
+                "frameTree": { "frame": { "id": "1", "url": "https://careers.example.com/jobs/7/apply" } }
+            }),
+            "Input.insertText" => {
+                state.first_name = params["text"].as_str().map(str::to_owned);
+                json!({})
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"] == "mouseReleased" {
+                    state.pressed.push(button.to_owned());
+                }
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                let shown = state.first_name.clone().unwrap_or_default();
+                let value = if expr.contains("window.__maverickElements = registry") {
+                    json!({
+                        "url": "https://careers.example.com/jobs/7/apply",
+                        "title": "Apply",
+                        "heading": "Your details",
+                        "captcha": captcha,
+                        "buttons": [{ "id": "b1", "text": button }],
+                        "fields": [{
+                            "id": "f1", "widget": "text", "label": "First Name", "required": true,
+                            "held": !shown.is_empty(), "autocomplete": "given-name"
+                        }]
+                    })
+                } else if expr.contains("element.focus()") {
+                    json!("focused")
+                } else if expr.contains("elementFromPoint") {
+                    json!({ "x": 50.0, "y": 100.0 })
+                } else if expr.contains("?.value ?? ''") {
+                    if expr.contains("===") {
+                        json!(expr.contains(&format!("\"{shown}\"")))
+                    } else {
+                        json!(shown)
+                    }
+                } else {
+                    Value::Null
+                };
+                json!({ "result": { "value": value } })
+            }
+            _ => json!({}),
+        }
+    })
+    .await;
+    let decider = ScriptedDecider(Mutex::new(vec![ScreenAction::Click {
+        button_id: "b1".into(),
+        reason: "Go on".into(),
+    }]));
+    let (_, report) = generic::fill_with(&page, &sample_answers(), &decider).await.unwrap();
+    let state = state.lock().unwrap();
+    (report.end, state.pressed.clone(), state.first_name.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_that_could_send_the_application_is_never_pressed() {
+    for button in [
+        "Finish",
+        "Confirm",
+        "Send my application",
+        "Apply for this position",
+        "Done",
+    ] {
+        let (end, pressed, first_name) = run_one_form(button, false).await;
+        assert_eq!(first_name.as_deref(), Some("Ada"), "{button} form was filled");
+        assert_eq!(pressed, Vec::<String>::new(), "{button} was pressed");
+        assert!(
+            matches!(&end, End::Stopped(why) if why.contains(button)),
+            "the report names {button}: {end:?}"
+        );
+    }
+    let (_, pressed, _) = run_one_form("Save & Next", false).await;
+    assert_eq!(pressed, ["Save & Next"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captcha_box_on_the_form_does_not_stop_the_fill() {
+    let (end, pressed, first_name) = run_one_form("Submit", true).await;
+    assert_eq!(first_name.as_deref(), Some("Ada"));
+    assert_eq!(end, End::Page);
+    assert_eq!(pressed, Vec::<String>::new());
+}
