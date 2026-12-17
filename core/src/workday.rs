@@ -37,7 +37,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, Unanswered, WorkPart};
 use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, during, expect_value, plain_text,
     quoted, settles, text_of,
@@ -963,13 +963,22 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             let lost = |name: &String, outcome: &Outcome| {
                 matches!(outcome.result, FieldResult::Filled { .. }) && empty.contains(name)
             };
+            // An answer can change another list's options, as Country does to State. A list read
+            // before that answer had none of the user's options, so it is read once more.
+            let filled_some = entered[entered.len() - (done.len() - before)..]
+                .iter()
+                .any(|(_, outcome)| matches!(outcome.result, FieldResult::Filled { .. }));
+            let stale = |outcome: &Outcome| {
+                filled_some && matches!(outcome.result, FieldResult::Left(Unanswered::NoSuchOption(_)))
+            };
+            let again = |name: &String, outcome: &Outcome| lost(name, outcome) || stale(outcome);
             if look < MOST_LOOKS {
                 done.retain(|name| {
                     !entered
                         .iter()
-                        .any(|(entered, outcome)| entered == name && lost(name, outcome))
+                        .any(|(entered, outcome)| entered == name && again(name, outcome))
                 });
-                entered.retain(|(name, outcome)| !lost(name, outcome));
+                entered.retain(|(name, outcome)| !again(name, outcome));
             } else {
                 for (name, outcome) in &mut entered {
                     if lost(name, outcome) {
@@ -1691,7 +1700,13 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             }
             // An earlier answer can make the page draw new questions, and a list that is open at
             // that moment loses its pick. On a live page the second try went through.
+            let closed = format!("{shows} && !({})", expanded(&button));
             for last in [false, true] {
+                // The field can hold the pick while its list still counts as open. Keys pressed
+                // then go to whatever has the keyboard focus, so the list is not walked again.
+                if page.evaluate(&shows).await? == true {
+                    break;
+                }
                 open(page, &button).await?;
                 match choose(page, &button, option).await {
                     Err(Problem::Mismatch(_)) if !last => continue,
@@ -1699,7 +1714,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                 }
                 // A list still counts as open for a moment after a pick. On a live page, lists
                 // stayed open when the fill moved on before that moment had passed.
-                if settles(page, &format!("{shows} && !({})", expanded(&button))).await? {
+                if settles(page, &closed).await? {
                     return Ok(option.clone());
                 }
             }
@@ -1708,16 +1723,19 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             // in another field, where Escape did not close it. A click on the button put the
             // focus back in the list, and Enter on the picked row closed it.
             tokio::time::sleep(ANSWER_GAP).await;
-            if page.evaluate(&shows).await? == true {
-                if page.evaluate(&expanded(&button)).await? == true {
-                    page.click(&button).await?;
-                    choose(page, &button, option).await?;
-                }
-                if settles(page, &format!("{shows} && !({})", expanded(&button))).await? {
-                    return Ok(option.clone());
-                }
+            if page.evaluate(&shows).await? != true {
+                return Err(Problem::Shows(text_of(page, &button).await?));
             }
-            Err(Problem::Shows(text_of(page, &button).await?))
+            if page.evaluate(&expanded(&button)).await? == true {
+                page.click(&button).await?;
+                // The answer is in. A list that will not close is not a reason to lose it.
+                match choose(page, &button, option).await {
+                    Ok(()) | Err(Problem::Mismatch(_)) => {}
+                    Err(other) => return Err(other),
+                }
+                settles(page, &closed).await?;
+            }
+            Ok(option.clone())
         }
         (Answer::Choices(skills), Kind::Search) => search_each(page, id, skills).await,
         (Answer::Choices(options), _) => {
@@ -1911,7 +1929,7 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
 const NO_SEARCH_ROW: &str = "the search found no option, or several options and none of them spelled like the answer";
 
 /// How many times `choose` counts the rows again and presses the keys left.
-const CHOOSE_ROUNDS: usize = 4;
+const CHOOSE_ROUNDS: usize = 5;
 
 /// How many skills go into a skills list, and how many searches it may take to find them.
 /// Each search waits on Workday's server for a second or two.
@@ -1956,14 +1974,15 @@ fn unqualified(label: &str) -> String {
     label.strip_suffix(" programming language").unwrap_or(label).to_owned()
 }
 
-/// How many rows below the list's active row an option is. Negative when it is above, and null
-/// when the list names no active row or has no such option.
+/// How many rows below the list's active row an option is. Negative when it is above, null
+/// when the list has no such option, and a text when the list names no active row yet.
 const ROWS_AWAY: &str = r#"((button, wanted) => {
     const list = document.getElementById(button?.getAttribute("aria-controls") ?? "");
     const rows = [...(list?.querySelectorAll('[role="option"]') ?? [])];
     const active = rows.findIndex((row) => row.id !== "" && row.id === list.getAttribute("aria-activedescendant"));
     const target = rows.findIndex((row) => row.textContent.replace(/\s+/g, " ").trim() === wanted);
-    return active < 0 || target < 0 ? null : target - active;
+    if (target < 0) return null;
+    return active < 0 ? "no active row" : target - active;
 })"#;
 
 /// Picks an option of an open list with the arrow keys and Enter.
@@ -1976,8 +1995,18 @@ async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Probl
     // Workday can drop a key press while it draws the list, so the keys go in rounds, each
     // counted from the row the list calls active after the last round.
     for _ in 0..CHOOSE_ROUNDS {
-        let Some(rows) = page.evaluate(&away).await?.as_i64() else {
-            break;
+        let rows = match page.evaluate(&away).await? {
+            // A list with no answer yet names no active row until a key goes down. On a live
+            // form the Country list opened that way.
+            Value::String(_) => {
+                page.press(Key::ArrowDown).await?;
+                settles(page, &format!("typeof {away} === 'number'")).await?;
+                continue;
+            }
+            rows => match rows.as_i64() {
+                Some(rows) => rows,
+                None => break,
+            },
         };
         if rows == 0 {
             page.press(Key::Enter).await?;
