@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
 use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Problem, Report, System, during, expect_value, quoted,
     settles, text_of,
@@ -44,6 +44,8 @@ const COMBOBOX_MAX_OPTIONS: usize = 60;
 const UPLOAD_WAIT: Duration = Duration::from_secs(15);
 const RESUME_PARSE_WAIT: Duration = Duration::from_millis(2000);
 const LIST_WAIT: Duration = Duration::from_secs(3);
+const SUGGESTION_WAIT: Duration = Duration::from_millis(1800);
+const LIST_GAP: Duration = Duration::from_millis(120);
 
 const GENERIC_NOTE: &str = "Filled with Maverick's general form filler. Check every answer before you submit.";
 
@@ -271,7 +273,9 @@ pub async fn fill_with(
                 job_description = snapshot.description.clone();
             }
 
-            if snapshot.closed {
+            // An open posting can mention closed ones, but only an open one has an Apply button.
+            let applies = |button: &ScannedButton| !button.disabled && has_word(&button.text, "apply");
+            if snapshot.closed && !snapshot.buttons.iter().any(applies) {
                 return Err(FillError::Closed);
             }
             // A captcha box beside the form stays on the page after the user solves it, and only Submit
@@ -489,6 +493,15 @@ pub async fn fill_with(
                     }
                     // Wait for the screen to react; if nothing changed and errors appeared, stop.
                     let after = wait_for_change(page, &fingerprint).await?;
+                    if looks_submitted(&snapshot.url, &snapshot.title, &after.url, &after.title)
+                        || (title_looks_submitted(&after.heading) && !title_looks_submitted(&snapshot.heading))
+                    {
+                        break 'screens End::Stopped(format!(
+                            "This site took {:?} as the last step, and now says the application went through. Check \
+                             the tab, then mark the posting submitted.",
+                            button.text
+                        ));
+                    }
                     if after.fingerprint() == fingerprint {
                         let problem = after
                             .errors
@@ -851,7 +864,7 @@ fn may_press(button: &ScannedButton, opening: bool) -> bool {
     let label = normalize(&button.text);
     opening
         && (button.href.is_some()
-            || label.split(|c: char| !c.is_alphanumeric()).any(|word| word == "apply")
+            || has_word(&label, "apply")
             || label.ends_with("interested")
             || starts_with_any(
                 &label,
@@ -859,6 +872,12 @@ fn may_press(button: &ScannedButton, opening: bool) -> bool {
                     "start", "begin", "accept", "agree", "allow", "got it", "reject", "decline",
                 ],
             ))
+}
+
+fn has_word(label: &str, wanted: &str) -> bool {
+    normalize(label)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == wanted)
 }
 
 /// True when the label's first words are one of `openings`, past any leading "+" or arrow.
@@ -1092,7 +1111,11 @@ fn infer_work_part(field: &ScannedField) -> Option<WorkPart> {
         "company name" | "employer" | "employer name" | "current employer" | "current company" => {
             Some(WorkPart::Company)
         }
-        "i currently work here" | "currently work here" | "current position" => Some(WorkPart::Current),
+        "i currently work here" | "currently work here" | "current position"
+            if matches!(field.widget.as_str(), "checkbox" | "radio") =>
+        {
+            Some(WorkPart::Current)
+        }
         "title" | "role" | "position" if in_section => Some(WorkPart::Title),
         "company" | "organization" if in_section => Some(WorkPart::Company),
         "location" | "city" if in_section => Some(WorkPart::Location),
@@ -1305,7 +1328,9 @@ impl Enter for GenericEnter {
                 enter_combobox(page, &locator, wanted).await
             }
             ("combobox", Answer::Choice(choice)) => enter_combobox(page, &locator, choice).await,
-            ("combobox", Answer::Text(query)) => enter_combobox(page, &locator, query).await,
+            ("combobox", Answer::Text(query)) if field.question.kind != Kind::Location => {
+                enter_combobox(page, &locator, query).await
+            }
             ("date" | "month", Answer::Date(date)) => {
                 let formatted = if meta.widget == "month" {
                     date.strftime("%Y-%m").to_string()
@@ -1318,7 +1343,12 @@ impl Enter for GenericEnter {
                 let formatted = date.strftime("%m/%d/%Y").to_string();
                 enter_text(page, &locator, &formatted, meta.widget == "contenteditable").await
             }
-            (_, Answer::Text(text)) if matches!(field.question.kind, Kind::Location | Kind::Search) => {
+            ("combobox", Answer::Text(place)) => match enter_search_text(page, &locator, place).await {
+                // A list button takes no typing. It opens instead.
+                Err(Problem::Page(error)) if !error.ends_the_work() => enter_combobox(page, &locator, place).await,
+                entered => entered,
+            },
+            (_, Answer::Text(text)) if field.question.kind == Kind::Location => {
                 enter_search_text(page, &locator, text).await
             }
             (_, Answer::Text(text)) => enter_text(page, &locator, text, meta.widget == "contenteditable").await,
@@ -1532,116 +1562,171 @@ async fn enter_checkbox_group(page: &Page, meta: &ScannedField, choices: &[Strin
 async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<String, Problem> {
     click_or_js(page, locator).await?;
     // If the combobox itself (or an inner input) accepts text, type to filter long lists.
-    let is_input = page
-        .evaluate(&format!(
+    let input = Locator::script(
+        "combobox input",
+        format!(
             r#"(() => {{
                 const el = {el};
-                return !!el && (el.tagName === "INPUT" || el.querySelector?.("input"));
+                return el?.tagName === "INPUT" ? el : (el?.querySelector?.("input") ?? null);
             }})()"#,
             el = locator.as_script(),
-        ))
-        .await?
-        == true;
-    if is_input {
-        let input_locator = Locator::script(
-            "combobox input",
-            format!(
-                r#"(() => {{
-                    const el = {el};
-                    return el?.tagName === "INPUT" ? el : (el?.querySelector("input") ?? null);
-                }})()"#,
-                el = locator.as_script(),
-            ),
-        );
-        let _ = page.fill(&input_locator, wanted).await;
+        ),
+    );
+    if page.evaluate(&format!("!!({})", input.as_script())).await? == true {
+        let _ = page.fill(&input, wanted).await;
     }
-
-    let deadline = Instant::now() + LIST_WAIT;
-    while Instant::now() < deadline {
-        let pick_script = format!(
-            r#"(() => {{
-                {collect}
-                const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-                const wanted = norm({wanted});
-                const visible = (el) => {{
-                    const win = el.ownerDocument?.defaultView ?? window;
-                    const style = win.getComputedStyle(el);
-                    if (style.display === "none" || style.visibility === "hidden") return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }};
-                const items = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"]').filter(visible);
-                const exact = items.find((el) => norm(el.textContent) === wanted);
-                // A list may name the same choice in fewer words, such as "United States" for
-                // "United States of America". The longest such name wins.
-                const shorter = () => items
-                    .filter((el) => {{
-                        const text = norm(el.textContent);
-                        return text.length >= 4 && wanted.startsWith(text + " ");
-                    }})
-                    .sort((a, b) => norm(b.textContent).length - norm(a.textContent).length)[0];
-                const us = ["united states of america", "united states", "usa", "us", "u.s.", "u.s.a."];
-                const alias = () => us.includes(wanted) ? items.find((el) => us.includes(norm(el.textContent))) : undefined;
-                const partial = exact ?? items.find((el) => norm(el.textContent).includes(wanted)) ?? alias() ?? shorter();
-                if (!partial) return null;
-                window.__maverickOption = partial;
-                return partial.textContent.replace(/\s+/g, " ").trim();
-            }})()"#,
-            collect = QUERY_DEEP_JS,
-            wanted = quoted(wanted),
-        );
-        if let Ok(found) = page.evaluate(&pick_script).await
-            && let Some(label) = found.as_str()
-        {
-            let option_locator = Locator::script(label, "window.__maverickOption");
-            click_or_js(page, &option_locator).await?;
-            return Ok(label.to_owned());
+    match pick_from_list(page, locator, wanted, LIST_WAIT).await? {
+        Picked::Entered(shown) => Ok(shown),
+        Picked::NoMatch(_) | Picked::NoList => {
+            let _ = page.press(Key::Escape).await;
+            Err(Problem::Shows(format!("could not pick {wanted:?}")))
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    let _ = page.press(Key::Escape).await;
-    Err(Problem::Shows(format!("could not pick {wanted:?}")))
 }
 
 async fn enter_search_text(page: &Page, locator: &Locator, query: &str) -> Result<String, Problem> {
     page.fill(locator, query).await?;
-    let deadline = Instant::now() + Duration::from_millis(1800);
-    while Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let pick_script = format!(
-            r#"(() => {{
-                {collect}
-                const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-                const wanted = norm({query});
-                const visible = (el) => {{
-                    const win = el.ownerDocument?.defaultView ?? window;
-                    const style = win.getComputedStyle(el);
-                    if (style.display === "none" || style.visibility === "hidden") return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }};
-                const items = queryDeep('[role="option"], [role="listbox"] li, .pac-item').filter(visible);
-                if (items.length === 0) return null;
-                const picked = items.find((el) => norm(el.textContent) === wanted)
-                    ?? items.find((el) => norm(el.textContent).includes(wanted))
-                    ?? items[0];
-                window.__maverickOption = picked;
-                return picked.textContent.replace(/\s+/g, " ").trim();
-            }})()"#,
-            collect = QUERY_DEEP_JS,
-            query = quoted(query),
-        );
-        if let Ok(found) = page.evaluate(&pick_script).await
-            && let Some(label) = found.as_str()
-        {
-            let option_locator = Locator::script(label, "window.__maverickOption");
-            let _ = click_or_js(page, &option_locator).await;
-            return Ok(label.to_owned());
+    match pick_from_list(page, locator, query, SUGGESTION_WAIT).await? {
+        Picked::Entered(shown) => Ok(shown),
+        Picked::NoMatch(closest) => Err(Problem::Shows(format!("{closest} as the closest place"))),
+        Picked::NoList => {
+            let _ = dispatch_change(page, locator).await;
+            expect_value(page, locator, query).await
         }
     }
-    let _ = dispatch_change(page, locator).await;
-    expect_value(page, locator, query).await
+}
+
+/// How a pick from an open list went.
+enum Picked {
+    /// The control shows the picked option.
+    Entered(String),
+    /// The list never held a match. This is its first option.
+    NoMatch(String),
+    NoList,
+}
+
+/// Clicks the option that says `wanted` in the list on screen, and checks that `control` took it.
+async fn pick_from_list(page: &Page, control: &Locator, wanted: &str, wait: Duration) -> Result<Picked, Problem> {
+    let deadline = Instant::now() + wait;
+    let mut before: Vec<String> = Vec::new();
+    while Instant::now() < deadline {
+        tokio::time::sleep(LIST_GAP).await;
+        let offered = page.evaluate(&offered_options_script()).await.unwrap_or_default();
+        let offered: Vec<String> = serde_json::from_value(offered).unwrap_or_default();
+        // A list still filtering may not hold the exact option yet, so a looser match waits for it to settle.
+        let settled = offered == before;
+        let found = best_option(wanted, &offered).filter(|index| settled || same_words(&offered[*index], wanted));
+        before = offered;
+        let Some(index) = found else { continue };
+        let label = before.swap_remove(index);
+        click_or_js(
+            page,
+            &Locator::script(&label, format!("window.__maverickOptions[{index}]")),
+        )
+        .await?;
+        return if settles(page, &shows_script(control, &label)).await? {
+            Ok(Picked::Entered(label))
+        } else {
+            Err(Problem::Shows(format!("no sign of {label:?} after it was picked")))
+        };
+    }
+    Ok(before.into_iter().next().map_or(Picked::NoList, Picked::NoMatch))
+}
+
+fn same_words(one: &str, other: &str) -> bool {
+    normalize(one) == normalize(other)
+}
+
+/// The option that says `wanted`, or None when none does. Lists spell the same choice in their own
+/// way: "Springfield, IL, USA" for "Springfield, Illinois", or "United States" for "United States of America".
+fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
+    const US: [&str; 6] = [
+        "united states of america",
+        "united states",
+        "usa",
+        "us",
+        "u.s.",
+        "u.s.a.",
+    ];
+    let wanted = normalize(wanted);
+    if wanted.is_empty() {
+        return None;
+    }
+    let options: Vec<String> = options.iter().map(|option| normalize(option)).collect();
+    let find = |matches: &dyn Fn(&str) -> bool| options.iter().position(|option| matches(option));
+    let ends_word = |rest: &str| !rest.starts_with(char::is_alphanumeric);
+    let opens_with = |text: &str, start: &str| text.strip_prefix(start).is_some_and(ends_word);
+    find(&|option| option == wanted)
+        .or_else(|| {
+            US.contains(&wanted.as_str())
+                .then(|| find(&|option| US.contains(&option)))?
+        })
+        .or_else(|| find(&|option| opens_with(&normalize(&as_searched(option)), &wanted)))
+        .or_else(|| {
+            find(&|option| {
+                option.match_indices(&wanted).any(|(at, _)| {
+                    !option[..at].ends_with(char::is_alphanumeric) && ends_word(&option[at + wanted.len()..])
+                })
+            })
+        })
+        .or_else(|| {
+            // The longest shorter name wins.
+            (0..options.len())
+                .filter(|index| options[*index].len() >= 4 && opens_with(&wanted, &options[*index]))
+                .max_by_key(|index| options[*index].len())
+        })
+}
+
+/// A script that keeps the options on screen in `window.__maverickOptions` and gives their texts.
+fn offered_options_script() -> String {
+    format!(
+        r##"(() => {{
+            {QUERY_DEEP_JS}
+            const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
+            const visible = (el) => {{
+                const win = el.ownerDocument?.defaultView ?? window;
+                const style = win.getComputedStyle(el);
+                if (style.display === "none" || style.visibility === "hidden") return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }};
+            const found = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"], .pac-item').filter(visible);
+            // A box around the options matches the same selector. An option holds no other option.
+            const options = found.filter((el) => !found.some((other) => other !== el && el.contains(other)));
+            window.__maverickOptions = options;
+            // Google's place list keeps the city and the rest in separate parts with no comma between.
+            return options.map((el) => el.matches(".pac-item")
+                ? [...el.children].map((part) => clean(part.textContent)).filter(Boolean).join(", ")
+                : clean(el.textContent));
+        }})()"##
+    )
+}
+
+/// A condition that holds once `control`, or the box drawn around it alone, shows `label`.
+fn shows_script(control: &Locator, label: &str) -> String {
+    format!(
+        r##"(() => {{
+            const control = {control};
+            if (!control) return false;
+            const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+            const label = norm({label});
+            const input = control.matches("input") ? control : control.querySelector("input");
+            const value = norm(input?.value);
+            if (value && (value.includes(label) || (value.length > 3 && label.startsWith(value)))) return true;
+            const questions = 'input:not([type="hidden"]):not([aria-hidden="true"]):not([tabindex="-1"]), select, textarea';
+            let box = control;
+            for (let depth = 0; depth < 5 && box; depth += 1, box = box.parentElement) {{
+                if (box.querySelectorAll(questions).length > 1) return false;
+                const copy = box.cloneNode(true);
+                copy.querySelectorAll('[role="listbox"], [role="menu"], [role="option"], [class*="option"], [aria-live], script, style')
+                    .forEach((el) => el.remove());
+                if (norm(copy.textContent).includes(label)) return true;
+            }}
+            return false;
+        }})()"##,
+        control = control.as_script(),
+        label = quoted(label),
+    )
 }
 
 /// Clicks a navigation/action button while keeping any `target="_blank"` or `window.open`
@@ -2487,7 +2572,8 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     const signInHeading = fields.length <= 2 && /\b(sign in|log in|login|create an account|enter verification code)\b/i.test(
         clean(document.querySelector("h1, h2")?.textContent ?? "")
     );
-    const signIn = hasPassword || signInHeading;
+    // Some applications ask for a new password beside the resume. A sign-in page takes no resume.
+    const signIn = (hasPassword && !fields.some((field) => field.widget === "file")) || signInHeading;
     const closed = fields.length === 0 && /\b(job (is )?(no longer|closed|filled|expired)|position has been filled|no longer accepting applications|posting (is )?(closed|expired|unavailable)|this job has expired)\b/i.test(bodyText);
     const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
     const captcha = [...document.querySelectorAll(challenges)].some((frame) => {
@@ -2578,6 +2664,48 @@ mod tests {
         assert!(!is_final_submit("Apply Now", false));
         assert!(!is_final_submit("Next", true));
         assert!(!is_final_submit("Save and Continue", true));
+    }
+
+    #[test]
+    fn a_list_option_is_picked_only_when_it_says_the_answer() {
+        let pick = |wanted: &str, options: &[&str]| {
+            let options: Vec<String> = options.iter().map(|option| (*option).to_owned()).collect();
+            best_option(wanted, &options).map(|index| options[index].clone())
+        };
+        let places = ["Springfield, MO, USA", "Springfield, IL, USA"];
+        assert_eq!(
+            pick("Springfield, Illinois", &places).as_deref(),
+            Some("Springfield, IL, USA")
+        );
+        assert_eq!(pick("Austin, Texas", &places), None);
+        assert_eq!(
+            pick("US", &["Australia", "Austria", "United States"]).as_deref(),
+            Some("United States")
+        );
+        assert_eq!(
+            pick("United States of America", &["United", "United States"]).as_deref(),
+            Some("United States")
+        );
+        assert_eq!(pick("Male", &["Female", "Male"]).as_deref(), Some("Male"));
+        assert_eq!(pick("Male", &["Female", "Other"]), None);
+        assert_eq!(pick("No", &["I do not know", "None"]), None);
+        assert_eq!(
+            pick("Bachelor", &["Master's Degree", "Bachelor's Degree"]).as_deref(),
+            Some("Bachelor's Degree")
+        );
+    }
+
+    #[test]
+    fn a_current_position_typed_as_text_is_not_a_yes_or_no() {
+        let role = |widget: &str| {
+            infer_work_part(&ScannedField {
+                widget: widget.into(),
+                label: "Current position".into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(role("text"), None);
+        assert_eq!(role("checkbox"), Some(WorkPart::Current));
     }
 
     #[test]

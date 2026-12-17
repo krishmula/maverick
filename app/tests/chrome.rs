@@ -15,6 +15,7 @@ use maverick_core::ashby;
 use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab};
 use maverick_core::credentials::{Password, SignIn};
 use maverick_core::extension::{NATIVE_HOST, native_host_manifest};
+use maverick_core::generic::{self, ScreenAction, ScreenDecider, Snapshot};
 use maverick_core::greenhouse;
 use maverick_core::linkedin::{First, Reader, posts_page};
 use maverick_core::page::{Locator, Page, PageError};
@@ -1625,6 +1626,114 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
         address.as_str().unwrap().contains("/careers/apply"),
         "the tab is still on the application"
     );
+}
+
+/// A company's own application: a job page, a form behind Apply, and a last page whose button says
+/// Finish. It keeps the ids of the buttons pressed in `window.pressed`.
+const COMPANY_SITE: &str = r##"<!doctype html>
+<title>Backend Engineer - Example Co</title>
+<style> .options { border: 1px solid } .options div { padding: 4px } </style>
+<main id="job">
+  <h1>Backend Engineer</h1>
+  <p>If this position has been filled, see our other openings.</p>
+  <button id="apply" type="button">Apply for this position</button>
+</main>
+<main id="form" hidden>
+  <h1>Your details</h1>
+  <p><label for="first">First name *</label> <input id="first" required></p>
+  <p><label for="place">Location</label> <input id="place" autocomplete="off"></p>
+  <div id="places" class="options" role="listbox" hidden>
+    <div role="option">Springfield, MO, USA</div>
+    <div role="option">Springfield, IL, USA</div>
+  </div>
+  <div><label id="country-label">Country *</label>
+    <div><button id="country" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="country-label">Select…</button></div>
+  </div>
+  <div id="countries" class="options" hidden>
+    <div class="option">Australia</div><div class="option">United States</div>
+  </div>
+  <p><label for="now">Current position</label> <input id="now"></p>
+  <iframe id="check" src="http://127.0.0.1:1/challenges.cloudflare.com/turnstile" width="300" height="65"></iframe>
+  <p><button id="next" type="button">Next</button></p>
+</main>
+<main id="review" hidden>
+  <h1>Check your answers</h1>
+  <button id="finish" type="button">Finish</button>
+</main>
+<script>
+  window.pressed = [];
+  const $ = (id) => document.getElementById(id);
+  const show = (id) => ["job", "form", "review"].forEach((page) => { $(page).hidden = page !== id; });
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button) pressed.push(button.id);
+  });
+  $("apply").onclick = () => show("form");
+  $("next").onclick = () => show("review");
+  $("place").oninput = () => { $("places").hidden = false; };
+  $("places").onclick = (event) => {
+    if (event.target.matches("[role=option]")) { $("place").value = event.target.textContent; $("places").hidden = true; }
+  };
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") $("countries").hidden = true; });
+  $("country").onclick = () => { $("countries").hidden = !$("countries").hidden; };
+  $("countries").onclick = (event) => {
+    if (event.target.matches(".option")) { $("country").textContent = event.target.textContent; $("countries").hidden = true; }
+  };
+</script>
+"##;
+
+/// Asks for the one button on the screen, as a model that ignores its instructions would.
+struct PressTheButton;
+
+impl ScreenDecider for PressTheButton {
+    async fn decide(&self, snapshot: &Snapshot, _: bool, _: &Answers) -> Result<ScreenAction, String> {
+        let button = snapshot.buttons.last().ok_or("no button on the screen")?;
+        Ok(ScreenAction::Click {
+            button_id: button.id.clone(),
+            reason: "go on".into(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_company_site_is_filled_to_its_last_page_and_finish_is_never_pressed() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&serve(COMPANY_SITE).await).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 415 555 0100", "resume": "/unused.pdf",
+        "location": "Springfield, IL",
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+    }))
+    .unwrap();
+
+    let (system, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(system, System::Generic);
+    assert!(
+        matches!(&report.end, End::Stopped(why) if why.contains("Finish")),
+        "{:?}",
+        report.end
+    );
+    let held = page
+        .evaluate("[first.value, place.value, country.textContent, now.value]")
+        .await
+        .unwrap();
+    assert_eq!(held, json!(["Ada", "Springfield, IL, USA", "United States", ""]));
+    let mut pressed: Vec<String> = serde_json::from_value(page.evaluate("pressed").await.unwrap()).unwrap();
+    pressed.retain(|button| button != "country");
+    assert_eq!(pressed, ["apply", "next"]);
 }
 
 /// Fills a live application on a site with no tailored module, with made-up answers. It uploads a

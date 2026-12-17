@@ -561,7 +561,7 @@ impl Browser {
         let (Some(mut tab), true) = (run.tab.clone(), matches!(run.step, Step::Ready | Step::NeedsYou(_))) else {
             return;
         };
-        let Some(system) = System::of(address) else {
+        let Some(system) = run.system() else {
             return;
         };
         let filled = run
@@ -681,6 +681,7 @@ impl Browser {
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = queue::after_fill(&filled.report, filled.sent.as_ref());
                             run.report = Some(filled.report);
+                            run.system = Some(filled.system);
                         }
                         // A confirmed submit is logged once it is recorded.
                         if filled.sent != Some(Sent::Confirmed) {
@@ -797,6 +798,7 @@ impl Browser {
                 step: Step::NeedsYou(why.to_owned()),
                 tab: Some(tab.clone()),
                 report: None,
+                system: None,
             });
             if adopted {
                 self.log_step(&address, cx);
@@ -1833,6 +1835,7 @@ mod tests {
                 step: Step::NeedsYou("1 required field needs your answer.".into()),
                 tab: Some(tab),
                 report,
+                system: None,
             });
         });
         (browser, address, runtime)
@@ -1968,6 +1971,7 @@ mod tests {
                 step: Step::NeedsYou("Workday did not take My Experience.".into()),
                 tab: Some(tab),
                 report: Some(stopped),
+                system: None,
             });
         });
         browser.update(cx, |browser, cx| browser.finish(&address, cx));

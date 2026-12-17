@@ -1,6 +1,6 @@
 //! The apply queue: approved postings, filled several at once, each in its own Chrome tab.
 
-use maverick_core::apply::{End, Report, Sent};
+use maverick_core::apply::{End, Report, Sent, System};
 use maverick_core::bridge::Tab;
 use maverick_core::jobs::{ActivityKind, Failure};
 
@@ -110,6 +110,15 @@ pub struct Run {
     /// The tab the run opened, once it has one.
     pub tab: Option<Tab>,
     pub report: Option<Report>,
+    /// The system whose form the fill ended on. A company page can hand off to one, such as Greenhouse.
+    pub system: Option<System>,
+}
+
+impl Run {
+    /// The system that can press this form's Submit.
+    pub fn system(&self) -> Option<System> {
+        self.system.or_else(|| System::of(&self.address))
+    }
 }
 
 #[derive(Debug)]
@@ -149,6 +158,7 @@ impl Queue {
                 step: Step::Queued,
                 tab: None,
                 report: None,
+                system: None,
             }),
         }
     }
@@ -225,6 +235,16 @@ mod tests {
 
     fn after_fill_alone(report: &Report) -> Step {
         after_fill(report, None)
+    }
+
+    #[test]
+    fn a_company_page_that_led_to_greenhouse_is_submitted_as_greenhouse() {
+        let mut queue = Queue::new(1);
+        let address = "https://careers.example.com/jobs/42";
+        queue.add("Engineer at Example Co".into(), address.into());
+        assert_eq!(queue.get(address).unwrap().system(), Some(System::Generic));
+        queue.get_mut(address).unwrap().system = Some(System::Greenhouse);
+        assert_eq!(queue.get(address).unwrap().system(), Some(System::Greenhouse));
     }
 
     #[test]
