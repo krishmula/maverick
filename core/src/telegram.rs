@@ -282,6 +282,8 @@ impl Bot {
         body["message_id"] = json!(id);
         match self.call("editMessageText", &body).await {
             Err(error) if error.contains("message is not modified") => Ok(()),
+            // The user deleted it, so no later try can change it.
+            Err(error) if error.contains("message to edit not found") => Ok(()),
             done => done.map(drop),
         }
     }

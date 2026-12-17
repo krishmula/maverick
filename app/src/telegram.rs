@@ -5,9 +5,11 @@
 //! clears an error and starts the apply, exactly as a click in the window does. Each message then
 //! follows its posting: Maverick edits it as the posting is queued, filled, applied or fails.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -17,12 +19,14 @@ use gpui_kit::{
     div, px,
 };
 use maverick_core::credentials::Password;
-use maverick_core::jobs::Decision;
+use maverick_core::jobs::{Decision, Stage};
+use maverick_core::platform::address_of;
 use maverick_core::store::Store;
 use maverick_core::telegram::{self, Bot, Command, Message, Pairing, PostingCard, PostingState, Said, Sent, Update};
 use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
-use crate::board::{Board, Entry};
+use crate::board::{Board, Entry, is_apply_ready};
 use crate::browser::Browser;
 use crate::connections::{heading, status_line};
 use crate::queue::Step;
@@ -58,6 +62,20 @@ struct Tracked {
     card: Option<PostingCard>,
 }
 
+/// One connection to a chat. Work started for it stops, and its results are dropped, once the
+/// user disconnects.
+#[derive(Clone)]
+struct Connection {
+    now: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl Connection {
+    fn live(&self) -> bool {
+        self.now.load(Ordering::Relaxed) == self.mine
+    }
+}
+
 pub struct Remote {
     board: Entity<Board>,
     browser: Entity<Browser>,
@@ -71,6 +89,10 @@ pub struct Remote {
     problem: Option<String>,
     bot: Option<Bot>,
     pairing: Option<Pairing>,
+    /// Whether the store holds the pairing. Postings wait for it, so saving it does not delete their messages.
+    pair_saved: bool,
+    /// Counts the disconnects, which tells work for an earlier connection apart.
+    connections: Arc<AtomicU64>,
     /// The code `/start` must carry while no chat is paired.
     code: String,
     /// The last update handled.
@@ -81,6 +103,12 @@ pub struct Remote {
     sending: HashSet<String>,
     /// Where each run in the apply queue was last seen, so each new step is told once.
     steps: HashMap<String, Step>,
+    /// Whether edits are on their way. One pass runs at a time, so a message's edits land in order.
+    editing: bool,
+    /// The notices Telegram has not accepted yet, the oldest first, each with the message it replies to.
+    notices: VecDeque<(String, Option<i64>)>,
+    /// Whether a notice is on its way.
+    telling: bool,
     /// `caffeinate`, which keeps the Mac from sleeping while the bot is paired.
     awake: Option<Child>,
     _poll: Option<Task<()>>,
@@ -122,11 +150,16 @@ impl Remote {
             problem: None,
             bot: None,
             pairing: None,
+            pair_saved: false,
+            connections: Arc::default(),
             code: telegram::pairing_code(),
             after: 0,
             tracked: HashMap::new(),
             sending: HashSet::new(),
             steps,
+            editing: false,
+            notices: VecDeque::new(),
+            telling: false,
             awake: None,
             _poll: None,
             _subscriptions,
@@ -184,6 +217,7 @@ impl Remote {
                 Ok((bot, name, pairing, tracked)) => {
                     this.bot = Some(bot);
                     this.pairing = pairing;
+                    this.pair_saved = pairing.is_some();
                     this.after = pairing.map_or(0, |pairing| pairing.last_update);
                     this.tracked = tracked;
                     this.problem = None;
@@ -210,8 +244,14 @@ impl Remote {
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.bot = None;
         self.pairing = None;
+        self.pair_saved = false;
         self._poll = None;
+        self.connections.fetch_add(1, Ordering::Relaxed);
         self.tracked.clear();
+        self.sending.clear();
+        self.notices.clear();
+        self.editing = false;
+        self.telling = false;
         self.sleep_again();
         self.code = telegram::pairing_code();
         let database = self.database.clone();
@@ -236,6 +276,13 @@ impl Remote {
             this.update(cx, |this, cx| this.set_link(link, cx)).ok();
         })
         .detach();
+    }
+
+    fn connection(&self) -> Connection {
+        Connection {
+            now: self.connections.clone(),
+            mine: self.connections.load(Ordering::Relaxed),
+        }
     }
 
     fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -263,6 +310,9 @@ impl Remote {
                             this.handle(update, window, cx);
                         }
                         this.handled(last);
+                        // Telegram answered, so what an outage held back goes out now.
+                        this.follow(cx);
+                        this.flush_notices(cx);
                         cx.notify();
                     }
                     Err(error) => {
@@ -352,13 +402,27 @@ impl Remote {
             self.link = Link::Paired { bot: bot.clone() };
         }
         self.keep_awake();
-        self.with_store(move |store| store.pair_telegram(pairing));
+        self.pair_saved = false;
+        let saved = self.with_store(move |store| store.pair_telegram(pairing));
+        let connection = self.connection();
+        cx.spawn(async move |this, cx| {
+            if let Some(saved) = saved {
+                let _ = saved.await;
+            }
+            this.update(cx, |this, cx| {
+                if connection.live() {
+                    this.pair_saved = true;
+                    this.send_new(PER_SEND, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
         self.say(
             "Paired with Maverick. Postings that wait on a decision arrive here. Send /queue to apply to the \
              queue, and /more for more postings."
                 .to_owned(),
         );
-        self.send_new(PER_SEND, cx);
         cx.notify();
     }
 
@@ -390,6 +454,9 @@ impl Remote {
         let (Some(bot), Some(pairing), Some(database)) = (self.bot.clone(), self.pairing, self.database.clone()) else {
             return 0;
         };
+        if !self.pair_saved {
+            return 0;
+        }
         let cards: Vec<(String, PostingCard)> = self
             .board
             .read(cx)
@@ -406,9 +473,14 @@ impl Remote {
         if count == 0 {
             return 0;
         }
+        let connection = self.connection();
+        let live = connection.clone();
         let sent = self.background.spawn(async move {
             let mut done = Vec::new();
             for (link, mut card) in cards {
+                if !live.live() {
+                    break;
+                }
                 let (lookup, about) = (database.clone(), link.clone());
                 let id = tokio::task::spawn_blocking(move || {
                     Store::open(&lookup).and_then(|store| store.posting_id(&about))
@@ -428,6 +500,9 @@ impl Remote {
                     },
                     Err(error) => return (done, Some(error)),
                 };
+                if !live.live() {
+                    break;
+                }
                 let record = (database.clone(), sent.clone());
                 let _ = tokio::task::spawn_blocking(move || {
                     Store::open(&record.0).and_then(|mut store| store.record_telegram_posting(&record.1))
@@ -442,6 +517,9 @@ impl Remote {
                 return;
             };
             this.update(cx, |this, cx| {
+                if !connection.live() {
+                    return;
+                }
                 for link in &links {
                     this.sending.remove(link);
                 }
@@ -466,12 +544,13 @@ impl Remote {
         count
     }
 
-    /// Edits each message whose posting changed since Maverick last showed it.
+    /// Edits each message whose posting changed since Telegram last took an edit of it. A message
+    /// keeps what it showed until Telegram accepts the edit, so one that failed goes out again.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let Some(bot) = self.bot.clone() else {
             return;
         };
-        if self.pairing.is_none() {
+        if self.pairing.is_none() || self.editing {
             return;
         }
         let mut edits = Vec::new();
@@ -482,36 +561,67 @@ impl Remote {
             let message = now.message();
             let shown = message.shown();
             tracked.card = Some(now);
-            if shown == tracked.sent.shown {
-                continue;
+            if shown != tracked.sent.shown {
+                let sent = Sent {
+                    shown,
+                    ..tracked.sent.clone()
+                };
+                edits.push((link.clone(), sent, message));
             }
-            tracked.sent.shown = shown;
-            edits.push((tracked.sent.clone(), message));
         }
         if edits.is_empty() {
             return;
         }
+        self.editing = true;
         let database = self.database.clone();
+        let connection = self.connection();
+        let live = connection.clone();
         let edited = self.background.spawn(async move {
-            for (sent, message) in edits {
-                bot.edit(sent.chat, sent.message, &message).await?;
+            let mut done = Vec::new();
+            let mut problem = None;
+            for (link, sent, message) in edits {
+                if !live.live() {
+                    break;
+                }
+                if let Err(error) = bot.edit(sent.chat, sent.message, &message).await {
+                    problem = Some(error);
+                    continue;
+                }
                 if let Some(database) = database.clone() {
+                    let record = sent.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        Store::open(&database).and_then(|mut store| store.record_telegram_posting(&sent))
+                        Store::open(&database).and_then(|mut store| store.record_telegram_posting(&record))
                     })
                     .await;
                 }
+                done.push((link, sent.shown));
             }
-            Ok::<_, String>(())
+            (done, problem)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(error)) = edited.await {
-                this.update(cx, |this, cx| {
-                    this.problem = Some(error);
-                    cx.notify();
-                })
-                .ok();
-            }
+            let (done, problem) = edited
+                .await
+                .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+            this.update(cx, |this, cx| {
+                if !connection.live() {
+                    return;
+                }
+                this.editing = false;
+                for (link, shown) in done {
+                    if let Some(tracked) = this.tracked.get_mut(&link) {
+                        tracked.sent.shown = shown;
+                    }
+                }
+                match problem {
+                    Some(error) => {
+                        this.problem = Some(error);
+                        cx.notify();
+                    }
+                    // A posting that changed while these edits were on their way shows now.
+                    None => this.follow(cx),
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -525,6 +635,9 @@ impl Remote {
                 continue;
             }
             self.steps.insert(run.address.clone(), run.step.clone());
+            if self.pairing.is_none() {
+                continue;
+            }
             if let Some(notice) = crate::notify::fill_ended(&run.title, &run.step) {
                 let reply_to = self
                     .tracked
@@ -534,9 +647,51 @@ impl Remote {
                 notices.push((format!("{}\n{}", notice.title, notice.body), reply_to));
             }
         }
-        for (text, reply_to) in notices {
-            self.send_text(text, reply_to);
+        self.notices.extend(notices);
+        self.flush_notices(cx);
+    }
+
+    /// Sends the notices that wait, one at a time. One that Telegram does not take stays first in line.
+    fn flush_notices(&mut self, cx: &mut Context<Self>) {
+        let (Some(bot), Some(pairing)) = (self.bot.clone(), self.pairing) else {
+            return;
+        };
+        if self.telling {
+            return;
         }
+        let Some((text, reply_to)) = self.notices.front().cloned() else {
+            return;
+        };
+        self.telling = true;
+        let message = Message {
+            text,
+            buttons: Vec::new(),
+        };
+        let connection = self.connection();
+        let sent = self
+            .background
+            .spawn(async move { bot.send(pairing.chat, &message, reply_to).await });
+        cx.spawn(async move |this, cx| {
+            let sent = sent.await.map_err(|error| error.to_string()).and_then(|sent| sent);
+            this.update(cx, |this, cx| {
+                if !connection.live() {
+                    return;
+                }
+                this.telling = false;
+                match sent {
+                    Ok(_) => {
+                        this.notices.pop_front();
+                        this.flush_notices(cx);
+                    }
+                    Err(error) => {
+                        this.problem = Some(error);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn say(&self, text: String) {
@@ -572,15 +727,13 @@ impl Remote {
     fn with_store(
         &self,
         work: impl FnOnce(&mut Store) -> Result<(), maverick_core::store::StoreError> + Send + 'static,
-    ) {
-        let Some(database) = self.database.clone() else {
-            return;
-        };
-        self.background.spawn_blocking(move || {
+    ) -> Option<JoinHandle<()>> {
+        let database = self.database.clone()?;
+        Some(self.background.spawn_blocking(move || {
             if let Err(error) = Store::open(&database).and_then(|mut store| work(&mut store)) {
                 eprintln!("maverick: could not save the Telegram state: {error}");
             }
-        });
+        }))
     }
 
     /// Keeps the Mac from going to sleep on its own while Maverick runs, so a tap from the phone
@@ -639,7 +792,8 @@ fn current_card(
     let Some(entry) = board.entry(link, cx) else {
         // An application that went through takes its posting off the board.
         let last = tracked.card.clone()?;
-        let applied = browser.applied().iter().any(|sent| sent.address == last.address);
+        let applied =
+            last.state == PostingState::Applied || browser.applied().iter().any(|sent| sent.address == last.address);
         return applied.then_some(PostingCard {
             state: PostingState::Applied,
             ..last
@@ -683,9 +837,24 @@ fn load(database: Option<PathBuf>) -> Result<(Option<Pairing>, HashMap<String, T
     let store = Store::open(&database).map_err(|error| error.to_string())?;
     let pairing = store.telegram_pairing().map_err(|error| error.to_string())?;
     let mut tracked = HashMap::new();
+    let postings = store.postings().map_err(|error| error.to_string())?;
     for sent in store.telegram_postings().map_err(|error| error.to_string())? {
         if let Some(id) = store.posting_id(&sent.about).map_err(|error| error.to_string())? {
-            tracked.insert(sent.about.clone(), Tracked { id, sent, card: None });
+            // An applied posting is off the board, so its message can only catch up from this card.
+            let card = postings
+                .iter()
+                .find(|posting| posting.link == sent.about && posting.stage == Stage::Applied)
+                .map(|posting| PostingCard {
+                    id,
+                    title: posting.title.clone(),
+                    company: posting.company.clone(),
+                    location: posting.location.clone(),
+                    score: posting.score,
+                    apply_ready: posting.notes.as_deref().is_some_and(is_apply_ready),
+                    address: address_of(posting),
+                    state: PostingState::Applied,
+                });
+            tracked.insert(sent.about.clone(), Tracked { id, sent, card });
         }
     }
     Ok((pairing, tracked))
@@ -806,6 +975,8 @@ mod tests {
     struct FakeTelegram {
         updates: Arc<Mutex<VecDeque<Value>>>,
         got: Arc<Mutex<Vec<(String, Value)>>>,
+        /// The methods it refuses, as Telegram does during an outage.
+        down: Arc<Mutex<HashSet<&'static str>>>,
     }
 
     impl FakeTelegram {
@@ -863,8 +1034,12 @@ mod tests {
                     }
                     _ => json!(true),
                 };
+                let reply = match self.down.lock().unwrap().contains(method.as_str()) {
+                    true => json!({"ok": false, "description": "Telegram is down"}),
+                    false => json!({"ok": true, "result": result}),
+                }
+                .to_string();
                 self.got.lock().unwrap().push((method, body));
-                let reply = json!({"ok": true, "result": result}).to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
@@ -912,13 +1087,28 @@ mod tests {
             .to_owned()
     }
 
-    #[gpui_kit::test]
-    fn a_paired_phone_gets_the_postings_and_its_approve_applies_as_the_window_does(cx: &mut TestAppContext) {
+    /// A window with the sample postings on its board, a bot not yet connected, and a stand-in for Telegram.
+    struct Rig {
+        fake: FakeTelegram,
+        api: String,
+        database: PathBuf,
+        browser: Entity<Browser>,
+        window: gpui_kit::AnyWindowHandle,
+        remote: Entity<Remote>,
+        _scratch: tempfile::TempDir,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    /// `seed` changes the database before the window reads it, as an earlier run of Maverick would have.
+    fn rig(cx: &mut TestAppContext, seed: impl FnOnce(&std::path::Path)) -> Rig {
         cx.executor().allow_parking();
         let scratch = tempfile::tempdir().unwrap();
         let database = scratch.path().join("maverick.db");
-        let (postings, applications) = sample();
+        let (postings, mut applications) = sample();
         Store::open(&database).unwrap().add_found(&postings).unwrap();
+        seed(&database);
+        let postings = Store::open(&database).unwrap().postings().unwrap();
+        applications.extend(Store::open(&database).unwrap().applications().unwrap());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -961,28 +1151,54 @@ mod tests {
             .expect("the test window opens")
         });
         let remote = made.borrow().clone().unwrap();
-        let code = remote.read_with(cx, |remote, _| remote.code.clone());
+        Rig {
+            fake,
+            api,
+            database,
+            browser,
+            window,
+            remote,
+            _scratch: scratch,
+            _runtime: runtime,
+        }
+    }
 
-        // A stranger's /start with a wrong code pairs nothing. The user's code pairs their chat.
-        fake.tell(json!({"update_id": 1, "message": {"chat": {"id": 99}, "text": "/start 000000x"}}));
-        fake.tell(json!({"update_id": 2, "message": {"chat": {"id": 55}, "text": format!("/start {code}")}}));
-        cx.update_window(window, |_, window, cx| {
-            remote.update(cx, |remote, cx| {
-                remote.api = Some(api.clone());
-                remote.connect(Password::new("123:test"), false, window, cx);
-            });
-        })
-        .unwrap();
-        let postings_sent = || {
-            fake.got("sendMessage")
+    impl Rig {
+        fn connect(&self, cx: &mut TestAppContext) {
+            cx.update_window(self.window, |_, window, cx| {
+                self.remote.update(cx, |remote, cx| {
+                    remote.api = Some(self.api.clone());
+                    remote.connect(Password::new("123:test"), false, window, cx);
+                });
+            })
+            .unwrap();
+        }
+
+        /// The messages sent that carry buttons, which are the ones about postings.
+        fn postings_sent(&self) -> Vec<Value> {
+            self.fake
+                .got("sendMessage")
                 .into_iter()
                 .filter(|body| {
                     body["reply_markup"]["inline_keyboard"]
                         .as_array()
                         .is_some_and(|rows| !rows.is_empty())
                 })
-                .collect::<Vec<_>>()
-        };
+                .collect()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_paired_phone_gets_the_postings_and_its_approve_applies_as_the_window_does(cx: &mut TestAppContext) {
+        let rig = rig(cx, |_| {});
+        let (fake, database, browser, remote) = (&rig.fake, &rig.database, &rig.browser, &rig.remote);
+        let code = remote.read_with(cx, |remote, _| remote.code.clone());
+
+        // A stranger's /start with a wrong code pairs nothing. The user's code pairs their chat.
+        fake.tell(json!({"update_id": 1, "message": {"chat": {"id": 99}, "text": "/start 000000x"}}));
+        fake.tell(json!({"update_id": 2, "message": {"chat": {"id": 55}, "text": format!("/start {code}")}}));
+        rig.connect(cx);
+        let postings_sent = || rig.postings_sent();
         wait(cx, "the pending postings are sent", || postings_sent().len() == 3);
         let sent = postings_sent();
         assert!(sent.iter().all(|body| body["chat_id"] == 55));
@@ -999,7 +1215,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            Store::open(&database)
+            Store::open(database)
                 .unwrap()
                 .telegram_pairing()
                 .unwrap()
@@ -1016,7 +1232,7 @@ mod tests {
             json!({"update_id": 4, "callback_query": {"id": "tap-1", "data": approve_ready,
             "message": {"message_id": 102, "chat": {"id": 55}}}}),
         );
-        let decisions = || Store::open(&database).unwrap().decisions().unwrap();
+        let decisions = || Store::open(database).unwrap().decisions().unwrap();
         wait(cx, "the approval is saved", || !decisions().is_empty());
         assert_eq!(
             decisions(),
@@ -1055,7 +1271,7 @@ mod tests {
 
         // The Activity log says the user approved it, the same as a click does.
         let logged = || {
-            Store::open(&database)
+            Store::open(database)
                 .unwrap()
                 .activity(20)
                 .unwrap()
@@ -1072,7 +1288,7 @@ mod tests {
                 .any(|body| body["text"] == "The queue is empty.")
         });
         wait(cx, "the last update is saved", || {
-            Store::open(&database)
+            Store::open(database)
                 .unwrap()
                 .telegram_pairing()
                 .unwrap()
@@ -1080,6 +1296,79 @@ mod tests {
                 .last_update
                 == 5
         });
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_telegram_refused_goes_out_again_once_it_answers(cx: &mut TestAppContext) {
+        let rig = rig(cx, |database| {
+            let pairing = Pairing {
+                chat: 55,
+                last_update: 0,
+            };
+            Store::open(database).unwrap().pair_telegram(pairing).unwrap();
+        });
+        rig.connect(cx);
+        wait(cx, "the pending postings are sent", || rig.postings_sent().len() == 3);
+        let skip = tap_on(&rig.postings_sent(), "Middling", "Skip");
+        let skipped_edits = || {
+            let edits = rig.fake.got("editMessageText");
+            edits
+                .iter()
+                .filter(|body| body["text"].as_str().is_some_and(|text| text.ends_with("Skipped.")))
+                .count()
+        };
+        let saved = || {
+            let sent = Store::open(&rig.database).unwrap().telegram_postings().unwrap();
+            sent.into_iter()
+                .find(|sent| sent.about == "https://simplify.jobs/p/1")
+                .unwrap()
+                .shown
+        };
+
+        rig.fake.down.lock().unwrap().insert("editMessageText");
+        rig.fake
+            .tell(json!({"update_id": 1, "callback_query": {"id": "tap", "data": skip,
+            "message": {"message_id": 1, "chat": {"id": 55}}}}));
+        wait(cx, "the edit is refused", || skipped_edits() > 0);
+        assert!(!saved().contains("Skipped."));
+
+        rig.fake.down.lock().unwrap().clear();
+        wait(cx, "the edit is saved", || saved().contains("Skipped."));
+        let before = skipped_edits();
+        // Telegram took it, so no further try follows.
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(skipped_edits(), before);
+    }
+
+    #[gpui_kit::test]
+    fn a_message_catches_up_to_an_application_recorded_before_a_restart(cx: &mut TestAppContext) {
+        let rig = rig(cx, |database| {
+            let mut store = Store::open(database).unwrap();
+            let pairing = Pairing {
+                chat: 55,
+                last_update: 0,
+            };
+            store.pair_telegram(pairing).unwrap();
+            let sent = Sent {
+                about: "https://simplify.jobs/p/2".to_owned(),
+                chat: 55,
+                message: 7,
+                shown: "what it showed before the application".to_owned(),
+            };
+            store.record_telegram_posting(&sent).unwrap();
+            crate::browser::record_applied(Some(database), "Ready at Example Co", READY_ASHBY).unwrap();
+        });
+        rig.connect(cx);
+        let caught_up = || {
+            let edits = rig.fake.got("editMessageText");
+            edits.iter().any(|body| {
+                body["message_id"] == 7 && body["text"].as_str().is_some_and(|text| text.ends_with("Applied."))
+            })
+        };
+        wait(cx, "the message says Applied", caught_up);
     }
 
     #[test]

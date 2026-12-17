@@ -76,7 +76,7 @@ impl Entry {
 }
 
 /// Scoring found nothing that blocks an application. Muse worded the rest of that verdict differently.
-fn is_apply_ready(notes: &str) -> bool {
+pub(crate) fn is_apply_ready(notes: &str) -> bool {
     notes.starts_with(APPLY_READY) || notes.starts_with("Apply-ready")
 }
 
