@@ -1827,7 +1827,18 @@ async fn survey_one(
     }
     // Nothing was submitted, so a site may ask before it lets the tab go. The tab goes anyway.
     let _ = timeout(Duration::from_secs(10), page.evaluate("window.onbeforeunload = null")).await;
+    let _ = timeout(Duration::from_secs(5), page.send("Page.enable", json!({}))).await;
     let _ = timeout(Duration::from_secs(20), page.send("Page.close", json!({}))).await;
+    // A form with unsaved answers asks "Leave site?" in a dialog. The answer is yes, so the
+    // user is not left with a dialog for each tab. The loop ends when the tab is gone.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let leave = page.send("Page.handleJavaScriptDialog", json!({ "accept": true }));
+        match timeout(Duration::from_secs(5), leave).await {
+            Ok(Err(error)) if error.ends_the_work() => break,
+            _ => {}
+        }
+    }
     line
 }
 
