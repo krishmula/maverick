@@ -510,6 +510,17 @@ async fn run_page_fill(
 ) -> Result<(Report, usize, usize), FillError> {
     let form = build_form(snapshot, job_title, job_description, role_overrides);
     let system = GenericEnter::new(snapshot);
+    // The model reads the disclosures beside the facts. Its instructions keep them to the questions that ask.
+    let disclosing;
+    let answers = if answers.disclosures.is_empty() {
+        answers
+    } else {
+        disclosing = Answers {
+            facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
+            ..answers.clone()
+        };
+        &disclosing
+    };
     let report = apply::fill_form(page, answers, form, &system).await?;
     let failed = report
         .outcomes
