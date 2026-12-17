@@ -129,6 +129,8 @@ impl<'a> Address<'a> {
         let labels: Vec<&str> = host.split('.').collect();
         let (tenant, shared) = match labels.as_slice() {
             [tenant, center, "myworkdayjobs", "com"] if is_data_center(center) => (*tenant, false),
+            // Some employers' sites leave the data center out, as a live posting's address did.
+            [tenant, "myworkdayjobs", "com"] => (*tenant, false),
             [center, "myworkdaysite", "com"] if is_data_center(center) => {
                 parts.next_if_eq(&"recruiting")?;
                 (parts.next()?, true)
@@ -962,7 +964,9 @@ async fn press(page: &Page, button: &str, typed: &Typed<'_>, doing: &'static str
             Err(error) => return Err(during(doing)(error)),
         }
         if Instant::now() >= deadline {
-            let news = last != before && last.says_something();
+            // A field can show its error before the press, as a password that breaks the
+            // employer's rules does. The wall then looks the same after the press.
+            let news = (last != before && last.says_something()) || !last.field_errors.is_empty();
             return Ok(if news { Pressed::Said(last) } else { Pressed::Nothing });
         }
     }
@@ -1002,6 +1006,8 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         end: End::Review,
     };
     let mut steps: Vec<String> = Vec::new();
+    // The page Workday refused once, which Maverick then fills once more.
+    let mut refilled: Option<String> = None;
     whole.end = loop {
         let at = place(page).await?;
         if at.step.eq_ignore_ascii_case("Review") {
@@ -1072,7 +1078,14 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             _ => false,
         };
         let failed = entered.iter().filter(|(_, outcome)| stops(outcome)).count();
-        whole.outcomes.extend(entered.into_iter().map(|(_, outcome)| outcome));
+        // A second pass over a page reports only what it changed: the first pass named the rest.
+        let again = refilled.as_ref() == Some(&at.step);
+        whole.outcomes.extend(
+            entered
+                .into_iter()
+                .map(|(_, outcome)| outcome)
+                .filter(|outcome| !again || !matches!(outcome.result, FieldResult::Left(_))),
+        );
         if failed > 0 {
             break End::Stopped(format!(
                 "Maverick stopped on \"{}\": it could not enter {failed} of its answers there. \
@@ -1080,10 +1093,14 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                 at.step
             ));
         }
+        let old_fields = page
+            .evaluate(FIELD_IDS)
+            .await
+            .map_err(during("reading the page's fields"))?;
         page.click(&marked("pageFooterNextButton"))
             .await
             .map_err(during(format!("pressing \"{NEXT}\" on \"{}\"", at.step)))?;
-        let mut moved = after_next(page, &at, PRESS_WAIT).await?;
+        let mut moved = after_next(page, &at, &old_fields, PRESS_WAIT).await?;
         if matches!(moved, Moved::Nowhere) && place(page).await? == at {
             // Workday can draw the page anew while the button is pressed, and that press does
             // nothing. On a live page a second press moved on. The page is the same one, and
@@ -1091,10 +1108,13 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             page.click(&marked("pageFooterNextButton"))
                 .await
                 .map_err(during(format!("pressing \"{NEXT}\" on \"{}\" again", at.step)))?;
-            moved = after_next(page, &at, PAGE_WAIT).await?;
+            moved = after_next(page, &at, &old_fields, PAGE_WAIT).await?;
         }
         match moved {
             Moved::On => {}
+            // Workday can draw a page anew after the last answer and drop it. On live forms a
+            // ticked box on "Self Identify" was gone by the press, and the next fill kept it.
+            Moved::Refused(_) if refilled.as_ref() != Some(&at.step) => refilled = Some(at.step),
             Moved::Refused(errors) => {
                 break End::Stopped(format!(
                     "Workday did not take \"{}\": {} Fix this in the tab, then click Fill form again.",
@@ -1170,6 +1190,10 @@ async fn place(page: &Page) -> Result<Place, FillError> {
     })
 }
 
+/// The names of the fields on the page, in order, as one text.
+const FIELD_IDS: &str =
+    r#"[...document.querySelectorAll("[data-fkit-id]")].map((field) => field.getAttribute("data-fkit-id")).join("|")"#;
+
 /// What a press of "Save and Continue" led to.
 enum Moved {
     /// The application shows another page.
@@ -1183,13 +1207,25 @@ enum Moved {
 ///
 /// A page that was refused before can still list its old errors for a moment, so errors count
 /// only once the page has looked the same `ANSWER_LOOKS` times in a row.
-async fn after_next(page: &Page, before: &Place, limit: Duration) -> Result<Moved, FillError> {
+async fn after_next(page: &Page, before: &Place, old_fields: &Value, limit: Duration) -> Result<Moved, FillError> {
     let deadline = Instant::now() + limit;
     let (mut last, mut steady) = (None, 0);
     loop {
         tokio::time::sleep(ANSWER_GAP).await;
         let now = place(page).await?;
         if !now.step.is_empty() && now.step != before.step {
+            // The progress bar can name the next step while the old page's fields still show.
+            // On a live form Maverick then filled the old fields again, and they were gone.
+            let gone = Instant::now() + FORM_WAIT;
+            while Instant::now() < gone
+                && page
+                    .evaluate(FIELD_IDS)
+                    .await
+                    .map_err(during("waiting for the next page"))?
+                    == *old_fields
+            {
+                tokio::time::sleep(PAGE_GAP).await;
+            }
             // The next page draws piece by piece.
             shown(page, &[]).await?;
             return Ok(Moved::On);
@@ -2238,6 +2274,11 @@ mod tests {
             at("https://example-co.wd5.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042?source=x#top"),
             Some((job.0, job.1, job.2, Stage::Posting))
         );
+        // A site can leave the data center out of its host.
+        assert_eq!(
+            at("https://example-co.myworkdayjobs.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042"),
+            Some((job.0, job.1, job.2, Stage::Posting))
+        );
         assert_eq!(
             at(&format!("{own}/apply")),
             Some((job.0, job.1, job.2, Stage::Choosing))
@@ -2275,7 +2316,6 @@ mod tests {
             "https://example-co.wd5.myworkdayjobs.com/Careers/job/a/b/apply/c/d",
             "https://example-co.wd5.myworkdayjobs.com/Careers/jobTasks/completed/application",
             "https://wd1.myworkdaysite.com/example-co/Careers/job/Backend-Engineer_R-1042",
-            "https://example-co.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042",
             "https://example-co.wd5.myworkdayjobs.com.example.com/Careers/job/Backend-Engineer_R-1042",
             "https://example.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042",
             "http://example-co.wd5.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042",
