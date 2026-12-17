@@ -1727,6 +1727,21 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                     (Err(_), None) => (*answers).clone(),
                 };
                 let line = survey_one(&bridge, connection, &posting, &answers).await;
+                if line["sent"] == "confirmed"
+                    && let Some(database) = &database
+                {
+                    let mut store = maverick_core::store::Store::open(database).unwrap();
+                    let same = |address: &str| address.trim_end_matches('/').eq_ignore_ascii_case(&posting);
+                    let known = store
+                        .postings()
+                        .unwrap()
+                        .into_iter()
+                        .find(|known| same(&known.link) || same(&maverick_core::platform::address_of(known)));
+                    if let Some(known) = known {
+                        let sent = maverick_core::jobs::Application::submitted_today(&known.title, &known.link);
+                        store.record_application(&[known.link], &sent).unwrap();
+                    }
+                }
                 if line.get("closed").is_none() {
                     open.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1747,6 +1762,7 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
 }
 
 /// Opens one posting in a background tab, fills it, closes the tab and says what happened.
+/// With `MAVERICK_E2E_SURVEY_SUBMIT` set, a form with nothing held for the user is submitted.
 async fn survey_one(
     bridge: &Arc<Bridge>,
     connection: bridge::ConnectionId,
@@ -1757,6 +1773,7 @@ async fn survey_one(
 
     let wait = Duration::from_secs(300);
     let mut line = json!({ "posting": posting });
+    let mut may_submit = false;
     let Some(system) = System::of(posting) else {
         line["error"] = json!("not a posting Maverick can fill");
         return line;
@@ -1820,6 +1837,39 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
+            may_submit = report.held_for_the_user().is_none();
+        }
+    }
+    // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
+    // posting: only a form with nothing held for the user, with the tab in front.
+    if may_submit && std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_some() {
+        let forward = Command::ActivateTab {
+            tab_id: tab.tab.id,
+            window_id: tab.tab.window_id,
+        };
+        let _ = bridge.request(connection, &forward).await;
+        let began = Instant::now();
+        let sent = system.submit(&page).await;
+        line["submit_seconds"] = json!(began.elapsed().as_secs_f64());
+        line["sent"] = json!(match &sent {
+            Ok(Sent::Confirmed) => "confirmed".to_owned(),
+            Ok(Sent::Unconfirmed(why)) => why.clone(),
+            Err(error) => error.to_string(),
+        });
+        let shows = r#"JSON.stringify({
+            at: location.href,
+            meta: document.querySelector('meta[property="og:url"]')?.content ?? null,
+            headings: [...document.querySelectorAll("h1, h2, h3")].map((h) => h.textContent.trim()).slice(0, 8),
+            ids: [...new Set([...document.querySelectorAll("[data-automation-id]")].map((e) => e.getAttribute("data-automation-id")))].slice(0, 60),
+            errors: [...document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"]')].map((e) => e.textContent.trim().slice(0, 200)).slice(0, 8),
+        })"#;
+        if let Ok(Ok(shown)) = timeout(Duration::from_secs(10), page.evaluate(shows)).await {
+            line["after_submit"] = shown;
+        }
+        // A press that was not confirmed leaves its tab open for the user to look at.
+        if !matches!(sent, Ok(Sent::Confirmed)) {
+            let _ = page.detach().await;
+            return line;
         }
     }
     if let Ok(Ok(at)) = timeout(Duration::from_secs(10), page.evaluate("location.href")).await {

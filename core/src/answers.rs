@@ -709,6 +709,13 @@ fn degree(options: &[String], stated: &str, finished: Option<bool>) -> Result<St
         [only] => Ok((**only).clone()),
         // A form can list each level twice, as "Masters in Progress" and "Masters Completed".
         several => {
+            // Options that only spell the same degree two ways, such as "M.S." and "MSc", are
+            // one answer, so the first one listed is taken.
+            let spellings =
+                best.0.0 > 0 && best.1 == 0 && several.iter().all(|option| !words(option).iter().any(status));
+            if spellings {
+                return Ok((**several[0]).clone());
+            }
             let said = if finished.ok_or_else(none)? {
                 DEGREE_FINISHED
             } else {
@@ -1087,6 +1094,9 @@ mod tests {
         let short = options(&["BA", "BS", "MA", "MS", "MBA"]);
         assert_eq!(degree(&short, "MS", None), Ok("MS".into()));
         assert_eq!(degree(&short, "Master of Science", None), Ok("MS".into()));
+        let dotted = ["B.S.", "BSc", "M.A.", "M.S.", "MSc", "MBA"].map(String::from);
+        assert_eq!(degree(&dotted, "Master of Science", None), Ok("M.S.".into()));
+        assert_eq!(degree(&dotted, "Bachelor of Science", None), Ok("B.S.".into()));
         // Two options are a bachelor's degree, and neither names this one.
         assert_eq!(
             degree(&short, "Bachelor of Technology", None),

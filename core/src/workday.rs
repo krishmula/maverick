@@ -93,7 +93,7 @@ const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 ///
 /// Workday's apply script ends a submission with `location.pathname = <site>/jobTasks/completed/application`,
 /// and every public page of a Workday site repeats its own address in this `meta` element.
-/// That the completed page does so too is an assumption.
+/// The completed page does so on some sites and not on others, so the address is checked too.
 pub const SUBMITTED: &str = r#"meta[property="og:url"][content$="/jobTasks/completed/application"]"#;
 
 /// Where in a posting's pages an address points.
