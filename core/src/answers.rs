@@ -305,7 +305,8 @@ pub enum Unanswered {
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRule => f.write_str("your standard answers do not cover this"),
+            // The model reads the facts for every question the standard answers leave, so both had nothing.
+            Self::NoRule => f.write_str("neither your standard answers nor the facts about you cover this"),
             Self::RulesDisagree => f.write_str("two of your standard answers cover this and they differ"),
             Self::NotYesOrNo(answer) => write!(f, "this needs yes or no, and your standard answer is {answer:?}"),
             Self::NotADate(answer) => write!(f, "this needs a date, and your standard answer is {answer:?}"),
