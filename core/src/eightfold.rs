@@ -67,12 +67,16 @@ pub fn job_data_address(address: &str) -> Option<String> {
 
 /// The site and the posting's number.
 fn posting(address: &str) -> Option<(&str, &str)> {
+    let (host, pid) = posting_on_any_site(address)?;
+    let site = (host.ends_with(".eightfold.ai") && host != "app.eightfold.ai") || host == "apply.careers.microsoft.com";
+    site.then_some((host, pid))
+}
+
+/// The site and the posting's number, on a site of any name. An employer may send its
+/// `eightfold.ai` address on to its own, such as `careers.example.com`, with the same paths.
+fn posting_on_any_site(address: &str) -> Option<(&str, &str)> {
     let rest = address.strip_prefix("https://")?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let site = (host.ends_with(".eightfold.ai") && host != "app.eightfold.ai") || host == "apply.careers.microsoft.com";
-    if !site {
-        return None;
-    }
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let path = path.split('#').next().unwrap_or(path);
     let pid = match path.strip_prefix("careers/job/") {
@@ -92,7 +96,10 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .await
         .map_err(during("reading the tab's address"))?;
     let address = address.as_str().unwrap_or_default().to_owned();
-    let form = form_address(&address).ok_or_else(|| FillError::NotAPosting(address.clone()))?;
+    // The tab was opened on an Eightfold address, and the site may have sent it on to its own name.
+    let form = posting_on_any_site(&address)
+        .map(|(host, pid)| format!("https://{host}/careers/apply?pid={pid}"))
+        .ok_or_else(|| FillError::NotAPosting(address.clone()))?;
     if !address.contains("/careers/apply") {
         page.navigate(&form).await.map_err(during("opening the application"))?;
     }
@@ -362,7 +369,8 @@ const READ: &str = r#"(() => {
         const control = document.getElementById(path);
         const title = clean(label.textContent);
         const required = /(^|\s)required-/.test(label.className) || question?.required === true;
-        const base = { path, id: question?.questionId ?? "", title, required, options: [] };
+        // A site may number its questions, and the id is read as text either way.
+        const base = { path, id: String(question?.questionId ?? ""), title, required, options: [] };
         const file = box.querySelector('input[type="file"]');
         if (type === "resumeUpload" || (file && /^resume_/i.test(path))) {
             out.push({ ...base, control: "resume", held: /\.(pdf|docx?)\b/i.test(box.innerText) });

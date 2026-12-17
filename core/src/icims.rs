@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered};
+use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, spellings};
 use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, during, quoted, settles,
 };
@@ -40,6 +40,8 @@ const LOOK_GAP: Duration = Duration::from_millis(400);
 const STEADY_LOOKS: u32 = 3;
 /// The most screens one fill goes through: the posting, the email, the sign-in and the steps.
 const MOST_SCREENS: usize = 14;
+/// How often Maverick sends the email on the site's own sign-in step.
+const EMAIL_TRIES: u32 = 2;
 const LIST_WAIT: Duration = Duration::from_secs(8);
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
@@ -116,8 +118,18 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                         "iCIMS refused the link to the application. Open the posting again and click Fill form.",
                     );
                 }
+                Screen::Verify => {
+                    return Err(FillError::SignIn(
+                        "iCIMS sent a link to your email to check the address. Open that link, then click \
+                         Fill form again."
+                            .into(),
+                    ));
+                }
                 Screen::Email { consent } => {
-                    if std::mem::replace(&mut tried.email, true) {
+                    // A site can show the email step once more after the first press. On a live
+                    // site the second press went on to the application.
+                    tried.email += 1;
+                    if tried.email > EMAIL_TRIES {
                         break 'screens stopped("iCIMS asked for the email again");
                     }
                     let sign_in = sign_in(sign_ins).await?;
@@ -125,7 +137,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                         break 'screens stopped("iCIMS asks you to accept its privacy notice before you sign in");
                     }
                     enter_email(page, &sign_in.account).await?;
-                    if consent > 0 {
+                    if consent > 0 && tried.email == 1 {
                         notes.push(
                             "Maverick accepted the site's privacy notice, as your standing answers allow.".into(),
                         );
@@ -204,7 +216,11 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                         break 'screens stopped(&format!("iCIMS did not take \"{name}\": {}", errors.join(" ")));
                     }
                 }
-                Screen::Loading => {}
+                Screen::Loading => {
+                    return Err(FillError::UnexpectedForm(
+                        "the iCIMS page stayed empty for a minute".into(),
+                    ));
+                }
                 Screen::Gone => return Err(FillError::Closed),
                 Screen::Other { says } => {
                     return Err(FillError::UnexpectedForm(format!(
@@ -238,7 +254,7 @@ fn stopped(why: &str) -> Result<End, FillError> {
 #[derive(Default)]
 struct Tried {
     apply: bool,
-    email: bool,
+    email: u32,
     password: bool,
     account: bool,
 }
@@ -276,6 +292,8 @@ enum Screen {
     },
     /// iCIMS refused a link to the application.
     Stale,
+    /// The site sent a link to the user's email and waits for a click on it.
+    Verify,
     /// The site asks for an email to sign in. `consent` counts the privacy boxes beside it.
     Email {
         consent: usize,
@@ -317,6 +335,7 @@ const SCREEN: &str = r##"(() => {
     if (!doc.body || doc.readyState === "loading") return { screen: "loading" };
     const body = text(doc.body);
     if (/unable to authenticate request/i.test(body)) return { screen: "stale" };
+    if (/verify your email account with us by clicking on the link/i.test(body)) return { screen: "verify" };
     const current = text(doc.querySelector(".iCIMS_Steps_Current .iCIMS_Steps_Content, .iCIMS_Steps_Current"));
     const step = current.match(/Step\s+(\d+)\s+of\s+(\d+)\.?\s*(.*?)\s*(\(Current Step\))?$/i);
     if (step) return { screen: "step", at: Number(step[1]), of: Number(step[2]), name: step[3] };
@@ -336,6 +355,8 @@ const SCREEN: &str = r##"(() => {
     }
     if (!frame && document.readyState !== "complete") return { screen: "loading" };
     if (frame && frame.contentDocument?.readyState !== "complete") return { screen: "loading" };
+    // A frame starts as an empty page that already counts as complete, before the posting loads into it.
+    if (frame && body === "") return { screen: "loading" };
     return { screen: "other", says: body.slice(0, 200) };
 })()"##;
 
@@ -354,6 +375,7 @@ fn screen_in(seen: &Value) -> Screen {
             description: text("description"),
         },
         Some("stale") => Screen::Stale,
+        Some("verify") => Screen::Verify,
         Some("email") => Screen::Email {
             consent: seen["consent"].as_u64().unwrap_or_default() as usize,
         },
@@ -409,12 +431,21 @@ async fn enter_email(page: &Page, email: &str) -> Result<(), FillError> {
     page.evaluate(&ticked)
         .await
         .map_err(during("accepting the privacy notice"))?;
-    page.click(&in_doc(
+    let button = in_doc(
         "the email step's button",
         "doc.querySelector('#enterEmailSubmitButton')",
-    ))
-    .await
-    .map_err(during("sending the email"))
+    );
+    page.click(&button).await.map_err(during("sending the email"))?;
+    // The step greys its button out while it sends the email. On live sites with a hidden
+    // captcha the first press after typing sent nothing, and a second press did.
+    let sending = format!(
+        "(() => {{ const button = ({DOC}).querySelector('#enterEmailSubmitButton'); return !button || button.disabled; }})()"
+    );
+    match settles(page, &sending).await {
+        Ok(false) => page.click(&button).await.map_err(during("sending the email again")),
+        // The tab is between two documents: the email went out.
+        Ok(true) | Err(_) => Ok(()),
+    }
 }
 
 /// Types the password into every password field on iCIMS's sign-in screen and presses its button.
@@ -947,9 +978,14 @@ async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Proble
 /// `wanted` into the list's search box. A row that reads `wanted` wins over one that starts with it.
 async fn pick(page: &Page, id: &str, wanted: &str, search: bool) -> Result<String, Problem> {
     let shown = format!("({})?.selectedOptions[0]?.text.trim() ?? ''", element(id).as_script());
-    let same = |said: &Value| said.as_str().is_some_and(|said| said.eq_ignore_ascii_case(wanted));
-    if same(&page.evaluate(&shown).await?) {
-        return Ok(wanted.to_owned());
+    // On a live form the country list said "United States" for "United States of America".
+    let names = spellings(wanted);
+    let already = page.evaluate(&shown).await?;
+    if let Some(said) = already
+        .as_str()
+        .filter(|said| names.iter().any(|name| name.eq_ignore_ascii_case(said)))
+    {
+        return Ok(said.to_owned());
     }
     open_list(page, id).await?;
     let results = format!("({DOC}).getElementById({})", quoted(&format!("{id}_dropdown-results")));
@@ -963,7 +999,14 @@ async fn pick(page: &Page, id: &str, wanted: &str, search: bool) -> Result<Strin
                 box.dispatchEvent(new KeyboardEvent("keyup", {{ bubbles: true, key: "a" }}));
                 return true;
             }})(({DOC}).getElementById({})?.querySelector("input.dropdown-search"))"#,
-            quoted(wanted),
+            // The shortest spelling finds the rows of every longer one.
+            quoted(
+                names
+                    .iter()
+                    .filter(|name| name.len() > 3)
+                    .min_by_key(|name| name.len())
+                    .map_or(wanted, String::as_str)
+            ),
             quoted(&format!("{id}_icimsDropdown_ctnr"))
         );
         if page.evaluate(&typed).await? != true {
@@ -974,10 +1017,11 @@ async fn pick(page: &Page, id: &str, wanted: &str, search: bool) -> Result<Strin
         r#"((list, wanted) => {{
             const rows = [...(list?.querySelectorAll("li.result-selectable") ?? [])]
                 .map((row) => [row, (row.title || row.textContent).trim().toLowerCase()]);
-            const found = rows.find(([, label]) => label === wanted) ?? rows.find(([, label]) => label.startsWith(wanted));
+            const named = wanted.map((name) => rows.find(([, label]) => label === name)).find(Boolean);
+            const found = named ?? rows.find(([, label]) => label.startsWith(wanted[0]));
             return found?.[0] ?? null;
         }})({results}, {})"#,
-        quoted(&wanted.to_lowercase())
+        serde_json::to_string(&names.iter().map(|name| name.to_lowercase()).collect::<Vec<_>>()).unwrap_or_default()
     );
     let deadline = Instant::now() + LIST_WAIT;
     while page.evaluate(&format!("!!{row}")).await? != true {

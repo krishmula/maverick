@@ -11,10 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
-use crate::apply::{
-    self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles, text_of,
-};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
+use crate::apply::{self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles};
 use crate::description::{self, Fetched};
 use crate::page::{Locator, Page};
 
@@ -22,6 +20,7 @@ const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 const LOOK_GAP: Duration = Duration::from_millis(250);
+const OTHER_BOX_WAIT: Duration = Duration::from_millis(400);
 
 /// The element on Lever's `/thanks` page once an application went through.
 pub const SUBMITTED: &str = r#"[data-qa="msg-submit-success"], .confirmation-message"#;
@@ -162,7 +161,11 @@ async fn is_closed_page(page: &Page) -> Result<bool, FillError> {
                 const text = (document.body?.innerText ?? "").toLowerCase();
                 return text.includes("no longer available")
                     || text.includes("posting you're looking for could not be found")
-                    || text.includes("page not found");
+                    || text.includes("page not found")
+                    // Lever's own page for a posting that is gone: "The job posting you're looking
+                    // for might have closed, or it has been removed. (404 error)."
+                    || text.includes("might have closed")
+                    || text.includes("404 error");
             })()"#,
         )
         .await
@@ -547,25 +550,41 @@ async fn enter_location(page: &Page, name: &str, text: &str) -> Result<String, P
     }
 
     page.fill(&input, text).await?;
+    // Lever searches for places on a key press, and text put into the box presses no key.
+    page.evaluate(&format!(
+        r#"({})?.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Shift", bubbles: true }}))"#,
+        input.as_script()
+    ))
+    .await?;
+    let any = Locator::css(".dropdown-location");
+    page.wait_for(&any, OPTIONS_WAIT).await?;
+    let offered = page
+        .evaluate(r#"[...document.querySelectorAll(".dropdown-location")].map((row) => row.textContent.trim())"#)
+        .await?;
+    let offered: Vec<&str> = offered
+        .as_array()
+        .map(|rows| rows.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(at) = same_place(&offered, text) else {
+        let closest = offered.first().copied().unwrap_or_default();
+        return Err(Problem::Shows(format!("{closest} as the closest place")));
+    };
     let option = Locator::script(
         format!("the location {text:?}"),
-        format!(
-            r#"(() => {{
-                const rows = [...document.querySelectorAll(".dropdown-location")];
-                if (rows.length === 0) return null;
-                const wanted = {};
-                return rows.find((row) => row.textContent.trim().toLowerCase().startsWith(wanted)) ?? rows[0];
-            }})()"#,
-            quoted(&text.to_lowercase())
-        ),
+        format!(r#"document.querySelectorAll(".dropdown-location")[{at}] ?? null"#),
     );
-    page.wait_for(&option, OPTIONS_WAIT).await?;
-    let offered = text_of(page, &option).await?;
-    if !offered.to_lowercase().starts_with(&text.to_lowercase()) {
-        return Err(Problem::Shows(format!("{offered} as the closest place")));
-    }
+    let offered = offered[at].to_owned();
     page.click(&option).await?;
     expect_value(page, &input, &offered).await
+}
+
+/// Which of the places a search offers is the one wanted. Lever lists "Austin, TX, USA" where
+/// the user's answers say "Austin, Texas", so both are compared with the state written out.
+fn same_place(offered: &[&str], wanted: &str) -> Option<usize> {
+    let wanted = as_searched(wanted).to_lowercase();
+    offered
+        .iter()
+        .position(|place| as_searched(place).to_lowercase().starts_with(&wanted))
 }
 
 async fn tag_of(page: &Page, name: &str) -> Result<String, Problem> {
@@ -594,7 +613,8 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
     let set = format!(
         r#"((select, wanted, fuzzy) => {{
             if (!select) return null;
-            const norm = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+            const norm = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+                .replace(/\s+/g, " ").trim().toLowerCase();
             const target = norm(wanted);
             const opts = [...select.options].filter((o) => o.value !== "");
             let option = opts.find((o) => norm(o.text) === target || norm(o.value) === target);
@@ -605,6 +625,9 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
                     const has = opts.filter((o) => norm(o.text).includes(target));
                     if (has.length === 1) option = has[0];
                 }}
+            }}
+            if (!option && select.getAttribute("data-qa") === "university-dropdown") {{
+                option = opts.find((o) => norm(o.text) === "other");
             }}
             if (!option) return null;
             if (select.value !== option.value) {{
@@ -617,10 +640,34 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
         by_name(name).as_script(),
         quoted(wanted),
     );
-    match page.evaluate(&set).await? {
-        Value::String(shown) => Ok(shown),
-        _ => Err(Problem::Mismatch("the list has no such option")),
+    let shown = match page.evaluate(&set).await? {
+        Value::String(shown) => shown,
+        _ => return Err(Problem::Mismatch("the list has no such option")),
+    };
+    if shown.eq_ignore_ascii_case("other") && !wanted.eq_ignore_ascii_case("other") {
+        name_other(page, name, wanted).await?;
     }
+    Ok(shown)
+}
+
+/// Some forms show a text box once "Other" is picked. When one shows up, it gets the real answer.
+async fn name_other(page: &Page, name: &str, wanted: &str) -> Result<(), Problem> {
+    let script = format!(
+        r#"((select) => {{
+            const around = select?.closest(".application-question, li");
+            return [...(around?.querySelectorAll('input[type="text"], input:not([type])') ?? [])]
+                .find((el) => el.offsetParent !== null && !el.closest(".select2-container") && el.value === "") ?? null;
+        }})({})"#,
+        by_name(name).as_script(),
+    );
+    tokio::time::sleep(OTHER_BOX_WAIT).await;
+    let present = page.evaluate(&format!("({script}) !== null")).await?;
+    if present.as_bool() != Some(true) {
+        return Ok(());
+    }
+    let input = Locator::script(format!("the box for the other {name:?}"), script);
+    page.fill(&input, wanted).await?;
+    Ok(())
 }
 
 async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Problem> {
@@ -662,6 +709,15 @@ async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Proble
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_offered_with_a_state_code_is_the_place_with_the_state_written_out() {
+        let offered = ["Springfield, MO, USA", "Springfield, IL, USA", "Springfield, MA, USA"];
+        assert_eq!(same_place(&offered, "Springfield, Illinois"), Some(1));
+        assert_eq!(same_place(&offered, "Springfield, IL"), Some(1));
+        assert_eq!(same_place(&offered, "Springfield, Ohio"), None);
+        assert_eq!(same_place(&["San Jose, CA, USA"], "San Jose, California"), Some(0));
+    }
 
     #[test]
     fn posting_addresses_are_recognized_and_normalized() {
