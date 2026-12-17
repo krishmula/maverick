@@ -33,6 +33,8 @@ use tokio::runtime::Handle;
 
 use crate::board::Search;
 use crate::browser::Browser;
+use crate::countdown;
+use crate::motion;
 use crate::ui::{self, Palette, Signal};
 
 /// The wait after launch before the first outreach run, after the funnel's first pass.
@@ -200,6 +202,17 @@ impl PostsSection {
             Self::Sent => "No notes sent yet. A note lands here once you mark it sent.",
             Self::Rejected => "Nothing rejected. A post you reject lands here, out of the queue.",
         }
+    }
+}
+
+/// A draft this many seconds old or newer types in when it is first shown.
+const FRESH_DRAFT_SECS: i64 = 20;
+
+/// How many scheduled runs from now the next sweep is, when `run` runs have gone before.
+fn runs_until_sweep(run: u32) -> u32 {
+    match run % SWEEP_EVERY {
+        0 => 1,
+        past => SWEEP_EVERY - past + 1,
     }
 }
 
@@ -376,6 +389,10 @@ pub struct OutreachView {
     outlined: Option<i64>,
     /// Chrome has one active tab, so drafts are typed one at a time; the rest wait their turn.
     typing: Arc<tokio::sync::Mutex<()>>,
+    /// When each fresh draft was first shown, so it types in once.
+    drafted: motion::Seen,
+    /// The wait for the next scheduled sweep, so an empty Found section can show it running down.
+    next_sweep: Option<countdown::Wait>,
     _schedule: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -445,6 +462,8 @@ impl OutreachView {
             row_states: HashMap::new(),
             outlined: None,
             typing: Arc::new(tokio::sync::Mutex::new(())),
+            drafted: motion::Seen::default(),
+            next_sweep: None,
             _schedule: None,
             _subscriptions,
         };
@@ -1203,17 +1222,21 @@ impl OutreachView {
 
     /// Runs outreach a few minutes after launch and then hourly in daytime hours, sweeping every second time.
     pub fn start_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_sweep = Some(countdown::Wait::lasting(FIRST_RUN));
         self._schedule = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(FIRST_RUN).await;
             let mut run = 0u32;
             loop {
-                if maverick_core::funnel::in_hours(Timestamp::now()) {
-                    let sweep = run.is_multiple_of(SWEEP_EVERY);
-                    run += 1;
-                    let started = this.update_in(cx, |this, window, cx| this.run_now(sweep, window, cx));
-                    if started.is_err() {
-                        break;
+                let looked = this.update_in(cx, |this, window, cx| {
+                    if maverick_core::funnel::in_hours(Timestamp::now()) {
+                        let sweep = run.is_multiple_of(SWEEP_EVERY);
+                        run += 1;
+                        this.run_now(sweep, window, cx);
                     }
+                    this.next_sweep = Some(countdown::Wait::lasting(BETWEEN_RUNS * runs_until_sweep(run)));
+                });
+                if looked.is_err() {
+                    break;
                 }
                 cx.background_executor().timer(BETWEEN_RUNS).await;
             }
@@ -2078,12 +2101,29 @@ impl OutreachView {
             .map(|row| self.draft_card(row, palette, cx).into_any_element())
             .collect();
         let empty = (cards.is_empty() && found.is_empty()).then(|| {
-            ui::serif(if query.is_empty() {
+            let said = ui::serif(if query.is_empty() {
                 section.empty()
             } else {
                 "No post here matches the search. The counts above say where the matches are."
             })
-            .text_color(palette.muted)
+            .text_color(palette.muted);
+            // An empty Found section shows the wait for the next sweep running down.
+            let wait = self
+                .next_sweep
+                .filter(|_| section == PostsSection::Found && query.is_empty())
+                .and_then(|wait| wait.left());
+            v_flex().gap(px(12.)).child(said).children(wait.map(|(left, time)| {
+                let next = format!("Next sweep in {}", countdown::said(time));
+                h_flex()
+                    .id("next-sweep")
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(next.clone())
+                    .items_center()
+                    .gap(px(10.))
+                    .child(countdown::ring(left, *palette))
+                    .child(ui::caps(next).text_color(palette.muted))
+            }))
         });
         let run_now = ui::button(
             "run-outreach",
@@ -2705,10 +2745,22 @@ impl OutreachView {
                 )
                 .into_any_element()
         } else {
-            ui::serif(draft.text.clone())
-                .text_size(px(13.5))
-                .text_color(palette.ink)
-                .into_any_element()
+            // A draft the model wrote a moment ago types in, in the model's color, then settles to ink.
+            // The user's own edit of it changes nothing here: the clock runs from when it was written.
+            let fresh = draft.status == Outreach::Drafted
+                && Timestamp::now().duration_since(draft.created_at).as_secs() < FRESH_DRAFT_SECS;
+            let length = draft.text.chars().count();
+            let shown = if fresh {
+                motion::typed(length, self.drafted.since(&id.to_string()))
+            } else {
+                length
+            };
+            let (text, tone) = if shown < length {
+                (draft.text.chars().take(shown).collect(), palette.signal(Signal::Model))
+            } else {
+                (draft.text.clone(), palette.ink)
+            };
+            ui::serif(text).text_size(px(13.5)).text_color(tone).into_any_element()
         };
         let credit =
             match (draft.slot, draft.status) {
@@ -3044,6 +3096,11 @@ mod tests {
     use maverick_core::linkedin::Person;
 
     use super::*;
+
+    #[test]
+    fn the_next_sweep_is_the_next_run_after_a_plain_run_and_two_runs_after_a_sweep() {
+        assert_eq!([0, 1, 2, 3].map(runs_until_sweep), [1, 2, 1, 2]);
+    }
 
     fn seeded(database: &std::path::Path) -> i64 {
         let mut store = Store::open(database).unwrap();

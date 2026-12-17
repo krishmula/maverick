@@ -183,15 +183,45 @@ pub fn serif(text: impl Into<SharedString>) -> Div {
 
 /// A score in dot-matrix figures. An unscored posting shows two dashes.
 pub fn score(score: Option<u8>, size: f32) -> Div {
+    score_landing(score, size, None)
+}
+
+/// How long a new score's figures run before the last one stops.
+pub const SCORE_LANDS: f32 = 1.2;
+
+/// A score that came in `age` seconds ago. Its figures run for a moment and stop from the left.
+pub fn score_landing(score: Option<u8>, size: f32, age: Option<f32>) -> Div {
+    let figures = match (score, age) {
+        (Some(score), Some(age)) => landing_figures(score, age),
+        (Some(score), None) => score.to_string(),
+        (None, _) => "--".to_owned(),
+    };
     div()
         .flex_none()
         .font_family(DOTS)
         .font_weight(FontWeight::BLACK)
         .text_size(px(size))
         .line_height(px(size))
-        .child(SharedString::from(
-            score.map_or("--".to_owned(), |score| score.to_string()),
-        ))
+        .child(SharedString::from(figures))
+}
+
+/// The figures a score shows `age` seconds after it came in.
+fn landing_figures(score: u8, age: f32) -> String {
+    let settled = score.to_string();
+    let last = settled.len().saturating_sub(1).max(1) as f32;
+    settled
+        .chars()
+        .enumerate()
+        .map(|(place, figure)| {
+            let stops = SCORE_LANDS * (0.55 + 0.45 * place as f32 / last);
+            if age >= stops {
+                return figure;
+            }
+            // The figure changes sixteen times a second.
+            let running = (crate::motion::grain((age * 16.0) as i32, place as i32) * 10.0) as u32;
+            char::from_digit(running.min(9), 10).unwrap_or(figure)
+        })
+        .collect()
 }
 
 /// Labelled values, one per line. A value that is empty is left out. Values can be selected and copied.
@@ -452,6 +482,22 @@ mod tests {
     use gpui_kit::component::ThemeMode;
 
     use super::*;
+
+    #[test]
+    fn a_new_score_runs_then_stops_from_the_left_on_its_own_figures() {
+        assert_eq!(landing_figures(86, SCORE_LANDS), "86");
+        assert_eq!(landing_figures(100, SCORE_LANDS + 1.0), "100");
+        // The first figure has stopped while the last one still runs.
+        let late = SCORE_LANDS * 0.8;
+        let seen: std::collections::HashSet<String> = (0..12)
+            .map(|step| landing_figures(86, late + step as f32 * 0.01))
+            .collect();
+        assert!(
+            seen.iter()
+                .all(|figures| figures.len() == 2 && figures.starts_with('8'))
+        );
+        assert!(seen.len() > 1, "the last figure still changes: {seen:?}");
+    }
 
     #[gpui_kit::test]
     fn each_appearance_has_its_own_palette_and_four_distinct_signals(cx: &mut TestAppContext) {

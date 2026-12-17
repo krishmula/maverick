@@ -539,7 +539,7 @@ impl AnswersEditor {
             .read(cx)
             .resumes()
             .first()
-            .map(|resume| resume.path.clone())
+            .map(|resume| resume.file().to_owned())
     }
 
     fn build_answers(&self, cx: &Context<Self>) -> Result<Answers, String> {
