@@ -832,7 +832,7 @@ const STATES: [(&str, &str); 51] = [
 /// A place as location searches spell it. Ashby and Greenhouse list "Austin, Texas, United States",
 /// so a state's postal code and a short name of the country are written out.
 /// The city, the first part, stays as it is.
-fn as_searched(place: &str) -> String {
+pub(crate) fn as_searched(place: &str) -> String {
     let mut parts = place.split(',').map(str::trim);
     let city = parts.next().unwrap_or_default().to_owned();
     let rest = parts.map(|part| {

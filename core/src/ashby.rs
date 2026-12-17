@@ -23,6 +23,23 @@ const FORM_QUERY: &str = "query ApiJobPosting($organizationHostedJobsPageName: S
     jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) { \
     title locationName descriptionHtml applicationForm { sections { fieldEntries { ... on FormFieldEntry { field isRequired } } } } } }";
 
+/// How long the fill waits before each further try when Ashby limits requests.
+const RATE_LIMIT_WAITS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+];
+
+/// True for Ashby's reply to a network that asked for too many forms: `{"error": "Rate limit exceeded"}`.
+fn rate_limited(reply: &Value) -> bool {
+    reply
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|error| error.to_lowercase().contains("rate limit"))
+}
+
 /// The element Ashby shows in place of the form once an application went through.
 pub const SUBMITTED: &str = ".ashby-application-form-success-container";
 
@@ -96,6 +113,14 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
     #[serde(rename_all = "camelCase")]
     struct Section {
         field_entries: Vec<Entry>,
+    }
+    if rate_limited(reply) {
+        return Err(FillError::Busy(
+            "Ashby is limiting how many forms this network may open. Wait a few minutes, then try again.".into(),
+        ));
+    }
+    if let Some(error) = reply.get("error").and_then(Value::as_str) {
+        return Err(FillError::UnexpectedForm(format!("Ashby answered {error:?}")));
     }
     /// An entry that is not a field comes back empty.
     #[derive(Deserialize)]
@@ -206,10 +231,18 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             .await
             .map_err(during("opening the form"))?;
     }
-    let described = page
-        .evaluate(&form_request())
-        .await
-        .map_err(during("asking Ashby for the form's fields"))?;
+    // Ashby limits how often one network may ask for forms. The limit lifts within a minute or two.
+    let mut waits = RATE_LIMIT_WAITS.iter();
+    let described = loop {
+        let described = page
+            .evaluate(&form_request())
+            .await
+            .map_err(during("asking Ashby for the form's fields"))?;
+        match waits.next() {
+            Some(wait) if rate_limited(&described) => tokio::time::sleep(*wait).await,
+            _ => break described,
+        }
+    };
     let Form {
         job,
         description,
@@ -390,6 +423,16 @@ fn form_request() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_reply_says_to_wait_and_is_not_an_unreadable_form() {
+        let said = form(&json!({ "error": "Rate limit exceeded" }))
+            .unwrap_err()
+            .to_string();
+        assert!(said.starts_with("Ashby is limiting"), "{said}");
+        let said = form(&json!({ "error": "Not found" })).unwrap_err().to_string();
+        assert!(said.contains("Ashby answered \"Not found\""), "{said}");
+    }
 
     #[test]
     fn a_posting_address_is_recognized_with_or_without_the_form() {

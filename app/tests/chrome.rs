@@ -1627,6 +1627,187 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
     );
 }
 
+/// Fills each live posting in a list and writes one JSON line per posting: the system, how long
+/// the page took to open, how long the fill took, and what happened to every field. It never
+/// submits, and it closes each tab it opened.
+///
+/// `MAVERICK_E2E_SURVEY` names a file with one posting address per line.
+/// `MAVERICK_E2E_SURVEY_OUT` names the file to append to.
+/// `MAVERICK_E2E_SURVEY_ANSWERS` names an answers file.
+/// `MAVERICK_E2E_SURVEY_MOST` stops the run after that many postings that were not closed.
+/// `MAVERICK_E2E_SURVEY_AT_ONCE` is how many postings are filled at the same time, 1 when unset.
+/// `MAVERICK_E2E_SURVEY_REAL`, when set, drives the user's own browser through the app's socket
+/// instead of a Chrome for Testing. The app must not be running, and the answers must be the
+/// user's own, because a site may be signed in as the user.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_SURVEY, and reaches live sites"]
+async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let list = fs::read_to_string(var("MAVERICK_E2E_SURVEY")).unwrap();
+    let out = Arc::new(var("MAVERICK_E2E_SURVEY_OUT"));
+    let answers = Arc::new(Answers::load_with_voice(Path::new(&var("MAVERICK_E2E_SURVEY_ANSWERS"))).unwrap());
+    let number = |name: &str| std::env::var(name).ok().and_then(|number| number.parse::<usize>().ok());
+    let most = number("MAVERICK_E2E_SURVEY_MOST").unwrap_or(usize::MAX);
+    let at_once = number("MAVERICK_E2E_SURVEY_AT_ONCE").unwrap_or(1);
+
+    let (bridge, connection, _running) = if std::env::var_os("MAVERICK_E2E_SURVEY_REAL").is_some() {
+        let socket = maverick_core::socket_path().unwrap();
+        let _ = fs::remove_file(&socket);
+        let bridge = Bridge::new();
+        let mut states = bridge.subscribe();
+        tokio::spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+        let connection = loop {
+            if let BrowserState::Connected { tabs } = &*states.borrow()
+                && let Some(tab) = tabs.first()
+            {
+                break tab.connection;
+            }
+            states.changed().await.unwrap();
+        };
+        (bridge, connection, None)
+    } else {
+        let mut running = launch("data:text/html,<title>First</title>");
+        let tabs = wait_for(&mut running.states, "the tab listed", |tabs| {
+            titled(tabs, "First").is_some()
+        })
+        .await;
+        (running.bridge.clone(), tabs[0].connection, Some(running))
+    };
+
+    let waiting: VecDeque<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let waiting = Arc::new(Mutex::new(waiting));
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..at_once {
+        let (bridge, waiting, open, out, answers) = (
+            bridge.clone(),
+            waiting.clone(),
+            open.clone(),
+            out.clone(),
+            answers.clone(),
+        );
+        workers.push(tokio::spawn(async move {
+            loop {
+                if open.load(Ordering::SeqCst) >= most {
+                    break;
+                }
+                let Some(posting) = waiting.lock().unwrap().pop_front() else {
+                    break;
+                };
+                let line = survey_one(&bridge, connection, &posting, &answers).await;
+                if line.get("closed").is_none() {
+                    open.fetch_add(1, Ordering::SeqCst);
+                }
+                println!(
+                    "{} {:.0}s {posting}",
+                    line["system"].as_str().unwrap_or("?"),
+                    line["fill_seconds"].as_f64().unwrap_or_default()
+                );
+                use std::io::Write as _;
+                let mut file = fs::OpenOptions::new().create(true).append(true).open(&*out).unwrap();
+                writeln!(file, "{line}").unwrap();
+            }
+        }));
+    }
+    for worker in workers {
+        worker.await.unwrap();
+    }
+}
+
+/// Opens one posting in a background tab, fills it, closes the tab and says what happened.
+async fn survey_one(
+    bridge: &Arc<Bridge>,
+    connection: bridge::ConnectionId,
+    posting: &str,
+    answers: &Answers,
+) -> serde_json::Value {
+    use std::time::Instant;
+
+    let wait = Duration::from_secs(300);
+    let mut line = json!({ "posting": posting });
+    let Some(system) = System::of(posting) else {
+        line["error"] = json!("not a posting Maverick can fill");
+        return line;
+    };
+    line["system"] = json!(system.name());
+    let start = system
+        .form_address(posting)
+        .or_else(|| system.posting_address(posting))
+        .unwrap_or_else(|| posting.to_owned());
+    let tab = background_tab(bridge, connection).await;
+    let page = match Page::attach(bridge.clone(), &tab).await {
+        Ok(page) => page,
+        Err(error) => {
+            line["error"] = json!(format!("attach: {error}"));
+            return line;
+        }
+    };
+    let began = Instant::now();
+    let opened = timeout(wait, page.navigate(&start)).await;
+    line["open_seconds"] = json!(began.elapsed().as_secs_f64());
+    let began = Instant::now();
+    let filled = match opened {
+        Ok(Ok(())) => timeout(wait, system.fill(&page, answers)).await,
+        Ok(Err(error)) => Ok(Err(error.into())),
+        Err(elapsed) => Err(elapsed),
+    };
+    line["fill_seconds"] = json!(began.elapsed().as_secs_f64());
+    match filled {
+        Err(_) => line["error"] = json!("timed out after 300 seconds"),
+        Ok(Err(FillError::Closed)) => line["closed"] = json!(true),
+        Ok(Err(error)) => line["error"] = json!(error.to_string()),
+        Ok(Ok(report)) => {
+            let fields: Vec<_> = report
+                .outcomes
+                .iter()
+                .map(|outcome| {
+                    let (result, by, said) = match &outcome.result {
+                        FieldResult::Filled { shown, by } => {
+                            let by = match by {
+                                Source::StandardAnswer => "standard",
+                                Source::Model { .. } => "model",
+                                Source::Draft { .. } => "draft",
+                            };
+                            ("filled", by, shown.chars().take(80).collect::<String>())
+                        }
+                        FieldResult::Left(why) => ("left", "", why.to_string()),
+                        FieldResult::Failed(problem) => ("failed", "", problem.to_string()),
+                    };
+                    json!({
+                        "title": outcome.title.chars().take(160).collect::<String>(),
+                        "required": outcome.required,
+                        "open": outcome.is_open(),
+                        "result": result,
+                        "by": by,
+                        "said": said,
+                    })
+                })
+                .collect();
+            line["end"] = json!(format!("{:?}", report.end));
+            line["note"] = json!(report.note);
+            line["model_problem"] = json!(report.model_problem);
+            line["held_for_the_user"] = json!(report.held_for_the_user());
+            line["fields"] = json!(fields);
+        }
+    }
+    if let Ok(Ok(at)) = timeout(Duration::from_secs(10), page.evaluate("location.href")).await {
+        line["stopped_on"] = at;
+    }
+    // Nothing was submitted, so a site may ask before it lets the tab go. The tab goes anyway.
+    let _ = timeout(Duration::from_secs(10), page.evaluate("window.onbeforeunload = null")).await;
+    let _ = timeout(Duration::from_secs(20), page.send("Page.close", json!({}))).await;
+    line
+}
+
 fn print_outcomes(outcomes: &[Outcome]) {
     for outcome in outcomes {
         let required = if outcome.required { "required" } else { "optional" };

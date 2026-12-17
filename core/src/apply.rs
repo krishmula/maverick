@@ -274,6 +274,9 @@ pub enum FillError {
         system: &'static str,
         service: &'static str,
     },
+    /// The site turned the request away for now, as a limit on requests does. The text says what
+    /// the user does next.
+    Busy(String),
     /// Maverick tried to get past a system's sign-in and stopped. The text says what happened
     /// and what the user does next.
     SignIn(String),
@@ -300,7 +303,7 @@ impl fmt::Display for FillError {
                  in Terminal and type the password at the prompt. Then click Fill form again. \
                  Or sign in to {system} in that tab yourself."
             ),
-            Self::SignIn(what_happened) => f.write_str(what_happened),
+            Self::Busy(what_happened) | Self::SignIn(what_happened) => f.write_str(what_happened),
             Self::Page(error) => write!(f, "{error}"),
             Self::Interrupted { during, error } => write!(f, "{error} This happened while {during}."),
         }

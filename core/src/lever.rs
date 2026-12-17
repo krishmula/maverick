@@ -11,10 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
-use crate::apply::{
-    self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles, text_of,
-};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
+use crate::apply::{self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles};
 use crate::description::{self, Fetched};
 use crate::page::{Locator, Page};
 
@@ -162,7 +160,11 @@ async fn is_closed_page(page: &Page) -> Result<bool, FillError> {
                 const text = (document.body?.innerText ?? "").toLowerCase();
                 return text.includes("no longer available")
                     || text.includes("posting you're looking for could not be found")
-                    || text.includes("page not found");
+                    || text.includes("page not found")
+                    // Lever's own page for a posting that is gone: "The job posting you're looking
+                    // for might have closed, or it has been removed. (404 error)."
+                    || text.includes("might have closed")
+                    || text.includes("404 error");
             })()"#,
         )
         .await
@@ -547,25 +549,41 @@ async fn enter_location(page: &Page, name: &str, text: &str) -> Result<String, P
     }
 
     page.fill(&input, text).await?;
+    // Lever searches for places on a key press, and text put into the box presses no key.
+    page.evaluate(&format!(
+        r#"({})?.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Shift", bubbles: true }}))"#,
+        input.as_script()
+    ))
+    .await?;
+    let any = Locator::css(".dropdown-location");
+    page.wait_for(&any, OPTIONS_WAIT).await?;
+    let offered = page
+        .evaluate(r#"[...document.querySelectorAll(".dropdown-location")].map((row) => row.textContent.trim())"#)
+        .await?;
+    let offered: Vec<&str> = offered
+        .as_array()
+        .map(|rows| rows.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(at) = same_place(&offered, text) else {
+        let closest = offered.first().copied().unwrap_or_default();
+        return Err(Problem::Shows(format!("{closest} as the closest place")));
+    };
     let option = Locator::script(
         format!("the location {text:?}"),
-        format!(
-            r#"(() => {{
-                const rows = [...document.querySelectorAll(".dropdown-location")];
-                if (rows.length === 0) return null;
-                const wanted = {};
-                return rows.find((row) => row.textContent.trim().toLowerCase().startsWith(wanted)) ?? rows[0];
-            }})()"#,
-            quoted(&text.to_lowercase())
-        ),
+        format!(r#"document.querySelectorAll(".dropdown-location")[{at}] ?? null"#),
     );
-    page.wait_for(&option, OPTIONS_WAIT).await?;
-    let offered = text_of(page, &option).await?;
-    if !offered.to_lowercase().starts_with(&text.to_lowercase()) {
-        return Err(Problem::Shows(format!("{offered} as the closest place")));
-    }
+    let offered = offered[at].to_owned();
     page.click(&option).await?;
     expect_value(page, &input, &offered).await
+}
+
+/// Which of the places a search offers is the one wanted. Lever lists "Austin, TX, USA" where
+/// the user's answers say "Austin, Texas", so both are compared with the state written out.
+fn same_place(offered: &[&str], wanted: &str) -> Option<usize> {
+    let wanted = as_searched(wanted).to_lowercase();
+    offered
+        .iter()
+        .position(|place| as_searched(place).to_lowercase().starts_with(&wanted))
 }
 
 async fn tag_of(page: &Page, name: &str) -> Result<String, Problem> {
@@ -662,6 +680,15 @@ async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Proble
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_offered_with_a_state_code_is_the_place_with_the_state_written_out() {
+        let offered = ["Springfield, MO, USA", "Springfield, IL, USA", "Springfield, MA, USA"];
+        assert_eq!(same_place(&offered, "Springfield, Illinois"), Some(1));
+        assert_eq!(same_place(&offered, "Springfield, IL"), Some(1));
+        assert_eq!(same_place(&offered, "Springfield, Ohio"), None);
+        assert_eq!(same_place(&["San Jose, CA, USA"], "San Jose, California"), Some(0));
+    }
 
     #[test]
     fn posting_addresses_are_recognized_and_normalized() {
