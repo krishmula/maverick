@@ -7,10 +7,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::browser::Browser;
+use crate::figure;
 use crate::main_view::header;
+use crate::motion;
 use crate::outreach::{OutreachView, draft_state, person_line, verdict_signal};
+use crate::progress;
 use crate::queue::{Run, Step};
 use crate::report;
 use crate::resumes::Library;
@@ -338,9 +342,36 @@ pub struct Rows {
     failures: HashMap<String, (Failure, String)>,
     /// The one kind of failure Errors shows, until the user shows them all again.
     failure_filter: Option<Failure>,
+    /// When each posting got its score in this run, by link, so the score can be seen to land.
+    scored: HashMap<String, Instant>,
+    /// When each run reached the step it is at, so its form strip plays once.
+    stepped: motion::Seen,
 }
 
 impl Rows {
+    /// Notes the postings in `next` that had no score until now. A first load notes nothing.
+    fn note_new_scores(&mut self, next: &[Entry]) {
+        self.scored.retain(|_, at| at.elapsed().as_secs_f32() < ui::SCORE_LANDS);
+        let unscored: HashSet<&str> = self
+            .all()
+            .filter(|entry| entry.score.is_none())
+            .map(|entry| entry.link.as_str())
+            .collect();
+        let landed: Vec<String> = next
+            .iter()
+            .filter(|entry| entry.score.is_some() && unscored.contains(entry.link.as_str()))
+            .map(|entry| entry.link.clone())
+            .collect();
+        let now = Instant::now();
+        self.scored.extend(landed.into_iter().map(|link| (link, now)));
+    }
+
+    /// The seconds since the posting at `link` got its score, while that score is still landing.
+    fn score_age(&self, link: &str) -> Option<f32> {
+        let age = self.scored.get(link)?.elapsed().as_secs_f32();
+        (age < ui::SCORE_LANDS).then_some(age)
+    }
+
     /// Every posting on the board, shown or filtered out.
     fn all(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().chain(&self.filtered_out)
@@ -539,7 +570,11 @@ impl ListDelegate for Rows {
                             .w(px(6.))
                             .children(marked.then(|| ui::square(palette.signal(Signal::Yours)))),
                     )
-                    .child(ui::score(entry.score, 19.).w(px(30.)).text_color(tone))
+                    .child(
+                        ui::score_landing(entry.score, 19., self.score_age(&entry.link))
+                            .w(px(30.))
+                            .text_color(tone),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -559,7 +594,29 @@ impl ListDelegate for Rows {
                                     .child(ui::caps("on").flex_none().text_color(palette.faint))
                                     .child(ui::caps(entry.system()).flex_none().text_color(palette.muted)),
                             )
-                            .child(ui::caps(more.join(" · ")).truncate().text_color(palette.faint))
+                            // While Maverick applies, the form's fields take the place of the date line.
+                            .child(
+                                match run.as_ref().filter(|run| run.step.is_running() || run.report.is_some()) {
+                                    Some(run) => {
+                                        let fields = run.report.as_ref().map_or(0, |report| report.outcomes.len());
+                                        let age = self.stepped.since(&format!(
+                                            "{} {} {fields}",
+                                            run.address,
+                                            run.step.word()
+                                        ));
+                                        div()
+                                            .h(px(15.))
+                                            .flex()
+                                            .items_center()
+                                            .child(progress::form_strip(run, age, cx))
+                                            .into_any_element()
+                                    }
+                                    None => ui::caps(more.join(" · "))
+                                        .truncate()
+                                        .text_color(palette.faint)
+                                        .into_any_element(),
+                                },
+                            )
                             .child(reach),
                     )
                     .children(draft)
@@ -691,6 +748,8 @@ pub struct Board {
     analyzing_jd: HashSet<String>,
     /// Why an on-demand JD breakdown failed, by posting link.
     analyze_error: HashMap<String, String>,
+    /// When the posting in the pane came on show, so its fit figure grows once.
+    grown: figure::Shown,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -717,6 +776,8 @@ impl Board {
             active: HashSet::new(),
             failures: HashMap::new(),
             failure_filter: None,
+            scored: HashMap::new(),
+            stepped: motion::Seen::default(),
         };
         let list = cx.new(|cx| ListState::new(rows, window, cx));
         let resumes = Library::shared(database.clone(), cx);
@@ -793,6 +854,7 @@ impl Board {
             collapsed_work: HashSet::new(),
             analyzing_jd: HashSet::new(),
             analyze_error: HashMap::new(),
+            grown: figure::Shown::default(),
             _subscriptions,
         };
         board.replace(data, window, cx);
@@ -889,6 +951,50 @@ impl Board {
         .detach();
     }
 
+    /// The posting's requirements as a flower, once its job description is parsed. While it is
+    /// being parsed, only the core shows. The hue is the posting's state: orange while it waits on
+    /// the user, pink when Maverick could not apply, and ink once the user decided.
+    fn fit_figure(&self, entry: &Entry, failed: bool, cx: &App) -> Option<AnyElement> {
+        let breakdown = self.breakdowns.get(&entry.link);
+        let petals = breakdown.map(figure::petals).unwrap_or_default();
+        let reading = self.analyzing_jd.contains(&entry.link);
+        if petals.is_empty() && !reading {
+            return None;
+        }
+        let says = match breakdown {
+            Some(breakdown) if !petals.is_empty() => {
+                let gaps = match breakdown.missing_minimum() {
+                    0 => "no gaps".to_owned(),
+                    1 => "1 gap".to_owned(),
+                    gaps => format!("{gaps} gaps"),
+                };
+                format!(
+                    "Fit: {} minimum, {} preferred, {gaps}",
+                    breakdown.minimum().count(),
+                    breakdown.preferred().count()
+                )
+            }
+            _ => "Reading the job description".to_owned(),
+        };
+        let hue = match entry.decision {
+            _ if failed => Some(Signal::Failed),
+            None => Some(Signal::Yours),
+            Some(_) => None,
+        };
+        // A posting whose requirements just came in grows its petals, like one just selected.
+        let grown = self.grown.since(&format!("{} {}", entry.link, petals.len()));
+        Some(
+            div()
+                .id("fit-figure")
+                .test_support()
+                .role(gpui_kit::Role::Label)
+                .aria_label(says)
+                .flex_none()
+                .child(figure::flower(petals, hue, grown, reading, cx))
+                .into_any_element(),
+        )
+    }
+
     /// Shows what the database holds now, keeping the section and the orders.
     pub fn replace(&mut self, data: BoardData, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_breakdowns();
@@ -897,6 +1003,7 @@ impl Board {
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
             let rows = list.delegate_mut();
+            rows.note_new_scores(&data.entries);
             rows.entries = data.entries;
             rows.filtered_out.clear();
             rows.failures = data.failures;
@@ -1906,7 +2013,15 @@ impl Board {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Submitted, window, cx))),
             )
-            .child(div().flex_1())
+            // The queue line takes only the room the toolbar has to spare.
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .justify_end()
+                    .child(progress::queue_line(self.browser.read(cx).queue().runs(), cx)),
+            )
             .children(self.queue_controls(palette, cx))
             .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(palette.line))
             .child(ui::caps("sort").text_color(palette.faint))
@@ -2152,6 +2267,8 @@ impl Board {
         let Some(entry) = rows.selected_entry().cloned() else {
             return v_flex();
         };
+        let could_not_apply = rows.failures.contains_key(&entry.link);
+        let score_age = rows.score_age(&entry.link);
         let sponsorship = match entry.sponsorship {
             Sponsorship::Sponsors => "sponsors",
             Sponsorship::NoSponsorship => "no sponsorship",
@@ -2258,7 +2375,13 @@ impl Board {
             }));
         v_flex()
             .size_full()
-            .child(posting_header(&entry, company_actions, palette))
+            .child(posting_header(
+                &entry,
+                company_actions,
+                self.fit_figure(&entry, could_not_apply, cx),
+                score_age,
+                palette,
+            ))
             .child(link_bar)
             .children(match &failure {
                 Some((failure, why)) => Some(failure_status(*failure, why, palette).into_any_element()),
@@ -2651,7 +2774,13 @@ fn choice_owned(id: String, name: String, word: String, chosen: bool, palette: &
 }
 
 /// The company, its filter buttons and the application system above the posting's title, which can be copied.
-fn posting_header(entry: &Entry, company_actions: Div, palette: &Palette) -> Div {
+fn posting_header(
+    entry: &Entry,
+    company_actions: Div,
+    figure: Option<AnyElement>,
+    score_age: Option<f32>,
+    palette: &Palette,
+) -> Div {
     h_flex()
         .flex_none()
         .items_end()
@@ -2690,7 +2819,14 @@ fn posting_header(entry: &Entry, company_actions: Div, palette: &Palette) -> Div
                         .child(ui::selectable("posting-title", &entry.title)),
                 ),
         )
-        .child(ui::score(entry.score, 54.).text_color(palette.ink))
+        .child(
+            h_flex()
+                .flex_none()
+                .items_end()
+                .gap(px(14.))
+                .children(figure)
+                .child(ui::score_landing(entry.score, 54., score_age).text_color(palette.ink)),
+        )
 }
 
 /// What scoring said, in parts: the reason, then what blocks, what to watch and the team. Whom the
@@ -2913,7 +3049,7 @@ fn profile_resume_note(address: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, size};
@@ -4019,6 +4155,11 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find(req_body_id.clone()).is_some());
             assert!(window.try_find(work_body_id.clone()).is_some());
+            // The header draws the same requirements as a flower.
+            assert_eq!(
+                window.find("fit-figure").label(),
+                Some("Fit: 2 minimum, 1 preferred, 1 gap")
+            );
             assert_eq!(
                 window.find(SharedString::from(format!("req-min-{link}-0"))).label(),
                 Some("90/100: Strong Rust and SQL experience")

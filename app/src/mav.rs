@@ -17,6 +17,8 @@ use maverick_core::ticktick::{self, Board, Change, Entry, NewTask, Priority, Pro
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
+use crate::day;
+use crate::motion;
 use crate::pane_widths::Pane;
 use crate::ui::{self, Palette, Signal};
 
@@ -114,6 +116,8 @@ const CHATS_SHOWN: usize = 50;
 
 pub struct Mav {
     loaded: Loaded,
+    /// When each card reached the state it is in, so its day strip plays once.
+    settled: motion::Seen,
     items: Vec<Item>,
     /// The saved line behind each item, by position. `None` when nothing is saved.
     lines: Vec<Option<i64>>,
@@ -172,6 +176,7 @@ impl Mav {
         });
         Self {
             loaded: Loaded::Not,
+            settled: motion::Seen::default(),
             items: Vec::new(),
             lines: Vec::new(),
             database,
@@ -920,11 +925,38 @@ impl Mav {
                     .line_height(px(21.)),
             )
             .children(facts)
+            .children(self.day_strip(index, action, card, cx))
             .children(match card {
                 Card::Failed(why) => Some(ui::serif(why.clone()).text_size(px(13.)).text_color(failed)),
                 _ => None,
             })
             .child(actions)
+    }
+
+    /// A proposed block in its place on its day, between the events Mav read from the calendar.
+    fn day_strip(
+        &self,
+        index: usize,
+        action: &Action,
+        card: &Card,
+        cx: &gpui_kit::App,
+    ) -> Option<impl IntoElement + use<>> {
+        let Action::Block { start, end, .. } = action else {
+            return None;
+        };
+        let events: &[Event] = match &self.loaded {
+            Loaded::Ready { seen, .. } => &seen.events,
+            _ => &[],
+        };
+        let (standing, word) = match card {
+            Card::Proposed => (day::Standing::Proposed, "proposed"),
+            Card::Adding => (day::Standing::Adding, "adding"),
+            Card::Done(_) => (day::Standing::Added, "added"),
+            Card::Failed(_) => (day::Standing::Failed, "failed"),
+            Card::Skipped => (day::Standing::Skipped, "skipped"),
+        };
+        let age = self.settled.since(&format!("{index} {word}"));
+        Some(day::strip(day::day(events, start, end), standing, age, cx))
     }
 
     /// The folded side panel: a strip with the count of pressing tasks.

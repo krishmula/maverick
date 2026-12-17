@@ -27,12 +27,16 @@ use tokio::runtime::Handle;
 use crate::answers::AnswersEditor;
 use crate::browser::Browser;
 use crate::models::Models;
+use crate::month;
 use crate::pane_widths::Pane;
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
 use crate::voice::VoiceEditor;
 
 const DETAIL_WIDTH: Pixels = px(400.);
+
+/// How many days the strip of days on the Stats panel covers.
+const DAYS_SHOWN: usize = 30;
 
 /// One part of Connections, which the first-run guide shows on its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,6 +161,10 @@ pub struct Connections {
     stats: Option<Result<DayStats, String>>,
     /// Sources that have sent no posting for longer than they usually go.
     quiet: Vec<QuietSource>,
+    /// How many postings Maverick applied to on each of the last days, oldest first.
+    month: Vec<u32>,
+    /// When the counts last came in, so the strip of days shows from the left once.
+    counted: std::time::Instant,
     models: Entity<Models>,
     answers: Entity<AnswersEditor>,
     voice: Entity<VoiceEditor>,
@@ -254,6 +262,8 @@ impl Connections {
             scope_companies: Vec::new(),
             stats: None,
             quiet: Vec::new(),
+            month: Vec::new(),
+            counted: std::time::Instant::now(),
             models,
             answers,
             voice,
@@ -435,16 +445,25 @@ impl Connections {
             let now = jiff::Timestamp::now();
             Store::open(&database)
                 .and_then(|store| {
-                    let stats = store.day_stats(maverick_core::outreach::pacific_day(now))?;
-                    Ok((stats, store.quiet_sources(now)?))
+                    let today = maverick_core::outreach::pacific_day(now);
+                    let stats = store.day_stats(today)?;
+                    Ok((
+                        stats,
+                        store.quiet_sources(now)?,
+                        store.applied_by_day(today, DAYS_SHOWN)?,
+                    ))
                 })
                 .map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
             let read = read.await.map_err(|error| error.to_string()).and_then(|read| read);
             this.update(cx, |this, cx| {
-                this.stats = Some(read.map(|(stats, quiet)| {
+                this.stats = Some(read.map(|(stats, quiet, month)| {
                     this.quiet = quiet;
+                    if this.month != month {
+                        this.counted = std::time::Instant::now();
+                    }
+                    this.month = month;
                     stats
                 }));
                 cx.notify();
@@ -1659,7 +1678,24 @@ impl Connections {
             ],
             palette,
         );
-        panel.child(h_flex().items_start().gap(px(40.)).flex_wrap().child(jobs).child(posts))
+        let applied: u32 = self.month.iter().sum();
+        let said = format!("{applied} applied in the last {} days", self.month.len());
+        let month = h_flex()
+            .id("stats-month")
+            .test_support()
+            .role(gpui_kit::Role::Label)
+            .aria_label(said.clone())
+            .items_center()
+            .gap(px(12.))
+            .child(month::strip(
+                &self.month,
+                self.counted.elapsed().as_secs_f32(),
+                *palette,
+            ))
+            .child(ui::caps(said).text_color(palette.muted));
+        panel
+            .children((!self.month.is_empty()).then_some(month))
+            .child(h_flex().items_start().gap(px(40.)).flex_wrap().child(jobs).child(posts))
     }
 
     fn auto_apply(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
