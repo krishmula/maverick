@@ -33,6 +33,8 @@ use crate::providers::{self, Job};
 pub const SUBMITTED: &str = "";
 
 const SCREEN_WAIT: Duration = Duration::from_secs(20);
+/// How long a screen with no fields and no buttons may stay that way before Maverick believes it.
+const BLANK_SCREEN_WAIT: Duration = Duration::from_secs(8);
 const LOOK_GAP: Duration = Duration::from_millis(350);
 const STEADY_LOOKS: u32 = 2;
 const MOST_SCREENS: usize = 14;
@@ -575,7 +577,8 @@ fn configured_in_urls(urls: &[String]) -> Option<(System, Option<String>)> {
 
 /// Waits until two consecutive scans agree on the screen's structure, so SPAs finish rendering.
 async fn settled_snapshot(page: &Page) -> Result<Snapshot, FillError> {
-    let deadline = Instant::now() + SCREEN_WAIT;
+    let started = Instant::now();
+    let deadline = started + SCREEN_WAIT;
     let mut last_key = String::new();
     let mut steady = 0u32;
     let mut last_snapshot = None;
@@ -583,9 +586,13 @@ async fn settled_snapshot(page: &Page) -> Result<Snapshot, FillError> {
         match scan_page(page).await {
             Ok(snapshot) => {
                 let key = snapshot.fingerprint();
-                if key == last_key && (!snapshot.fields.is_empty() || !snapshot.buttons.is_empty() || steady >= 1) {
+                // A screen with nothing on it is most often a page that has not drawn yet.
+                let blank = snapshot.fields.is_empty()
+                    && snapshot.buttons.is_empty()
+                    && !(snapshot.closed || snapshot.captcha || snapshot.sign_in);
+                if key == last_key {
                     steady += 1;
-                    if steady >= STEADY_LOOKS {
+                    if steady >= STEADY_LOOKS && (!blank || started.elapsed() >= BLANK_SCREEN_WAIT) {
                         return Ok(snapshot);
                     }
                 } else {
@@ -1285,8 +1292,10 @@ async fn enter_text(page: &Page, locator: &Locator, text: &str, contenteditable:
                 Err(Problem::Shows(shown))
             };
         }
-        if let Ok(shown) = expect_value(page, locator, text).await {
-            return Ok(shown);
+        match expect_value(page, locator, text).await {
+            Ok(shown) => return Ok(shown),
+            Err(Problem::Shows(shown)) if same_phone(&shown, text) => return Ok(shown),
+            Err(_) => {}
         }
     }
     // Fallback for controlled React/Vue inputs that resist focus/selection.
@@ -1313,11 +1322,19 @@ async fn enter_text(page: &Page, locator: &Locator, text: &str, contenteditable:
     );
     let shown = page.evaluate(&set_script).await?;
     let shown = shown.as_str().unwrap_or_default().to_owned();
-    if shown == text || (contenteditable && shown.contains(text.trim())) {
+    if shown == text || same_phone(&shown, text) || (contenteditable && shown.contains(text.trim())) {
         Ok(shown)
     } else {
         Err(Problem::Shows(shown))
     }
+}
+
+/// True when a site redrew a phone number its own way, such as "+14155550100" for
+/// "+1 415 555 0100": the same digits and nothing but phone punctuation.
+fn same_phone(shown: &str, entered: &str) -> bool {
+    let phone_only = |text: &str| text.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c));
+    let digits = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>();
+    phone_only(shown) && phone_only(entered) && digits(entered).len() >= 7 && digits(shown) == digits(entered)
 }
 
 async fn enter_native_date(page: &Page, locator: &Locator, iso: &str) -> Result<String, Problem> {
@@ -1491,7 +1508,17 @@ async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<
                 }};
                 const items = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"]').filter(visible);
                 const exact = items.find((el) => norm(el.textContent) === wanted);
-                const partial = exact ?? items.find((el) => norm(el.textContent).includes(wanted));
+                // A list may name the same choice in fewer words, such as "United States" for
+                // "United States of America". The longest such name wins.
+                const shorter = () => items
+                    .filter((el) => {{
+                        const text = norm(el.textContent);
+                        return text.length >= 4 && wanted.startsWith(text + " ");
+                    }})
+                    .sort((a, b) => norm(b.textContent).length - norm(a.textContent).length)[0];
+                const us = ["united states of america", "united states", "usa", "us", "u.s.", "u.s.a."];
+                const alias = () => us.includes(wanted) ? items.find((el) => us.includes(norm(el.textContent))) : undefined;
+                const partial = exact ?? items.find((el) => norm(el.textContent).includes(wanted)) ?? alias() ?? shorter();
                 if (!partial) return null;
                 window.__maverickOption = partial;
                 return partial.textContent.replace(/\s+/g, " ").trim();
@@ -1923,10 +1950,17 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
 
     const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
     const isPlaceholderOption = (text, value) => {
-        const t = clean(text).toLowerCase();
+        const shown = clean(text).toLowerCase();
+        if (!shown) return true;
+        // "-- No answer --" and "–Select–" are placeholders whatever value the option carries.
+        const t = shown.replace(/^[\s\-\u2013\u2014.([]+|[\s\-\u2013\u2014.)\]]+$/g, "");
         if (!t) return true;
-        return !value && (/^(select|choose|please select|--+|none|\.\.\.)/i.test(t) || t === "-");
+        if (t !== shown && /^(select|choose|please (select|choose)|pick|no (answer|selection)|none)\b/.test(t)) return true;
+        const noValue = !value || /^no[_ -]?(selection|answer)$|no_selection/i.test(value);
+        return noValue && /^(select|choose|please (select|choose)|no (answer|selection)|none)\b/.test(t);
     };
+    const GENERIC_FILE = /^(file[-_ ]?(input|upload)?|upload( (a )?file)?|choose( a)? file|browse|attach(ment)?s?|no file (selected|chosen)|or)$/i;
+    const isGenericFileText = (text) => GENERIC_FILE.test(clean(text).replace(/\*+$/, "").trim());
     const isVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
         if (el.closest?.('[hidden], [aria-hidden="true"]')) return false;
@@ -1987,6 +2021,19 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
             }
         }
         return clean(el.getAttribute?.("placeholder") || el.getAttribute?.("title") || el.name || el.id || "");
+    };
+    // A file input often names itself "file-input" while the question sits in plain text above it.
+    const fileLabelOf = (el) => {
+        const direct = labelOf(el);
+        if (direct && !isGenericFileText(direct)) return direct;
+        let parent = el.parentElement;
+        for (let depth = 0; depth < 6 && parent; depth += 1, parent = parent.parentElement) {
+            if (parent.querySelectorAll('input[type="file"]').length > 1) break;
+            const line = (parent.innerText ?? "").split("\n").map(clean)
+                .find((text) => text && text.length < 80 && !isGenericFileText(text));
+            if (line) return line;
+        }
+        return direct;
     };
     const stripRequiredMark = (label) => {
         const hasStar = /\*\s*$/.test(label) || /\(required\)\s*$/i.test(label);
@@ -2150,7 +2197,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         // File inputs (may be visually hidden behind a dropzone)
         if (tag === "INPUT" && el.type === "file") {
             if (!isFileUsable(el)) continue;
-            const { text: label, hasStar } = stripRequiredMark(labelOf(el) || "Resume");
+            const { text: label, hasStar } = stripRequiredMark(fileLabelOf(el) || "Resume");
             fields.push({
                 id: regField(el),
                 widget: "file",
@@ -2246,9 +2293,17 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
                     || isPlaceholderOption(el.textContent, "")));
         if (looksLikeCustomSelect) {
             if (el.querySelector("input, select")) continue;
-            const { text: label, hasStar } = stripRequiredMark(labelOf(el));
-            if (!label) continue;
+            // A date picker's button opens a dialog, and a clear button empties a list: neither is a question.
+            if (["dialog", "grid"].includes(el.getAttribute("aria-haspopup"))) continue;
             const shown = clean(el.textContent);
+            let named = labelOf(el);
+            if (/^(clear|remove|reset)\b/i.test(named)) continue;
+            // Some lists put the question and the value shown into one name, such as "State –Select–".
+            if (shown && named.length > shown.length && named.endsWith(shown)) {
+                named = clean(named.slice(0, named.length - shown.length));
+            }
+            const { text: label, hasStar } = stripRequiredMark(named);
+            if (!label) continue;
             const held = shown.length > 0 && !isPlaceholderOption(shown, "") && shown.toLowerCase() !== label.toLowerCase();
             let options = [];
             const listId = el.getAttribute("aria-controls") || el.getAttribute("aria-owns");
@@ -2598,6 +2653,15 @@ mod tests {
                 at_review: true,
             }
         );
+    }
+
+    #[test]
+    fn a_phone_number_a_site_redrew_counts_as_entered() {
+        assert!(same_phone("+14155550100", "+1 415 555 0100"));
+        assert!(same_phone("(415) 555-0100", "415 555 0100"));
+        assert!(!same_phone("+14155550199", "+1 415 555 0100"));
+        assert!(!same_phone("62701", "62 701"));
+        assert!(!same_phone("Ada", "Ada"));
     }
 
     #[test]

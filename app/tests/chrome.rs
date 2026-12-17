@@ -1627,6 +1627,74 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
     );
 }
 
+/// Fills a live application on a site with no tailored module, with made-up answers. It uploads a
+/// blank PDF and never submits. Set `MAVERICK_E2E_GENERIC` to a posting's address on such a site.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME and MAVERICK_E2E_GENERIC, and reaches a live site"]
+async fn a_live_company_site_form_is_filled_and_not_submitted() {
+    let posting = std::env::var("MAVERICK_E2E_GENERIC").expect("MAVERICK_E2E_GENERIC");
+    let system = System::of(&posting).expect("MAVERICK_E2E_GENERIC holds a posting's address");
+    assert_eq!(system, System::Generic);
+    let Running {
+        bridge,
+        mut states,
+        scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+
+    let resume = scratch.path().join("Ada-Example-Resume.pdf");
+    fs::write(&resume, BLANK_PDF).unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "resume": resume,
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+        "facts": [
+            "Lives in Springfield, Illinois, United States.",
+            "Citizen of Canada. Authorized to work in the United States today on a student visa's training period.",
+            "Will need employer visa sponsorship in the future.",
+            "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
+        ],
+        "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
+        "standing": { "agrees_to_terms": true },
+    }))
+    .unwrap();
+
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    let start = system.posting_address(&posting).unwrap();
+    page.navigate(&start).await.unwrap();
+    let (ran, report) = system.fill_resolved(&page, &answers).await.unwrap();
+    println!(
+        "system: {}\nend: {:?}\nnote: {:?}\nmodel problem: {:?}",
+        ran.name(),
+        report.end,
+        report.note,
+        report.model_problem
+    );
+    print_outcomes(&report.outcomes);
+
+    let now = page
+        .evaluate("({ url: location.href, title: document.title })")
+        .await
+        .unwrap();
+    println!("stopped on: {} ({})", now["url"], now["title"]);
+    assert!(
+        !maverick_core::generic::looks_submitted(
+            &start,
+            "",
+            now["url"].as_str().unwrap(),
+            now["title"].as_str().unwrap()
+        ),
+        "the tab does not show a confirmation"
+    );
+}
+
 fn print_outcomes(outcomes: &[Outcome]) {
     for outcome in outcomes {
         let required = if outcome.required { "required" } else { "optional" };
