@@ -551,7 +551,8 @@ async fn look(page: &Page) -> Result<(Screen, Wall), PageError> {
 /// With one, it signs in. Workday gives the same answer for a wrong password and for an email
 /// address it does not know, so a refused sign-in is followed by ONE try to create the account
 /// with the same email and password. It never tries either a second time in one fill. When
-/// Workday wants the email address verified, it stops and says so: it never reads email.
+/// Workday wants the email address verified, it reads Workday's mail from the user's connected
+/// Gmail and opens the link in it: see `verify_by_mail`.
 ///
 /// Typing into the wall is verified on live sites. Everything after a press is NOT: see the top
 /// of this module.
@@ -593,13 +594,10 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     let refused = match press(page, "signInSubmitButton", &typed, "signing in to Workday").await? {
         Pressed::Application => return Ok(Entry::SignedIn),
         Pressed::Nothing => return Err(no_answer("Sign In")),
+        // The account exists and Workday wants its email address verified first.
         Pressed::Said(wall) if !wall.unverified.is_empty() => {
-            return Err(FillError::SignIn(format!(
-                "Workday did not sign you in and says the account may need its email address verified: {}. \
-                 Open the email from Workday and verify, then click Fill form again. \
-                 Maverick tried the sign-in once and created no account.",
-                wall.said()
-            )));
+            verify_by_mail(page, sign_in, None).await?;
+            return Ok(Entry::SignedIn);
         }
         // Only a refusal from Workday itself can mean that there is no account yet.
         Pressed::Said(wall) if wall.refusals.is_empty() => {
@@ -612,6 +610,7 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     };
 
     let (typed, consented) = create_form(page, email, password).await?;
+    let created_at = Timestamp::now();
     match press(
         page,
         "createAccountSubmitButton",
@@ -622,16 +621,94 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     {
         Pressed::Application => Ok(Entry::CreatedAccount { consented }),
         Pressed::Nothing => Err(no_answer("Create Account")),
-        Pressed::Said(wall) if !wall.has_errors() => Err(FillError::SignIn(format!(
-            "Workday refused the sign-in, so Maverick asked it to create your account at this employer. \
-             Workday now shows: {}. If it asks you to verify your email address, open the email from Workday \
-             and verify. Then click Fill form again.",
-            wall.said()
-        ))),
+        // Workday made the account and sent a mail to verify its email address.
+        Pressed::Said(wall) if !wall.has_errors() => {
+            verify_by_mail(page, sign_in, Some(created_at)).await?;
+            Ok(Entry::CreatedAccount { consented })
+        }
         Pressed::Said(wall) => Err(FillError::SignIn(format!(
             "Workday refused the sign-in with {refused}, and then refused to create an account with {}. \
              Maverick tried each once and stopped. Check the email and the password in the Keychain item \
              {SIGN_IN_SERVICE}, or sign in to Workday in that tab yourself. Then click Fill form again.",
+            wall.said()
+        ))),
+    }
+}
+
+/// The Gmail search for Workday's mail with the link that verifies an account's email address.
+const VERIFY_MAIL: &str = "verify your account";
+
+/// True for the link in Workday's mail that verifies an account at the employer whose site is
+/// `host`. No other link from a mail is opened.
+fn verifies(link: &str, host: &str) -> bool {
+    link.strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(at, path)| at == host && path.split('/').any(|part| part == "activate"))
+}
+
+/// Verifies the account's email address and signs in: reads Workday's mail from the user's
+/// connected Gmail, opens its link in the tab, and signs in again on the application's page.
+/// With no `sent_since`, it first asks Workday to send the mail again. Each step is tried once.
+async fn verify_by_mail(page: &Page, sign_in: &SignIn, sent_since: Option<Timestamp>) -> Result<(), FillError> {
+    let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
+    let yourself = "Open the email from Workday and verify, then click Fill form again.";
+    let doing = "verifying your Workday account";
+    let application = page.evaluate("location.href").await.map_err(during(doing))?;
+    let application = application.as_str().unwrap_or_default().to_owned();
+    let host = application
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default()
+        .to_owned();
+    let since = match sent_since {
+        Some(since) => since,
+        None => {
+            let since = Timestamp::now();
+            page.click(&in_wall("informationalBlurbButton"))
+                .await
+                .map_err(during("asking Workday to send its verification email again"))?;
+            since
+        }
+    };
+    let link = crate::mail::link(email, VERIFY_MAIL, since, |link| verifies(link, &host))
+        .await
+        .map_err(|problem| {
+            FillError::SignIn(format!(
+                "Workday wants the email address of your account verified, and Maverick could not read \
+                 its email to {email}: {problem}. {yourself}"
+            ))
+        })?
+        .ok_or_else(|| {
+            FillError::SignIn(format!(
+                "Workday wants the email address of your account verified and sent an email to {email}. \
+                 Maverick found no such email: it reads mail only from a connected Google profile, and waits \
+                 a minute and a half. {yourself}"
+            ))
+        })?;
+    page.navigate(&link)
+        .await
+        .map_err(during("opening Workday's verification link"))?;
+    page.navigate(&application)
+        .await
+        .map_err(during("going back to the application"))?;
+    // The application's address can show the ways to apply again, or the application itself.
+    let mut screen = shown(page, &[]).await?;
+    if screen == Screen::Choice {
+        page.click(&marked("applyManually"))
+            .await
+            .map_err(during("choosing Apply Manually"))?;
+        screen = shown(page, &[Screen::Choice]).await?;
+    }
+    if screen == Screen::Page {
+        return Ok(());
+    }
+    let typed = sign_in_form(page, email, password).await?;
+    match press(page, "signInSubmitButton", &typed, "signing in to Workday").await? {
+        Pressed::Application => Ok(()),
+        Pressed::Nothing => Err(no_answer("Sign In")),
+        Pressed::Said(wall) => Err(FillError::SignIn(format!(
+            "Maverick opened the link in Workday's verification email, and Workday still did not sign you \
+             in. It shows: {}. Sign in to Workday in that tab yourself, then click Fill form again.",
             wall.said()
         ))),
     }
@@ -1701,7 +1778,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             // An earlier answer can make the page draw new questions, and a list that is open at
             // that moment loses its pick. On a live page the second try went through.
             let closed = format!("{shows} && !({})", expanded(&button));
-            for last in [false, true] {
+            for last in [false, false, true] {
                 // The field can hold the pick while its list still counts as open. Keys pressed
                 // then go to whatever has the keyboard focus, so the list is not walked again.
                 if page.evaluate(&shows).await? == true {
@@ -1709,7 +1786,12 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                 }
                 open(page, &button).await?;
                 match choose(page, &button, option).await {
-                    Err(Problem::Mismatch(_)) if !last => continue,
+                    // Right after a sign-in Workday loads the account's own data into the page,
+                    // and a list walked in that moment loses its place.
+                    Err(Problem::Mismatch(_)) if !last => {
+                        tokio::time::sleep(ANSWER_GAP).await;
+                        continue;
+                    }
                     chosen => chosen?,
                 }
                 // A list still counts as open for a moment after a pick. On a live page, lists
@@ -2366,6 +2448,24 @@ mod tests {
                 (unsupported("repeated entry"), None),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_employers_own_activation_link_verifies_an_account() {
+        let host = "example.wd1.myworkdayjobs.com";
+        assert!(verifies(
+            "https://example.wd1.myworkdayjobs.com/jobs/activate/abc123?redirect=x",
+            host
+        ));
+        assert!(!verifies("https://example.wd1.myworkdayjobs.com/jobs/login", host));
+        assert!(!verifies(
+            "https://other.wd1.myworkdayjobs.com/jobs/activate/abc123",
+            host
+        ));
+        assert!(!verifies(
+            "https://attacker.io/example.wd1.myworkdayjobs.com/activate/abc",
+            host
+        ));
     }
 
     #[test]

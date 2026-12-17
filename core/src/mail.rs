@@ -19,6 +19,33 @@ const CODE_WAIT: Duration = Duration::from_secs(90);
 /// `since`. Waits for the mail to arrive. `None` when `email` is not a connected Gmail account
 /// that can read mail, or no code came in time.
 pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<Option<String>, String> {
+    newest(email, query, since, code).await
+}
+
+/// The first link that `wanted` accepts in a mail to `email` that matches the Gmail search
+/// `query` and arrived after `since`. Waits for the mail to arrive. `None` when `email` is not a
+/// connected Gmail account that can read mail, or no such link came in time.
+pub async fn link(
+    email: &str,
+    query: &str,
+    since: Timestamp,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Option<String>, String> {
+    newest(email, query, since, |message| {
+        links_in(&body(&message["payload"]))
+            .into_iter()
+            .find(|link| wanted(link))
+    })
+    .await
+}
+
+/// What `read` finds in the newest mail that arrived after `since` and holds it.
+async fn newest(
+    email: &str,
+    query: &str,
+    since: Timestamp,
+    read: impl Fn(&Value) -> Option<String>,
+) -> Result<Option<String>, String> {
     let file = google::accounts_path().ok_or("this system has no application data directory")?;
     let connected = google::accounts(&file)?
         .iter()
@@ -42,8 +69,8 @@ pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<
             .filter_map(|m| m["id"].as_str())
         {
             let message = google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?;
-            if let Some(code) = code_after(&message, since) {
-                return Ok(Some(code));
+            if let Some(found) = after(&message, since, &read) {
+                return Ok(Some(found));
             }
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -214,12 +241,14 @@ fn wrap_base64(encoded: &str) -> String {
         .join("\r\n")
 }
 
-/// The code in a Gmail message, if it arrived after `since`.
-fn code_after(message: &Value, since: Timestamp) -> Option<String> {
+/// What `read` finds in a message that arrived at or after `since`.
+fn after(message: &Value, since: Timestamp, read: impl Fn(&Value) -> Option<String>) -> Option<String> {
     let arrived: i64 = message["internalDate"].as_str()?.parse().ok()?;
-    if arrived < since.as_millisecond() {
-        return None;
-    }
+    (arrived >= since.as_millisecond()).then(|| read(message)).flatten()
+}
+
+/// The six-digit code a message holds, in its preview or its body.
+fn code(message: &Value) -> Option<String> {
     code_in(message["snippet"].as_str().unwrap_or_default()).or_else(|| code_in(&body(&message["payload"])))
 }
 
@@ -233,6 +262,17 @@ fn body(part: &Value) -> String {
         .unwrap_or_default();
     let parts = part["parts"].as_array().into_iter().flatten().map(body);
     std::iter::once(own).chain(parts).collect::<Vec<_>>().join(" ")
+}
+
+/// Every web address in a text or an HTML body, in order, with HTML's `&amp;` read as `&`.
+fn links_in(text: &str) -> Vec<String> {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']');
+    text.match_indices("https://")
+        .map(|(at, _)| {
+            let rest = &text[at..];
+            rest[..rest.find(ends).unwrap_or(rest.len())].replace("&amp;", "&")
+        })
+        .collect()
 }
 
 /// The first number of exactly six digits that stands on its own.
@@ -252,6 +292,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn links_are_read_from_text_and_from_html() {
+        assert_eq!(
+            links_in(
+                r#"Verify: <a href="https://jobs.example.com/verify?a=1&amp;b=2">here</a> or https://example.com/x."#
+            ),
+            ["https://jobs.example.com/verify?a=1&b=2", "https://example.com/x."]
+        );
+    }
+
+    #[test]
     fn the_code_is_the_lone_six_digit_number() {
         assert_eq!(
             code_in("Your verification code is 482913. It expires in 10 minutes."),
@@ -264,9 +314,9 @@ mod tests {
     #[test]
     fn a_mail_from_before_the_sign_in_is_not_read() {
         let message = json!({ "internalDate": "1000", "snippet": "code 123456" });
-        assert_eq!(code_after(&message, Timestamp::from_millisecond(2000).unwrap()), None);
+        assert_eq!(after(&message, Timestamp::from_millisecond(2000).unwrap(), code), None);
         assert_eq!(
-            code_after(&message, Timestamp::from_millisecond(500).unwrap()),
+            after(&message, Timestamp::from_millisecond(500).unwrap(), code),
             Some("123456".into())
         );
     }
