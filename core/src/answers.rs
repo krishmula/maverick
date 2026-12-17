@@ -382,7 +382,7 @@ impl Answers {
         match (&question.kind, question.role) {
             (Kind::File, Some(Role::Resume)) => return Ok(Answer::File(self.resume.clone())),
             (Kind::File, _) => {
-                let asks_for_transcript = question.title.to_lowercase().contains("transcript");
+                let asks_for_transcript = own_words(&question.title).to_lowercase().contains("transcript");
                 let transcript = self.transcript.clone().filter(|_| asks_for_transcript);
                 return transcript.map(Answer::File).ok_or(Unanswered::NoRule);
             }
@@ -420,19 +420,19 @@ impl Answers {
             _ => {}
         }
         let (now, named);
-        let stated = match self.rule_answer(&question.title)? {
+        let stated = match self.rule_answer(own_words(&question.title))? {
             Some(stated) => stated,
             None => match (&question.kind, question.role) {
                 // A form asks for today's date where the applicant signs a statement.
                 (Kind::Date, _)
-                    if normalized(&question.title)
+                    if normalized(own_words(&question.title))
                         .replace('\u{2019}', "'")
                         .contains("today's date") =>
                 {
                     now = today();
                     &now
                 }
-                (Kind::Text, role) => match self.name_asked(&question.title, role) {
+                (Kind::Text, role) => match self.name_asked(own_words(&question.title), role) {
                     Some(name) => {
                         named = name;
                         &named
@@ -881,6 +881,41 @@ pub(crate) fn as_searched(place: &str) -> String {
     std::iter::once(city).chain(rest).collect::<Vec<_>>().join(", ")
 }
 
+/// What the title of a follow-up question gains, so that the model knows what it follows.
+const FOLLOWS: &str = " (This follows the question: ";
+
+/// A question's own words, without the question it follows. The standard answers go by these.
+pub(crate) fn own_words(title: &str) -> &str {
+    title.split(FOLLOWS).next().unwrap_or(title)
+}
+
+/// Adds the question before it to each title that only makes sense after another one, such as
+/// "If yes, please explain." On a live form that question came after one about sponsorship, and
+/// by itself it had no answer.
+pub(crate) fn name_follow_ups(titles: Vec<&mut String>) {
+    const STARTS: [&str; 7] = [
+        "if yes",
+        "if no",
+        "if so",
+        "if you answered",
+        "please explain",
+        "please specify",
+        "if applicable",
+    ];
+    let follows = |title: &str| {
+        let title = title.trim().to_lowercase();
+        title.len() < 80 && STARTS.iter().any(|start| title.starts_with(start))
+    };
+    let mut before: Option<String> = None;
+    for title in titles {
+        if !follows(title) {
+            before = Some(title.clone());
+        } else if let Some(before) = &before {
+            *title = format!("{}{FOLLOWS}{before})", title.trim());
+        }
+    }
+}
+
 /// The ways forms spell an answer, the user's own spelling first. Forms list the United States
 /// as "United States", "United States of America" or "USA".
 pub(crate) fn spellings(answer: &str) -> Vec<String> {
@@ -1010,6 +1045,22 @@ mod tests {
             Ok(Answer::Choices(vec!["Python".into(), "Go".into()]))
         );
         assert_eq!(ask(Kind::Text), Ok(Answer::Text("Python, Go".into())));
+    }
+
+    #[test]
+    fn a_follow_up_question_names_the_question_before_it() {
+        let mut titles = [
+            "Will you require sponsorship?".to_owned(),
+            "If yes, please explain.".to_owned(),
+            "Are you 18?".to_owned(),
+        ];
+        name_follow_ups(titles.iter_mut().collect());
+        assert_eq!(
+            titles[1],
+            "If yes, please explain. (This follows the question: Will you require sponsorship?)"
+        );
+        assert_eq!(own_words(&titles[1]), "If yes, please explain.");
+        assert_eq!(titles[2], "Are you 18?");
     }
 
     #[test]

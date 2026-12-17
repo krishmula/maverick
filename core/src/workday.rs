@@ -1279,6 +1279,7 @@ async fn fill_one(
     };
     let read = match fields(&seen, disclose) {
         Ok(mut fields) => {
+            crate::answers::name_follow_ups(fields.iter_mut().map(|field| &mut field.question.title).collect());
             fields.retain(|field| !done.contains(&name_of(field)));
             done.extend(fields.iter().map(name_of));
             with_options(page, fields).await
@@ -1416,7 +1417,10 @@ const READ: &str = r#"(() => {
             : control === "dropdown" ? field.querySelector('button[aria-haspopup="listbox"]').value !== ""
             : control === "radio" ? radios.some((radio) => radio.checked)
             : control === "checkboxes" ? boxes.some((box) => box.checked)
-            : control === "text" || control === "textarea" ? texts[0].value !== ""
+            // Workday can refuse a box as empty while the box still shows its text. On a live
+            // form the same text typed once more went through, so such a box counts as empty.
+            : control === "text" || control === "textarea"
+                ? texts[0].value !== "" && texts[0].getAttribute("aria-invalid") !== "true"
             : false;
         return {
             id,

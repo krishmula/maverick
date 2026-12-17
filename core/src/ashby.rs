@@ -17,6 +17,7 @@ use crate::page::{Key, Locator, Page};
 const HOST: &str = "https://jobs.ashbyhq.com/";
 const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
+const LOCATION_WAIT: Duration = Duration::from_secs(4);
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
 const FORM_QUERY: &str = "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { \
@@ -262,35 +263,69 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             description,
             fields,
         },
-        &Ashby,
+        &Ashby {
+            country: answers
+                .address
+                .as_ref()
+                .map(|address| crate::answers::spellings(&address.country))
+                .unwrap_or_default(),
+        },
     )
     .await
 }
 
 /// How answers go into an Ashby form.
-struct Ashby;
+struct Ashby {
+    /// The ways forms spell the user's country, for a location list that holds only countries.
+    country: Vec<String>,
+}
 
 impl Enter for Ashby {
     async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
-        enter(page, field, answer).await
+        enter(page, field, answer, &self.country).await
     }
 }
 
 /// Enters one answer and returns what the field shows afterwards.
-async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) -> Result<String, Problem> {
     let path = &field.path;
     match (answer, &field.question.kind) {
         (Answer::Text(text), Kind::Location) => {
             let search = combobox(path);
-            page.fill(&search, text).await?;
             let first = Locator::css("[role=\"option\"]");
-            page.wait_for(&first, OPTIONS_WAIT).await?;
-            let offered = text_of(page, &first).await?;
-            if !offered.to_lowercase().starts_with(&text.to_lowercase()) {
-                return Err(Problem::Shows(format!("{offered} as the closest place")));
+            // Some location lists hold only countries, and some find a city only by its name
+            // alone, so the place is typed in shorter forms until the list offers something.
+            let city = text.split(',').next().unwrap_or(text).trim();
+            let places = [text.as_str(), city].into_iter().map(|place| (place, false));
+            let countries = country.iter().map(|name| (name.as_str(), true));
+            let mut seen = None;
+            for (typed, whole) in places.chain(countries) {
+                if seen.as_ref().is_some_and(|(last, _): &(String, String)| last == typed) {
+                    continue;
+                }
+                page.fill(&search, typed).await?;
+                if page.wait_for(&first, LOCATION_WAIT).await.is_err() {
+                    seen = Some((typed.to_owned(), String::new()));
+                    continue;
+                }
+                let offered = text_of(page, &first).await?;
+                let fits = if whole {
+                    offered.eq_ignore_ascii_case(typed)
+                } else {
+                    offered.to_lowercase().starts_with(&typed.to_lowercase())
+                };
+                if fits {
+                    page.click(&first).await?;
+                    return expect_value(page, &search, &offered).await;
+                }
+                seen = Some((typed.to_owned(), offered));
             }
-            page.click(&first).await?;
-            expect_value(page, &search, &offered).await
+            match seen {
+                Some((_, offered)) if !offered.is_empty() => {
+                    Err(Problem::Shows(format!("{offered} as the closest place")))
+                }
+                _ => Err(Problem::Mismatch("the location list offers no such place")),
+            }
         }
         (Answer::Text(text), _) => {
             let input = Locator::css(&format!("[id=\"{path}\"]"));
@@ -348,12 +383,12 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                     format!(
                         "[...document.querySelectorAll('[role=\"option\"]')]\
                          .find((element) => element.textContent.trim() === {}) ?? null",
-                        quoted(option)
+                        quoted(option.trim())
                     ),
                 );
                 page.wait_for(&offered, OPTIONS_WAIT).await?;
                 page.click(&offered).await?;
-                expect_value(page, &search, option).await
+                expect_value(page, &search, option.trim()).await
             } else {
                 check(page, path, option).await?;
                 Ok(option.clone())
@@ -375,7 +410,7 @@ async fn check(page: &Page, path: &str, option: &str) -> Result<(), Problem> {
         format!(
             "[...document.querySelectorAll('label[for=\"{path}\"] ~ div label')]\
              .find((label) => label.textContent.trim() === {}) ?? null",
-            quoted(option)
+            quoted(option.trim())
         ),
     );
     let ticked = format!("(({})?.control?.checked) === true", label.as_script());

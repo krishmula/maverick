@@ -20,6 +20,7 @@ const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 const LOOK_GAP: Duration = Duration::from_millis(250);
+const OTHER_BOX_WAIT: Duration = Duration::from_millis(400);
 
 /// The element on Lever's `/thanks` page once an application went through.
 pub const SUBMITTED: &str = r#"[data-qa="msg-submit-success"], .confirmation-message"#;
@@ -612,7 +613,8 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
     let set = format!(
         r#"((select, wanted, fuzzy) => {{
             if (!select) return null;
-            const norm = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+            const norm = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+                .replace(/\s+/g, " ").trim().toLowerCase();
             const target = norm(wanted);
             const opts = [...select.options].filter((o) => o.value !== "");
             let option = opts.find((o) => norm(o.text) === target || norm(o.value) === target);
@@ -623,6 +625,9 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
                     const has = opts.filter((o) => norm(o.text).includes(target));
                     if (has.length === 1) option = has[0];
                 }}
+            }}
+            if (!option && select.getAttribute("data-qa") === "university-dropdown") {{
+                option = opts.find((o) => norm(o.text) === "other");
             }}
             if (!option) return null;
             if (select.value !== option.value) {{
@@ -635,10 +640,34 @@ async fn select_option(page: &Page, name: &str, wanted: &str, fuzzy: bool) -> Re
         by_name(name).as_script(),
         quoted(wanted),
     );
-    match page.evaluate(&set).await? {
-        Value::String(shown) => Ok(shown),
-        _ => Err(Problem::Mismatch("the list has no such option")),
+    let shown = match page.evaluate(&set).await? {
+        Value::String(shown) => shown,
+        _ => return Err(Problem::Mismatch("the list has no such option")),
+    };
+    if shown.eq_ignore_ascii_case("other") && !wanted.eq_ignore_ascii_case("other") {
+        name_other(page, name, wanted).await?;
     }
+    Ok(shown)
+}
+
+/// Some forms show a text box once "Other" is picked. When one shows up, it gets the real answer.
+async fn name_other(page: &Page, name: &str, wanted: &str) -> Result<(), Problem> {
+    let script = format!(
+        r#"((select) => {{
+            const around = select?.closest(".application-question, li");
+            return [...(around?.querySelectorAll('input[type="text"], input:not([type])') ?? [])]
+                .find((el) => el.offsetParent !== null && !el.closest(".select2-container") && el.value === "") ?? null;
+        }})({})"#,
+        by_name(name).as_script(),
+    );
+    tokio::time::sleep(OTHER_BOX_WAIT).await;
+    let present = page.evaluate(&format!("({script}) !== null")).await?;
+    if present.as_bool() != Some(true) {
+        return Ok(());
+    }
+    let input = Locator::script(format!("the box for the other {name:?}"), script);
+    page.fill(&input, wanted).await?;
+    Ok(())
 }
 
 async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Problem> {
