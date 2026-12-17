@@ -5,7 +5,7 @@
 //! the page sees trusted events, the same as from a keyboard and a mouse.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,9 @@ use crate::bridge::{Bridge, BridgeError, Command, ConnectionId, DebuggerEvent, T
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_GAP: Duration = Duration::from_millis(100);
+/// How often a click looks again at an element that something covers, and the pause between looks.
+const COVER_RETRIES: usize = 8;
+const COVER_GAP: Duration = Duration::from_millis(250);
 /// Part of Chrome's refusal to attach a debugger to a tab that holds another extension's page.
 const OTHER_EXTENSION: &str = "chrome-extension:// URL of different extension";
 
@@ -107,6 +110,8 @@ pub enum PageError {
         element: String,
     },
     NotLoaded(String),
+    /// A file to upload is not on the disk, as a resume that was moved or renamed.
+    MissingFile(PathBuf),
     /// Another extension shows its own page in a frame of this tab, as a password manager does
     /// with the menu it opens on a form field. Chrome lets no debugger on such a tab, and takes
     /// a held debugger away the moment such a frame starts to load.
@@ -129,6 +134,11 @@ impl fmt::Display for PageError {
             Self::Covered { element } => write!(f, "another element covers {element:?}"),
             Self::CannotFocus { element } => write!(f, "{element:?} cannot take the keyboard focus"),
             Self::NotLoaded(problem) => write!(f, "the page did not load: {problem}"),
+            Self::MissingFile(file) => write!(
+                f,
+                "the file {} is not there any more, so it was not uploaded. Pick the file again in Settings.",
+                file.display()
+            ),
             Self::OtherExtension => f.write_str(
                 "Chrome took Maverick off this tab, because another extension opened its own menu or panel \
                  inside the page. Maverick keeps most of these out, and this one got through. Turn that \
@@ -319,9 +329,8 @@ impl Page {
 
     /// Clicks the middle of an element with the mouse.
     pub async fn click(&self, element: &Locator) -> Result<(), PageError> {
-        let target = self
-            .evaluate(&format!(
-                r#"(() => {{
+        let find = format!(
+            r#"(() => {{
                     const element = {};
                     if (!element) return "missing";
                     element.scrollIntoView({{ block: "center", behavior: "instant" }});
@@ -339,9 +348,18 @@ impl Page {
                     }}
                     return {{ x: x + left, y: y + above }};
                 }})()"#,
-                element.script
-            ))
-            .await?;
+            element.script
+        );
+        // A page that draws itself anew can lay something over an element for a moment. On a
+        // live Workday form a list button was covered right after the field before it was typed.
+        let mut target = self.evaluate(&find).await?;
+        for _ in 0..COVER_RETRIES {
+            if target != "covered" {
+                break;
+            }
+            tokio::time::sleep(COVER_GAP).await;
+            target = self.evaluate(&find).await?;
+        }
         let (Some(x), Some(y)) = (target["x"].as_f64(), target["y"].as_f64()) else {
             return Err(match target.as_str() {
                 Some("missing") => no_element(element),
@@ -363,6 +381,10 @@ impl Page {
 
     /// Puts files from this computer into a file input, as if the user had picked them.
     pub async fn upload(&self, element: &Locator, files: &[&Path]) -> Result<(), PageError> {
+        // Chrome takes the name of a file that is not there without a word, and the form stays empty.
+        if let Some(missing) = files.iter().find(|file| !file.is_file()) {
+            return Err(PageError::MissingFile(missing.to_path_buf()));
+        }
         let found = self
             .send("Runtime.evaluate", json!({ "expression": element.script }))
             .await?;

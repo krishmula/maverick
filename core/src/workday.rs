@@ -904,6 +904,14 @@ const ANSWER_GAP: Duration = Duration::from_millis(500);
 
 const UNVERIFIED: &str = "Check every answer: most of Maverick's Workday filling is not verified on live pages yet.";
 
+/// Whether the button at the foot of a page saves the page and shows the next one. Most
+/// employers call it "Save and Continue", and one live form calls it "Next".
+fn moves_on(button: &str) -> bool {
+    [NEXT, "Next", "Continue"]
+        .iter()
+        .any(|name| button.trim().eq_ignore_ascii_case(name))
+}
+
 /// Fills the page on screen, presses "Save and Continue", and does the same on each next page.
 ///
 /// It stops, and says why, when an answer could not be entered, when Workday refuses the page,
@@ -919,12 +927,15 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
     let mut steps: Vec<String> = Vec::new();
     whole.end = loop {
         let at = place(page).await?;
-        if !at.next.eq_ignore_ascii_case(NEXT) {
+        if at.step.eq_ignore_ascii_case("Review") {
+            break End::Review;
+        }
+        if !moves_on(&at.next) {
             break match at.next.eq_ignore_ascii_case("Submit") {
                 true => End::Review,
                 false => End::Stopped(format!(
                     "Maverick stopped on \"{}\": the button at the foot of the page says {:?}, and Maverick only \
-                     presses \"{NEXT}\".",
+                     presses \"{NEXT}\" and \"Next\".",
                     at.step, at.next
                 )),
             };
@@ -967,10 +978,14 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                 }
             }
         }
-        let failed = entered
-            .iter()
-            .filter(|(_, outcome)| matches!(outcome.result, FieldResult::Failed(_)))
-            .count();
+        // A search that found no fitting row left its field as it was. When the form does not
+        // require the field, the page can go on without it, and the report still names it. On a
+        // live form the Field of Study list had no "Computer Science".
+        let stops = |outcome: &Outcome| match &outcome.result {
+            FieldResult::Failed(problem) => outcome.required || problem != NO_SEARCH_ROW,
+            _ => false,
+        };
+        let failed = entered.iter().filter(|(_, outcome)| stops(outcome)).count();
         whole.outcomes.extend(entered.into_iter().map(|(_, outcome)| outcome));
         if failed > 0 {
             break End::Stopped(format!(
@@ -1501,6 +1516,10 @@ fn text_kind(id: &str, title: &str, input: Option<&str>) -> Kind {
     }
 }
 
+/// How often a list that did not open is tried again, and the pause before each try.
+const LIST_RETRIES: usize = 2;
+const LIST_RETRY_GAP: Duration = Duration::from_millis(1500);
+
 /// Opens each drop-down list once to read its options, and closes it again.
 /// A list that does not open, or shows nothing, is left for the user.
 async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>, FillError> {
@@ -1508,7 +1527,23 @@ async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>,
         if !matches!(&field.question.kind, Kind::Choice { options } if options.is_empty()) {
             continue;
         }
-        field.question.kind = match options(page, &field.path).await {
+        let mut read = options(page, &field.path).await;
+        for _ in 0..LIST_RETRIES {
+            let unread = match &read {
+                Ok(options) => options.is_empty(),
+                Err(Problem::Page(error)) => !error.ends_the_work(),
+                Err(_) => true,
+            };
+            if !unread {
+                break;
+            }
+            // Workday draws "My Experience" anew after it reads the resume, and a list pressed
+            // in that moment does not open. On two live forms the Degree list opened a moment
+            // later.
+            tokio::time::sleep(LIST_RETRY_GAP).await;
+            read = options(page, &field.path).await;
+        }
+        field.question.kind = match read {
             Ok(options) if !options.is_empty() => Kind::Choice { options },
             Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NotNeeded) => {
                 Kind::Unsupported("list that did not open".into())
@@ -1612,6 +1647,9 @@ impl Enter for Workday {
     }
 }
 
+/// How long Workday gets to change the phone's country code after the Country answer.
+const PHONE_CODE_WAIT: Duration = Duration::from_secs(8);
+
 const TYPED: &str = "textarea, input:not([type]), input[type=\"text\"], input[type=\"email\"], \
     input[type=\"tel\"], input[type=\"number\"], input[type=\"url\"]";
 
@@ -1622,7 +1660,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
         (Answer::Text(text), Kind::Search) => search(page, id, text).await,
         (Answer::Text(text), kind) => {
             let text = match kind {
-                Kind::Phone => national_number(text, shown_country_code(page).await?.as_deref())?,
+                Kind::Phone => national_number(text, country_code_for(page, text).await?.as_deref())?,
                 _ => text.clone(),
             };
             let input = within(id, TYPED);
@@ -1661,6 +1699,20 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                 }
                 // A list still counts as open for a moment after a pick. On a live page, lists
                 // stayed open when the fill moved on before that moment had passed.
+                if settles(page, &format!("{shows} && !({})", expanded(&button))).await? {
+                    return Ok(option.clone());
+                }
+            }
+            // Workday draws "My Information" anew after the Country answer. On live forms the
+            // button then showed the pick late, or the list stayed open with the keyboard focus
+            // in another field, where Escape did not close it. A click on the button put the
+            // focus back in the list, and Enter on the picked row closed it.
+            tokio::time::sleep(ANSWER_GAP).await;
+            if page.evaluate(&shows).await? == true {
+                if page.evaluate(&expanded(&button)).await? == true {
+                    page.click(&button).await?;
+                    choose(page, &button, option).await?;
+                }
                 if settles(page, &format!("{shows} && !({})", expanded(&button))).await? {
                     return Ok(option.clone());
                 }
@@ -1831,9 +1883,7 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     let Some(row) = spelled else {
         // Tab closes the list and leaves the field as it was.
         page.press(Key::Tab).await?;
-        return Err(Problem::Mismatch(
-            "the search found no option, or several options and none of them spelled like the answer",
-        ));
+        return Err(Problem::Mismatch(NO_SEARCH_ROW));
     };
     // The row is found by its label when it is clicked: the list can still reorder its rows
     // after the look, and on a live page a click by place then missed the option.
@@ -1856,6 +1906,9 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
         Err(Problem::Shows(shown.join(", ")))
     }
 }
+
+/// What a search list says when it left its field as it was.
+const NO_SEARCH_ROW: &str = "the search found no option, or several options and none of them spelled like the answer";
 
 /// How many times `choose` counts the rows again and presses the keys left.
 const CHOOSE_ROUNDS: usize = 4;
@@ -1974,6 +2027,25 @@ async fn shown_country_code(page: &Page) -> Result<Option<String>, PageError> {
         )
         .await?;
     Ok(code.as_str().map(str::to_owned))
+}
+
+/// The country code the form shows, once it is the phone number's own or the wait is over.
+/// A new application can start on another country, and Workday changes the code a moment after
+/// the Country answer goes in.
+async fn country_code_for(page: &Page, phone: &str) -> Result<Option<String>, PageError> {
+    let deadline = Instant::now() + PHONE_CODE_WAIT;
+    loop {
+        let shown = shown_country_code(page).await?;
+        let fits = match (&shown, phone.trim().strip_prefix('+')) {
+            (Some(code), Some(international)) => international.starts_with(code.as_str()),
+            // A number without a country code is typed as it is, whatever the form shows.
+            _ => true,
+        };
+        if fits || Instant::now() >= deadline {
+            return Ok(shown);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 /// Sets a check box or a radio button, unless it is set already. A second click would undo it.

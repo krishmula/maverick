@@ -561,13 +561,25 @@ impl Work {
 }
 
 impl School {
+    /// Whether the user has left the school, by its last year. Unknown in that year itself and
+    /// without a last year.
+    fn finished(&self) -> Option<bool> {
+        let last: i16 = self.to.as_deref()?.trim().get(..4)?.parse().ok()?;
+        let now = jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .year();
+        (last != now).then_some(last < now)
+    }
+
     fn answer(&self, part: SchoolPart, kind: &Kind) -> Result<Answer, Unanswered> {
         fn stated(text: &Option<String>) -> Result<&str, Unanswered> {
             text.as_deref().ok_or(Unanswered::NoRule)
         }
         match (part, kind) {
             (SchoolPart::Name, _) => kind.answer_from(&self.school),
-            (SchoolPart::Degree, Kind::Choice { options }) => degree(options, &self.degree).map(Answer::Choice),
+            (SchoolPart::Degree, Kind::Choice { options }) => {
+                degree(options, &self.degree, self.finished()).map(Answer::Choice)
+            }
             (SchoolPart::Degree, _) => kind.answer_from(&self.degree),
             (SchoolPart::Field, _) => kind.answer_from(&self.field),
             (SchoolPart::Grade, _) => kind.answer_from(stated(&self.grade)?),
@@ -633,11 +645,15 @@ const DEGREE_GENERAL: [&str; 12] = [
     "school",
 ];
 
+/// Words that say a degree is not finished yet, and words that say it is.
+const DEGREE_UNFINISHED: [&str; 5] = ["progress", "pursuing", "ongoing", "incomplete", "enrolled"];
+const DEGREE_FINISHED: [&str; 5] = ["completed", "complete", "earned", "graduated", "received"];
+
 /// The option that names the user's degree: the one spelled like it, or else the one option of
 /// the same level. With several options of that level, the one that names most of the degree,
 /// by its words or by its short form such as "MSc". When none does, the one that names no
 /// other degree, such as "Master's Degree" next to "MBA".
-fn degree(options: &[String], stated: &str) -> Result<String, Unanswered> {
+fn degree(options: &[String], stated: &str, finished: Option<bool>) -> Result<String, Unanswered> {
     if let Ok(option) = option(options, stated) {
         return Ok(option);
     }
@@ -667,13 +683,14 @@ fn degree(options: &[String], stated: &str) -> Result<String, Unanswered> {
         }
         names.push(short);
     }
+    let status = |word: &String| DEGREE_UNFINISHED.contains(&word.as_str()) || DEGREE_FINISHED.contains(&word.as_str());
     // More shared names first, then fewer names of another degree.
     let fit = |option: &&String| {
         let words = words(option);
         let shared = words.iter().filter(|word| names.contains(word)).count();
         let other = words
             .iter()
-            .filter(|word| !names.contains(word) && !general(word))
+            .filter(|word| !names.contains(word) && !general(word) && !status(word))
             .count();
         (std::cmp::Reverse(shared), other)
     };
@@ -689,7 +706,22 @@ fn degree(options: &[String], stated: &str) -> Result<String, Unanswered> {
         .as_slice()
     {
         [only] => Ok((**only).clone()),
-        _ => Err(none()),
+        // A form can list each level twice, as "Masters in Progress" and "Masters Completed".
+        several => {
+            let said = if finished.ok_or_else(none)? {
+                DEGREE_FINISHED
+            } else {
+                DEGREE_UNFINISHED
+            };
+            let fitting: Vec<_> = several
+                .iter()
+                .filter(|option| words(option).iter().any(|word| said.contains(&word.as_str())))
+                .collect();
+            match fitting.as_slice() {
+                [only] => Ok((***only).clone()),
+                _ => Err(none()),
+            }
+        }
     }
 }
 
@@ -848,6 +880,24 @@ pub(crate) fn as_searched(place: &str) -> String {
     std::iter::once(city).chain(rest).collect::<Vec<_>>().join(", ")
 }
 
+/// The ways forms spell an answer, the user's own spelling first. Forms list the United States
+/// as "United States", "United States of America" or "USA".
+pub(crate) fn spellings(answer: &str) -> Vec<String> {
+    const UNITED_STATES: [&str; 4] = ["United States", "United States of America", "USA", "US"];
+    let stated = answer.trim();
+    let plain = stated.replace('.', "");
+    let mut all = vec![stated.to_owned()];
+    if UNITED_STATES.iter().any(|name| name.eq_ignore_ascii_case(&plain)) {
+        all.extend(
+            UNITED_STATES
+                .iter()
+                .filter(|name| !name.eq_ignore_ascii_case(stated))
+                .map(|name| (*name).to_owned()),
+        );
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,6 +1012,16 @@ mod tests {
     }
 
     #[test]
+    fn a_country_is_known_under_each_of_its_spellings() {
+        assert_eq!(
+            spellings("United States of America"),
+            ["United States of America", "United States", "USA", "US"]
+        );
+        assert_eq!(spellings("U.S.A.")[1], "United States");
+        assert_eq!(spellings("Canada"), ["Canada"]);
+    }
+
+    #[test]
     fn a_degree_is_found_under_the_forms_own_spelling() {
         let options = |list: &[&str]| list.iter().map(|option| (*option).to_owned()).collect::<Vec<_>>();
         let levels = options(&[
@@ -970,14 +1030,14 @@ mod tests {
             "Master's Degree",
             "Doctorate",
         ]);
-        assert_eq!(degree(&levels, "Master of Science"), Ok("Master's Degree".into()));
-        assert_eq!(degree(&levels, "PhD"), Ok("Doctorate".into()));
+        assert_eq!(degree(&levels, "Master of Science", None), Ok("Master's Degree".into()));
+        assert_eq!(degree(&levels, "PhD", None), Ok("Doctorate".into()));
         let short = options(&["BA", "BS", "MA", "MS", "MBA"]);
-        assert_eq!(degree(&short, "MS"), Ok("MS".into()));
-        assert_eq!(degree(&short, "Master of Science"), Ok("MS".into()));
+        assert_eq!(degree(&short, "MS", None), Ok("MS".into()));
+        assert_eq!(degree(&short, "Master of Science", None), Ok("MS".into()));
         // Two options are a bachelor's degree, and neither names this one.
         assert_eq!(
-            degree(&short, "Bachelor of Technology"),
+            degree(&short, "Bachelor of Technology", None),
             Err(Unanswered::NoSuchOption("Bachelor of Technology".into()))
         );
         let grouped = options(&[
@@ -985,14 +1045,39 @@ mod tests {
             "Master of Business Administration - MBA ( (ISCED 7)",
             "Master’s or Equivalent Second-Degree (ISCED 7: MA, MSc, MEng, MPhil, professional licentiate)",
         ]);
-        assert_eq!(degree(&grouped, "Master of Science"), Ok(grouped[2].clone()));
-        assert_eq!(degree(&grouped, "Bachelor of Science"), Ok(grouped[0].clone()));
+        assert_eq!(degree(&grouped, "Master of Science", None), Ok(grouped[2].clone()));
+        assert_eq!(degree(&grouped, "Bachelor of Science", None), Ok(grouped[0].clone()));
         let general = options(&["Bachelor's Degree", "Master's Degree", "MBA"]);
-        assert_eq!(degree(&general, "Master of Science"), Ok("Master's Degree".into()));
-        let named = options(&["Master of Arts", "Master of Science", "Bachelor of Science"]);
-        assert_eq!(degree(&named, "master of science"), Ok("Master of Science".into()));
         assert_eq!(
-            degree(&named, "Certificate"),
+            degree(&general, "Master of Science", None),
+            Ok("Master's Degree".into())
+        );
+        let named = options(&["Master of Arts", "Master of Science", "Bachelor of Science"]);
+        assert_eq!(
+            degree(&named, "master of science", None),
+            Ok("Master of Science".into())
+        );
+        // Labels from a live Workday form.
+        let stages = options(&[
+            "Bachelors in Progress",
+            "Bachelors Completed",
+            "Masters in Progress",
+            "Masters Completed",
+        ]);
+        assert_eq!(
+            degree(&stages, "Master of Science", Some(false)),
+            Ok("Masters in Progress".into())
+        );
+        assert_eq!(
+            degree(&stages, "Master of Science", Some(true)),
+            Ok("Masters Completed".into())
+        );
+        assert_eq!(
+            degree(&stages, "Master of Science", None),
+            Err(Unanswered::NoSuchOption("Master of Science".into()))
+        );
+        assert_eq!(
+            degree(&named, "Certificate", None),
             Err(Unanswered::NoSuchOption("Certificate".into()))
         );
     }

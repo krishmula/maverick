@@ -1538,7 +1538,16 @@ async fn background_tab(bridge: &Bridge, connection: bridge::ConnectionId) -> Ta
         url: "about:blank".into(),
         active: false,
     };
-    let opened = bridge.request(connection, &blank).await.unwrap();
+    // A browser refuses to open a tab while the user drags one, so the request is tried again.
+    let mut opened = bridge.request(connection, &blank).await;
+    for _ in 0..20 {
+        if opened.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        opened = bridge.request(connection, &blank).await;
+    }
+    let opened = opened.unwrap();
     let number = |key: &str| i32::try_from(opened[key].as_i64().unwrap()).unwrap();
     Tab {
         connection,
@@ -1634,6 +1643,7 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
 /// `MAVERICK_E2E_SURVEY` names a file with one posting address per line.
 /// `MAVERICK_E2E_SURVEY_OUT` names the file to append to.
 /// `MAVERICK_E2E_SURVEY_ANSWERS` names an answers file.
+/// `MAVERICK_E2E_SURVEY_RESUME` names the resume to send in place of the one the store picks.
 /// `MAVERICK_E2E_SURVEY_MOST` stops the run after that many postings that were not closed.
 /// `MAVERICK_E2E_SURVEY_AT_ONCE` is how many postings are filled at the same time, 1 when unset.
 /// `MAVERICK_E2E_SURVEY_REAL`, when set, drives the user's own browser through the app's socket
@@ -1649,7 +1659,10 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
     let list = fs::read_to_string(var("MAVERICK_E2E_SURVEY")).unwrap();
     let out = Arc::new(var("MAVERICK_E2E_SURVEY_OUT"));
-    let answers = Arc::new(Answers::load_with_voice(Path::new(&var("MAVERICK_E2E_SURVEY_ANSWERS"))).unwrap());
+    let answers_file = PathBuf::from(var("MAVERICK_E2E_SURVEY_ANSWERS"));
+    let answers = Arc::new(Answers::load_with_voice(&answers_file).unwrap());
+    // Beside the user's own answers sits the store, where the resume for each posting is picked.
+    let database = Some(answers_file.with_file_name("maverick.db")).filter(|database| database.is_file());
     let number = |name: &str| std::env::var(name).ok().and_then(|number| number.parse::<usize>().ok());
     let most = number("MAVERICK_E2E_SURVEY_MOST").unwrap_or(usize::MAX);
     let at_once = number("MAVERICK_E2E_SURVEY_AT_ONCE").unwrap_or(1);
@@ -1688,6 +1701,7 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     let open = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..at_once {
+        let database = database.clone();
         let (bridge, waiting, open, out, answers) = (
             bridge.clone(),
             waiting.clone(),
@@ -1702,6 +1716,15 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                 }
                 let Some(posting) = waiting.lock().unwrap().pop_front() else {
                     break;
+                };
+                let answers = match (std::env::var("MAVERICK_E2E_SURVEY_RESUME"), &database) {
+                    (Ok(resume), _) => {
+                        maverick_core::resumes::with_resume((*answers).clone(), PathBuf::from(resume)).unwrap()
+                    }
+                    (Err(_), Some(database)) => {
+                        maverick_core::resumes::answers_for(database, &posting, (*answers).clone()).unwrap()
+                    }
+                    (Err(_), None) => (*answers).clone(),
                 };
                 let line = survey_one(&bridge, connection, &posting, &answers).await;
                 if line.get("closed").is_none() {
