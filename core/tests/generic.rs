@@ -1,0 +1,642 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use maverick_core::answers::Answers;
+use maverick_core::apply::{End, FieldResult, FillError, Source, System};
+use maverick_core::bridge::{self, Bridge, BrowserState, Tab};
+use maverick_core::generic::{self, ScreenAction, ScreenDecider, Snapshot};
+use maverick_core::page::Page;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+fn send(to: &mut impl Write, message: Value) {
+    let body = serde_json::to_vec(&message).unwrap();
+    to.write_all(&u32::try_from(body.len()).unwrap().to_ne_bytes()).unwrap();
+    to.write_all(&body).unwrap();
+}
+
+fn receive(from: &mut impl Read) -> Option<Value> {
+    let mut length = [0u8; 4];
+    if from.read_exact(&mut length).is_err() {
+        return None;
+    }
+    let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
+    from.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+struct ScriptedDecider(Mutex<Vec<ScreenAction>>);
+
+impl ScreenDecider for ScriptedDecider {
+    async fn decide(
+        &self,
+        _snapshot: &Snapshot,
+        _already_filled: bool,
+        _answers: &Answers,
+    ) -> Result<ScreenAction, String> {
+        let mut queue = self.0.lock().unwrap();
+        if queue.is_empty() {
+            Ok(ScreenAction::Stop {
+                reason: "done".into(),
+                at_review: true,
+            })
+        } else {
+            Ok(queue.remove(0))
+        }
+    }
+}
+
+async fn attach_mock(
+    handler: impl Fn(&str, &Value) -> Value + Send + 'static,
+) -> (Arc<Bridge>, Page, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().unwrap();
+    let socket = scratch.path().join("bridge.sock");
+    let bridge = Bridge::new();
+    let mut states = bridge.subscribe();
+    tokio::spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    send(
+        &mut stream,
+        json!({
+            "kind": "tabs",
+            "tabs": [{ "id": 9, "windowId": 1, "title": "Careers", "url": "https://careers.example.com/jobs/42", "active": true }]
+        }),
+    );
+    let tab: Tab = match &*timeout(
+        Duration::from_secs(5),
+        states.wait_for(|state| matches!(state, BrowserState::Connected { tabs } if !tabs.is_empty())),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    {
+        BrowserState::Connected { tabs } => tabs[0].clone(),
+        BrowserState::Disconnected => unreachable!(),
+    };
+
+    thread::spawn(move || {
+        while let Some(request) = receive(&mut stream) {
+            let id = request["id"].clone();
+            let method = request["method"].as_str().unwrap_or_default();
+            let value = match method {
+                "debugger.attach" | "debugger.detach" | "ping" => Value::Null,
+                "debugger.send" => {
+                    let command = request["command"].as_str().unwrap_or_default();
+                    let params = &request["params"];
+                    handler(command, params)
+                }
+                _ => Value::Null,
+            };
+            send(&mut stream, json!({ "kind": "result", "id": id, "value": value }));
+        }
+    });
+
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    (bridge, page, scratch)
+}
+
+fn sample_answers() -> Answers {
+    Answers {
+        name: "Ada Example".into(),
+        email: "ada@example.com".into(),
+        phone: "+1 555 0100".into(),
+        ..Answers::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
+    #[derive(Default)]
+    struct State {
+        screen: usize,
+        focused: Option<String>,
+        values: HashMap<String, String>,
+        clicked_submit: bool,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let state_for_browser = state.clone();
+
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut state = state_for_browser.lock().unwrap();
+        match command {
+            "Page.getFrameTree" => json!({
+                "frameTree": { "frame": { "id": "1", "url": "https://careers.example.com/jobs/42" }, "childFrames": [] }
+            }),
+            "Input.insertText" => {
+                if let Some(id) = state.focused.clone() {
+                    state.values.insert(id, params["text"].as_str().unwrap_or_default().to_owned());
+                }
+                json!({})
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"] == "mouseReleased" {
+                    let y = params["y"].as_f64().unwrap_or(0.0);
+                    if (y - 100.0).abs() < 1.0 && state.screen == 0 {
+                        // Clicked "Apply Now" on job description -> move to form page.
+                        state.screen = 1;
+                    } else if (y - 200.0).abs() < 1.0 && state.screen == 1 {
+                        // Clicked "Next" on form page -> move to review page.
+                        state.screen = 2;
+                    } else if (y - 300.0).abs() < 1.0 {
+                        state.clicked_submit = true;
+                    }
+                }
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                let value = if expr.contains("window.__maverickElements = registry") {
+                    match state.screen {
+                        0 => json!({
+                            "url": "https://careers.example.com/jobs/42",
+                            "title": "Backend Engineer - Example Co",
+                            "heading": "Backend Engineer",
+                            "description": "Build Rust services.",
+                            "iframeUrls": [],
+                            "closed": false,
+                            "captcha": false,
+                            "signIn": false,
+                            "errors": [],
+                            "buttons": [{ "id": "b1", "text": "Apply Now", "disabled": false }],
+                            "fields": []
+                        }),
+                        1 => json!({
+                            "url": "https://careers.example.com/jobs/42/apply",
+                            "title": "Apply - Backend Engineer",
+                            "heading": "Your details",
+                            "description": "",
+                            "iframeUrls": [],
+                            "closed": false,
+                            "captcha": false,
+                            "signIn": false,
+                            "errors": [],
+                            "buttons": [{ "id": "b2", "text": "Next", "disabled": false }],
+                            "fields": [
+                                { "id": "f1", "widget": "text", "label": "First Name", "required": true, "held": false, "autocomplete": "given-name" },
+                                { "id": "f2", "widget": "email", "label": "Email", "required": true, "held": false }
+                            ]
+                        }),
+                        _ => json!({
+                            "url": "https://careers.example.com/jobs/42/review",
+                            "title": "Review application",
+                            "heading": "Review and submit",
+                            "description": "",
+                            "iframeUrls": [],
+                            "closed": false,
+                            "captcha": false,
+                            "signIn": false,
+                            "errors": [],
+                            "buttons": [
+                                { "id": "b3", "text": "Submit Application", "disabled": false },
+                                { "id": "b4", "text": "Continue", "disabled": false }
+                            ],
+                            "fields": []
+                        }),
+                    }
+                } else if expr.contains("element.focus()") {
+                    for id in ["f1", "f2"] {
+                        if expr.contains(&format!("\"{id}\"")) {
+                            state.focused = Some(id.to_owned());
+                        }
+                    }
+                    json!("focused")
+                } else if expr.contains("elementFromPoint") {
+                    if expr.contains("\"b1\"") {
+                        json!({ "x": 50.0, "y": 100.0 })
+                    } else if expr.contains("\"b2\"") {
+                        json!({ "x": 50.0, "y": 200.0 })
+                    } else {
+                        json!({ "x": 50.0, "y": 300.0 })
+                    }
+                } else if expr.contains("?.value ?? ''") {
+                    for id in ["f1", "f2"] {
+                        if expr.contains(&format!("\"{id}\"")) {
+                            let val = state.values.get(id).cloned().unwrap_or_default();
+                            if expr.contains("===") {
+                                return json!({ "result": { "value": expr.contains(&format!("\"{val}\"")) } });
+                            }
+                            return json!({ "result": { "value": val } });
+                        }
+                    }
+                    json!("")
+                } else {
+                    Value::Null
+                };
+                json!({ "result": { "value": value } })
+            }
+            _ => json!({}),
+        }
+    })
+    .await;
+
+    // Even when the decider tries to click "Submit Application" (b3) on the review screen,
+    // Maverick's Rust guard blocks it and stops at End::Review.
+    let decider = ScriptedDecider(Mutex::new(vec![
+        ScreenAction::Click {
+            button_id: "b1".into(),
+            reason: "Open application".into(),
+        },
+        ScreenAction::Click {
+            button_id: "b2".into(),
+            reason: "Advance to review".into(),
+        },
+        ScreenAction::Click {
+            button_id: "b3".into(),
+            reason: "Try to submit".into(),
+        },
+    ]));
+
+    let (system, report) = generic::fill_with(&page, &sample_answers(), &decider).await.unwrap();
+    assert_eq!(system, System::Generic);
+    assert_eq!(report.end, End::Review);
+    assert!(
+        report
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("general form filler"))
+    );
+    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(
+        report.outcomes[0].result,
+        FieldResult::Filled {
+            shown: "Ada".into(),
+            by: Source::StandardAnswer,
+        }
+    );
+    assert_eq!(
+        report.outcomes[1].result,
+        FieldResult::Filled {
+            shown: "ada@example.com".into(),
+            by: Source::StandardAnswer,
+        }
+    );
+    let final_state = state.lock().unwrap();
+    assert!(
+        !final_state.clicked_submit,
+        "Maverick must never click Submit on an unconfigured site"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generic_stops_immediately_on_closed_sign_in_and_captcha_screens() {
+    for (flag, expect_closed, needle) in [
+        ("closed", true, ""),
+        ("signIn", false, "sign in"),
+        ("captcha", false, "human"),
+    ] {
+        let (_bridge, page, _scratch) = attach_mock(move |command, params| match command {
+            "Page.getFrameTree" => json!({
+                "frameTree": { "frame": { "id": "1", "url": "https://careers.example.com/jobs/1" }, "childFrames": [] }
+            }),
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                let value = if expr.contains("window.__maverickElements = registry") {
+                    json!({
+                        "url": "https://careers.example.com/jobs/1",
+                        "title": "Job",
+                        "heading": "Job",
+                        "description": "",
+                        "iframeUrls": [],
+                        "closed": flag == "closed",
+                        "captcha": flag == "captcha",
+                        "signIn": flag == "signIn",
+                        "errors": [],
+                        "buttons": [],
+                        "fields": []
+                    })
+                } else {
+                    Value::Null
+                };
+                json!({ "result": { "value": value } })
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let decider = ScriptedDecider(Mutex::new(Vec::new()));
+        let outcome = generic::fill_with(&page, &sample_answers(), &decider).await;
+        if expect_closed {
+            assert_eq!(outcome, Err(FillError::Closed));
+        } else {
+            let (_, report) = outcome.unwrap();
+            match report.end {
+                End::Stopped(why) => assert!(why.to_lowercase().contains(needle), "expected {needle:?} in {why:?}"),
+                other => panic!("expected End::Stopped for {flag}, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generic_follows_target_blank_apply_and_embedded_form_iframe_and_conditional_fields() {
+    #[derive(Default)]
+    struct State {
+        url: String,
+        focused: Option<String>,
+        values: HashMap<String, String>,
+        navigated_to: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State {
+        url: "https://careers.example.com/jobs/42".into(),
+        ..State::default()
+    }));
+    let state_for_browser = state.clone();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let socket = scratch.path().join("bridge.sock");
+    let bridge = Bridge::new();
+    let mut states = bridge.subscribe();
+    tokio::spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    send(
+        &mut stream,
+        json!({
+            "kind": "tabs",
+            "tabs": [{ "id": 11, "windowId": 1, "title": "Careers", "url": "https://careers.example.com/jobs/42", "active": true }]
+        }),
+    );
+    let tab: Tab = match &*timeout(
+        Duration::from_secs(5),
+        states.wait_for(|state| matches!(state, BrowserState::Connected { tabs } if !tabs.is_empty())),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    {
+        BrowserState::Connected { tabs } => tabs[0].clone(),
+        BrowserState::Disconnected => unreachable!(),
+    };
+
+    thread::spawn(move || {
+        while let Some(request) = receive(&mut stream) {
+            let id = request["id"].clone();
+            let method = request["method"].as_str().unwrap_or_default();
+            let mut emit_load = false;
+            let value = match method {
+                "debugger.attach" | "debugger.detach" | "ping" => Value::Null,
+                "debugger.send" => {
+                    let command = request["command"].as_str().unwrap_or_default();
+                    let params = &request["params"];
+                    let mut st = state_for_browser.lock().unwrap();
+                    match command {
+                        "Page.navigate" => {
+                            let url = params["url"].as_str().unwrap_or_default().to_owned();
+                            st.url = url.clone();
+                            st.navigated_to.push(url);
+                            emit_load = true;
+                            json!({})
+                        }
+                        "Page.getFrameTree" => json!({
+                            "frameTree": { "frame": { "id": "1", "url": st.url }, "childFrames": [] }
+                        }),
+                        "Input.insertText" => {
+                            if let Some(field_id) = st.focused.clone() {
+                                st.values
+                                    .insert(field_id, params["text"].as_str().unwrap_or_default().to_owned());
+                            }
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = params["expression"].as_str().unwrap_or_default();
+                            let result = if expr.contains("window.__maverickElements = registry") {
+                                if st.url == "https://careers.example.com/jobs/42" {
+                                    // Step 1: landing page with target="_blank" Apply link.
+                                    json!({
+                                        "url": st.url,
+                                        "title": "Careers",
+                                        "heading": "Backend Engineer",
+                                        "description": "Build systems.",
+                                        "iframeUrls": [],
+                                        "formIframes": [],
+                                        "closed": false,
+                                        "captcha": false,
+                                        "signIn": false,
+                                        "errors": [],
+                                        "buttons": [{
+                                            "id": "b1",
+                                            "text": "Apply Now",
+                                            "disabled": false,
+                                            "href": "https://portal.example.com/embed-wrapper",
+                                            "opensNewTab": true
+                                        }],
+                                        "fields": []
+                                    })
+                                } else if st.url == "https://portal.example.com/embed-wrapper" {
+                                    // Step 2: wrapper page with 0 fields and a cross-origin unknown ATS iframe.
+                                    json!({
+                                        "url": st.url,
+                                        "title": "Apply",
+                                        "heading": "Apply",
+                                        "description": "",
+                                        "iframeUrls": ["https://jobs.smartrecruiters.com/Example/99"],
+                                        "formIframes": ["https://jobs.smartrecruiters.com/Example/99"],
+                                        "closed": false,
+                                        "captcha": false,
+                                        "signIn": false,
+                                        "errors": [],
+                                        "buttons": [],
+                                        "fields": []
+                                    })
+                                } else {
+                                    // Step 3: actual form; after First Name is filled, Email appears conditionally!
+                                    let first_filled = st.values.contains_key("f1");
+                                    let mut fields = vec![json!({
+                                        "id": "f1",
+                                        "widget": "text",
+                                        "label": "First Name",
+                                        "required": true,
+                                        "held": first_filled,
+                                        "autocomplete": "given-name"
+                                    })];
+                                    if first_filled {
+                                        fields.push(json!({
+                                            "id": "f2",
+                                            "widget": "email",
+                                            "label": "Email",
+                                            "required": true,
+                                            "held": st.values.contains_key("f2")
+                                        }));
+                                    }
+                                    json!({
+                                        "url": st.url,
+                                        "title": "SmartRecruiters Form",
+                                        "heading": "Application",
+                                        "description": "",
+                                        "iframeUrls": [],
+                                        "formIframes": [],
+                                        "closed": false,
+                                        "captcha": false,
+                                        "signIn": false,
+                                        "errors": [],
+                                        "buttons": [{ "id": "b2", "text": "Submit Application", "disabled": false }],
+                                        "fields": fields
+                                    })
+                                }
+                            } else if expr.contains("element.focus()") {
+                                for field_id in ["f1", "f2"] {
+                                    if expr.contains(&format!("\"{field_id}\"")) {
+                                        st.focused = Some(field_id.to_owned());
+                                    }
+                                }
+                                json!("focused")
+                            } else if expr.contains("?.value ?? ''") {
+                                let mut matched = json!("");
+                                for field_id in ["f1", "f2"] {
+                                    if expr.contains(&format!("\"{field_id}\"")) {
+                                        let val = st.values.get(field_id).cloned().unwrap_or_default();
+                                        matched = if expr.contains("===") {
+                                            json!(expr.contains(&format!("\"{val}\"")))
+                                        } else {
+                                            json!(val)
+                                        };
+                                        break;
+                                    }
+                                }
+                                matched
+                            } else {
+                                Value::Null
+                            };
+                            json!({ "result": { "value": result } })
+                        }
+                        _ => json!({}),
+                    }
+                }
+                _ => Value::Null,
+            };
+            send(&mut stream, json!({ "kind": "result", "id": id, "value": value }));
+            if emit_load {
+                send(
+                    &mut stream,
+                    json!({ "kind": "event", "tabId": 11, "method": "Page.loadEventFired", "params": {} }),
+                );
+            }
+        }
+    });
+
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    let decider = ScriptedDecider(Mutex::new(vec![ScreenAction::Click {
+        button_id: "b1".into(),
+        reason: "Open application link".into(),
+    }]));
+
+    let (system, report) = generic::fill_with(&page, &sample_answers(), &decider).await.unwrap();
+    assert_eq!(system, System::Generic);
+    assert_eq!(report.end, End::Page);
+    let final_state = state.lock().unwrap();
+    assert_eq!(
+        final_state.navigated_to,
+        [
+            "https://portal.example.com/embed-wrapper",
+            "https://jobs.smartrecruiters.com/Example/99",
+        ]
+    );
+    assert_eq!(final_state.values.get("f1").map(String::as_str), Some("Ada"));
+    assert_eq!(
+        final_state.values.get("f2").map(String::as_str),
+        Some("ada@example.com")
+    );
+}
+
+/// A form on one screen whose buttons and captcha box the test picks. Returns the report's end,
+/// the labels pressed, and what ended up in the First Name field.
+async fn run_one_form(button: &'static str, captcha: bool) -> (End, Vec<String>, Option<String>) {
+    #[derive(Default)]
+    struct State {
+        first_name: Option<String>,
+        pressed: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let browser = state.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut state = browser.lock().unwrap();
+        match command {
+            "Page.getFrameTree" => json!({
+                "frameTree": { "frame": { "id": "1", "url": "https://careers.example.com/jobs/7/apply" } }
+            }),
+            "Input.insertText" => {
+                state.first_name = params["text"].as_str().map(str::to_owned);
+                json!({})
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"] == "mouseReleased" {
+                    state.pressed.push(button.to_owned());
+                }
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                let shown = state.first_name.clone().unwrap_or_default();
+                let value = if expr.contains("window.__maverickElements = registry") {
+                    json!({
+                        "url": "https://careers.example.com/jobs/7/apply",
+                        "title": "Apply",
+                        "heading": "Your details",
+                        "captcha": captcha,
+                        "buttons": [{ "id": "b1", "text": button }],
+                        "fields": [{
+                            "id": "f1", "widget": "text", "label": "First Name", "required": true,
+                            "held": !shown.is_empty(), "autocomplete": "given-name"
+                        }]
+                    })
+                } else if expr.contains("element.focus()") {
+                    json!("focused")
+                } else if expr.contains("elementFromPoint") {
+                    json!({ "x": 50.0, "y": 100.0 })
+                } else if expr.contains("?.value ?? ''") {
+                    if expr.contains("===") {
+                        json!(expr.contains(&format!("\"{shown}\"")))
+                    } else {
+                        json!(shown)
+                    }
+                } else {
+                    Value::Null
+                };
+                json!({ "result": { "value": value } })
+            }
+            _ => json!({}),
+        }
+    })
+    .await;
+    let decider = ScriptedDecider(Mutex::new(vec![ScreenAction::Click {
+        button_id: "b1".into(),
+        reason: "Go on".into(),
+    }]));
+    let (_, report) = generic::fill_with(&page, &sample_answers(), &decider).await.unwrap();
+    let state = state.lock().unwrap();
+    (report.end, state.pressed.clone(), state.first_name.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_that_could_send_the_application_is_never_pressed() {
+    for button in [
+        "Finish",
+        "Confirm",
+        "Send my application",
+        "Apply for this position",
+        "Done",
+    ] {
+        let (end, pressed, first_name) = run_one_form(button, false).await;
+        assert_eq!(first_name.as_deref(), Some("Ada"), "{button} form was filled");
+        assert_eq!(pressed, Vec::<String>::new(), "{button} was pressed");
+        assert!(
+            matches!(&end, End::Stopped(why) if why.contains(button)),
+            "the report names {button}: {end:?}"
+        );
+    }
+    let (_, pressed, _) = run_one_form("Save & Next", false).await;
+    assert_eq!(pressed, ["Save & Next"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captcha_box_on_the_form_does_not_stop_the_fill() {
+    let (end, pressed, first_name) = run_one_form("Submit", true).await;
+    assert_eq!(first_name.as_deref(), Some("Ada"));
+    assert_eq!(end, End::Page);
+    assert_eq!(pressed, Vec::<String>::new());
+}

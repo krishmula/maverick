@@ -9,6 +9,7 @@ use crate::amazon;
 use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered};
 use crate::ashby;
 use crate::eightfold;
+use crate::generic;
 use crate::greenhouse;
 use crate::icims;
 use crate::jobs::Application;
@@ -31,11 +32,13 @@ pub enum System {
     Icims,
     Amazon,
     Eightfold,
+    /// Any other HTTP(S) application site filled with Maverick's general form filler.
+    Generic,
 }
 
 impl System {
-    /// The system that hosts the posting at `address`, if Maverick can fill it.
-    pub fn of(address: &str) -> Option<Self> {
+    /// A configured application system with tailored code for `address`, if one matches.
+    pub fn configured(address: &str) -> Option<Self> {
         ashby::is_posting(address)
             .then_some(Self::Ashby)
             .or_else(|| greenhouse::is_posting(address).then_some(Self::Greenhouse))
@@ -44,6 +47,11 @@ impl System {
             .or_else(|| icims::is_posting(address).then_some(Self::Icims))
             .or_else(|| amazon::is_posting(address).then_some(Self::Amazon))
             .or_else(|| eightfold::is_posting(address).then_some(Self::Eightfold))
+    }
+
+    /// The system that hosts the posting at `address`, if Maverick can fill it.
+    pub fn of(address: &str) -> Option<Self> {
+        Self::configured(address).or_else(|| generic::is_posting(address).then_some(Self::Generic))
     }
 
     /// The posting's address without anything a tracker or a campaign added to it.
@@ -56,6 +64,7 @@ impl System {
             Self::Icims => icims::posting_address(address),
             Self::Amazon => amazon::posting_address(address),
             Self::Eightfold => eightfold::posting_address(address),
+            Self::Generic => generic::posting_address(address),
         }
     }
 
@@ -69,6 +78,7 @@ impl System {
             Self::Icims => icims::form_address(address),
             Self::Amazon => amazon::form_address(address),
             Self::Eightfold => eightfold::form_address(address),
+            Self::Generic => generic::form_address(address),
         }
     }
 
@@ -93,7 +103,7 @@ impl System {
                 Some(data) => matches!(crate::description::get(&data).await, Ok((404, _))),
                 None => false,
             },
-            Self::Workday | Self::Amazon => false,
+            Self::Workday | Self::Amazon | Self::Generic => false,
         }
     }
 
@@ -107,6 +117,7 @@ impl System {
             Self::Icims => icims::SUBMITTED,
             Self::Amazon => amazon::SUBMITTED,
             Self::Eightfold => eightfold::SUBMITTED,
+            Self::Generic => generic::SUBMITTED,
         }
     }
 
@@ -119,7 +130,13 @@ impl System {
             Self::Icims => "iCIMS",
             Self::Amazon => "Amazon",
             Self::Eightfold => "Eightfold",
+            Self::Generic => "General",
         }
+    }
+
+    /// Whether Maverick may press Submit on this system once nothing is left for the user.
+    pub fn auto_submits(self) -> bool {
+        !matches!(self, Self::Generic)
     }
 
     /// A script that gives the button that submits the form on screen, or null when the page
@@ -138,7 +155,7 @@ impl System {
                     return button && button.getClientRects().length > 0 && !button.disabled ? button : null;
                 })()"#
             }
-            Self::Icims | Self::Amazon | Self::Eightfold => "null",
+            Self::Icims | Self::Amazon | Self::Eightfold | Self::Generic => "null",
             Self::Ashby | Self::Greenhouse => {
                 r#"(() => {
                     const found = [...document.querySelectorAll("button")].filter((button) =>
@@ -164,6 +181,12 @@ impl System {
     /// Call this only for a report that `Report::held_for_the_user` lets through. It never
     /// presses twice: a press that is not confirmed is left for the user to look at.
     pub async fn submit(self, page: &Page) -> Result<Sent, FillError> {
+        if self == Self::Generic {
+            return Ok(Sent::Unconfirmed(
+                "Maverick never presses Submit on an unconfigured site. Review the form and click Submit in the tab."
+                    .into(),
+            ));
+        }
         if matches!(self, Self::Icims | Self::Amazon | Self::Eightfold) {
             let name = self.name();
             return Ok(Sent::Unconfirmed(format!(
@@ -235,9 +258,8 @@ impl System {
         }))
     }
 
-    /// Fills the form in a tab that is on a posting of this system or on its form.
-    /// It never submits.
-    pub async fn fill(self, page: &Page, answers: &Answers) -> Result<Report, FillError> {
+    /// Fills a configured system directly, without delegating back to `generic`.
+    pub(crate) async fn fill_configured(self, page: &Page, answers: &Answers) -> Result<Report, FillError> {
         match self {
             Self::Ashby => ashby::fill(page, answers).await,
             Self::Greenhouse => greenhouse::fill(page, answers).await,
@@ -246,6 +268,23 @@ impl System {
             Self::Icims => icims::fill(page, answers).await,
             Self::Amazon => amazon::fill(page, answers).await,
             Self::Eightfold => eightfold::fill(page, answers).await,
+            Self::Generic => Err(FillError::UnexpectedForm("not a configured system".into())),
+        }
+    }
+
+    /// Fills the form in a tab that is on a posting of this system or on its form.
+    /// It never submits.
+    pub async fn fill(self, page: &Page, answers: &Answers) -> Result<Report, FillError> {
+        let (_, report) = self.fill_resolved(page, answers).await?;
+        Ok(report)
+    }
+
+    /// Like `fill`, and also reports which system actually ran when `System::Generic` detected
+    /// and handed off to a configured application system.
+    pub async fn fill_resolved(self, page: &Page, answers: &Answers) -> Result<(System, Report), FillError> {
+        match self {
+            Self::Generic => generic::fill_or_handoff(page, answers).await,
+            configured => Ok((configured, configured.fill_configured(page, answers).await?)),
         }
     }
 }
