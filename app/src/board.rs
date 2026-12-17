@@ -3381,8 +3381,14 @@ mod tests {
             .unwrap();
         assert_eq!(sent(), infra);
 
-        // A resume whose file is gone stops the application instead of sending another.
+        // A resume the user deleted is sent from Maverick's copy.
         std::fs::remove_file(&infra).unwrap();
+        let copy = sent();
+        assert_ne!(copy, infra);
+        assert_eq!(copy.file_name(), infra.file_name());
+
+        // A resume whose copy is gone too stops the application instead of sending another.
+        std::fs::remove_file(&copy).unwrap();
         let stopped = maverick_core::resumes::file_for(&database, READY_ASHBY, &general).unwrap_err();
         assert!(stopped.starts_with("The resume Infra is no longer at"), "{stopped}");
     }
