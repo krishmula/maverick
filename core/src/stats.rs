@@ -72,6 +72,25 @@ fn bounds(day: Date) -> (String, String) {
 }
 
 impl Store {
+    /// How many postings Maverick applied to on each of the `days` Pacific days that end with
+    /// `last`, oldest first.
+    pub fn applied_by_day(&self, last: Date, days: usize) -> Result<Vec<u32>, StoreError> {
+        let mut counts = Vec::with_capacity(days);
+        let mut day = last;
+        for _ in 0..days {
+            let (from, to) = bounds(day);
+            counts.push(self.db.query_row(
+                "SELECT COUNT(DISTINCT address) FROM activity
+                 WHERE kind = 'applied' AND julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)",
+                params![from, to],
+                |row| row.get(0),
+            )?);
+            day = day.yesterday().expect("a day before this one exists");
+        }
+        counts.reverse();
+        Ok(counts)
+    }
+
     /// The sources whose newest posting is older than they usually go, as of `now`, quietest first.
     pub fn quiet_sources(&self, now: Timestamp) -> Result<Vec<QuietSource>, StoreError> {
         let newest: Vec<(String, String)> = self
@@ -228,6 +247,28 @@ mod tests {
             }
         );
         assert_eq!(stats.jobs_found(), 3);
+    }
+
+    #[test]
+    fn applications_are_counted_for_each_pacific_day_oldest_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO activity (at, address, title, kind, what, detail) VALUES
+                     ('2026-11-28T19:00:00Z', 'https://jobs.example.com/1', 'Engineer', 'applied', 'applied', ''),
+                     ('2026-11-30T19:00:00Z', 'https://jobs.example.com/2', 'Engineer', 'applied', 'applied', ''),
+                     ('2026-11-30T19:05:00Z', 'https://jobs.example.com/2', 'Engineer', 'applied', 'applied', ''),
+                     ('2026-11-30T21:00:00Z', 'https://jobs.example.com/3', 'Engineer', 'applied', 'applied', ''),
+                     ('2026-11-30T22:00:00Z', 'https://jobs.example.com/4', 'Engineer', 'opened', 'opened', ''),
+                     ('2026-12-01T07:00:00Z', 'https://jobs.example.com/5', 'Engineer', 'applied', 'applied', ''),
+                     ('2026-12-01T09:00:00Z', 'https://jobs.example.com/6', 'Engineer', 'applied', 'applied', '');",
+            )
+            .unwrap();
+        // 07:00 UTC on Dec 1 is still Nov 30 in Pacific time. A posting applied to twice counts once.
+        assert_eq!(store.applied_by_day(date(2026, 11, 30), 4).unwrap(), [0, 1, 0, 3]);
+        assert_eq!(store.applied_by_day(date(2026, 12, 1), 1).unwrap(), [1]);
     }
 
     #[test]
