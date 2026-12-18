@@ -284,6 +284,11 @@ pub async fn fill_with(
                     ));
                 }
                 Screen::Gone => return Err(FillError::Closed),
+                Screen::Down => {
+                    return Err(FillError::Busy(
+                        "iCIMS is not answering for this site right now. Try this posting again later.".into(),
+                    ));
+                }
                 Screen::Applied => {
                     break 'screens stopped("iCIMS says that your application to this job is already in");
                 }
@@ -382,6 +387,8 @@ enum Screen {
     /// The posting is closed: iCIMS says the job is not found, or it sent the browser to the
     /// company's own site.
     Gone,
+    /// The site answers with an error of its own, such as "504 Gateway Timeout".
+    Down,
     /// The posting's page, which says that the user's application is in.
     Applied,
     Other {
@@ -398,12 +405,15 @@ const SCREEN: &str = r##"(() => {
         if (document.querySelector('input[type="password"]')) return { screen: "password" };
         return { screen: "auth", says: text(document.querySelector("h1, h2, main") ?? document.body).slice(0, 200) };
     }
+    // A page that did not load, as Chrome's own error page, is not the company's site.
+    if (!/^https?:$/.test(location.protocol)) return { screen: "loading" };
     if (!location.host.endsWith(".icims.com")) return { screen: "gone" };
     const frame = document.getElementById("icims_content_iframe");
     const doc = frame?.contentDocument ?? document;
     if (!doc.body || doc.readyState === "loading") return { screen: "loading" };
     const body = text(doc.body);
     if (/unable to authenticate request/i.test(body)) return { screen: "stale" };
+    if (/^50\d\b|the request could not be satisfied/i.test(body)) return { screen: "down" };
     if (/requested job could not be found|either does not exist or is no longer open/i.test(body)) return { screen: "gone" };
     if (/verify your email account with us by clicking on the link/i.test(body)) return { screen: "verify" };
     const current = text(doc.querySelector(".iCIMS_Steps_Current .iCIMS_Steps_Content, .iCIMS_Steps_Current"));
@@ -467,6 +477,7 @@ fn screen_in(seen: &Value) -> Screen {
             name: text("name"),
         },
         Some("gone") => Screen::Gone,
+        Some("down") => Screen::Down,
         Some("applied") => Screen::Applied,
         Some("other") => Screen::Other { says: text("says") },
         _ => Screen::Loading,
@@ -1948,6 +1959,7 @@ mod tests {
         );
         assert_eq!(screen_in(&serde_json::json!({ "screen": "passkey" })), Screen::Passkey);
         assert_eq!(screen_in(&serde_json::json!({ "screen": "applied" })), Screen::Applied);
+        assert_eq!(screen_in(&serde_json::json!({ "screen": "down" })), Screen::Down);
         assert_eq!(screen_in(&serde_json::json!({})), Screen::Loading);
     }
 
