@@ -138,7 +138,14 @@ impl System {
                     return button && button.getClientRects().length > 0 && !button.disabled ? button : null;
                 })()"#
             }
-            Self::Icims | Self::Amazon | Self::Eightfold => "null",
+            Self::Eightfold => {
+                r#"(() => {
+                    const found = [...document.querySelectorAll('button[data-test-id="submitApplicationButton"]')]
+                        .filter((button) => button.getClientRects().length > 0 && !button.disabled);
+                    return found.length === 1 ? found[0] : null;
+                })()"#
+            }
+            Self::Icims | Self::Amazon => "null",
             Self::Ashby | Self::Greenhouse => {
                 r#"(() => {
                     const found = [...document.querySelectorAll("button")].filter((button) =>
@@ -164,7 +171,7 @@ impl System {
     /// Call this only for a report that `Report::held_for_the_user` lets through. It never
     /// presses twice: a press that is not confirmed is left for the user to look at.
     pub async fn submit(self, page: &Page) -> Result<Sent, FillError> {
-        if matches!(self, Self::Icims | Self::Amazon | Self::Eightfold) {
+        if matches!(self, Self::Icims | Self::Amazon) {
             let name = self.name();
             return Ok(Sent::Unconfirmed(format!(
                 "Maverick filled the {name} application up to its last step. It leaves the submit on {name} to you \
@@ -185,6 +192,8 @@ impl System {
         let look = format!(
             r#"(() => {{
                 if (document.querySelector({confirmation}) || location.pathname.includes("/jobTasks/completed/")) return "confirmed";
+                const refused = {eightfold} ? {refused} : [];
+                if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
                 const text = document.body?.innerText ?? "";
                 if (/(security|verification) code/i.test(text)) return "code";
                 const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
@@ -195,6 +204,8 @@ impl System {
                 return asked ? "challenge" : "waiting";
             }})()"#,
             confirmation = quoted(self.submitted()),
+            eightfold = self == Self::Eightfold,
+            refused = eightfold::REFUSED,
         );
         let name = self.name();
         let deadline = Instant::now() + CONFIRM_WAIT;
@@ -206,6 +217,12 @@ impl System {
                 Err(error) if error.ends_the_work() => return Err(during("waiting for the confirmation")(error)),
                 // The page is between two documents right after a submission.
                 Err(_) => continue,
+            }
+            if let Some(errors) = last.strip_prefix("refused: ") {
+                return Ok(Sent::Unconfirmed(format!(
+                    "Maverick pressed Submit, and {name} did not take the form: {errors} Fix it in the tab, then \
+                     submit it yourself."
+                )));
             }
             match last.as_str() {
                 "confirmed" => return Ok(Sent::Confirmed),
