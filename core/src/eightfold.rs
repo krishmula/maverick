@@ -1,4 +1,5 @@
-//! Fills an application on an Eightfold career site and stops before Submit. It never submits.
+//! Fills an application on an Eightfold career site. The fill presses no button that sends the
+//! application: `System::submit` presses "Submit application" afterwards.
 //!
 //! Eightfold hosts career sites at `<company>.eightfold.ai`, and some companies, such as
 //! Microsoft, under a name of their own. A posting is `/careers/job/<pid>`, and its application
@@ -13,10 +14,10 @@
 //! Most sites take applications without an account. Microsoft's does not, and its sign-in goes
 //! through Microsoft, LinkedIn, Google or Facebook, which Maverick leaves to the user.
 //!
-//! Verified on live forms without an account, without submitting: the resume upload and its
-//! privacy agreement, text fields, the phone as a number box, a date, yes or no questions and
-//! drop-down lists. Tick boxes, signed-in forms and what Eightfold shows after a submission
-//! are not verified.
+//! Verified on live forms without an account: the resume upload and its privacy agreement, text
+//! fields, the phone as a number box, a date, yes or no questions, drop-down lists, tick boxes,
+//! and one submitted application with what Eightfold shows after it. Signed-in forms and the
+//! message for a form that Eightfold's own check refused are not verified.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -32,9 +33,13 @@ use crate::apply::{
 };
 use crate::page::{Key, Locator, Page, PageError};
 
-/// What Eightfold shows once an application went through. Not seen on a live site yet.
-pub const SUBMITTED: &str =
-    r#"[data-test-id*="application-success" i], [class*="applicationSuccess"], [class*="application-success"]"#;
+/// What Eightfold shows once an application went through: the thanks over its success page at
+/// `/careers/apply/success`, and the picture on that page.
+pub const SUBMITTED: &str = r#"#form-submission-success-message, [data-test-id="success-page-svg"], [data-test-id="multistage-success-page-svg"]"#;
+
+/// Script for the messages Eightfold writes under the fields its own check refused, after a
+/// press on Submit.
+pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
 
 /// How long the application gets to show its form, or a sign-in, after it opens.
 const SCREEN_WAIT: Duration = Duration::from_secs(30);
@@ -48,9 +53,6 @@ const MOST_ROUNDS: usize = 5;
 const PARSE_WAIT: Duration = Duration::from_secs(15);
 /// How often in a row the form's fields must look the same before the resume counts as read.
 const STEADY_LOOKS: u32 = 5;
-
-const UNVERIFIED: &str = "Check every answer before you submit: Maverick's Eightfold filling is verified on one live \
-                          form only.";
 
 /// True for an address on an Eightfold career site that names a posting.
 pub fn is_posting(address: &str) -> bool {
@@ -223,12 +225,11 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         }
     }
     whole.outcomes = taken.into_iter().map(|(_, outcome)| outcome).collect();
-    let mut notes = eightfold
+    let notes = eightfold
         .notes
         .into_inner()
         .expect("no code panics while holding this lock");
-    notes.push(UNVERIFIED.to_owned());
-    whole.note = Some(notes.join(" "));
+    whole.note = (!notes.is_empty()).then(|| notes.join(" "));
     Ok(whole)
 }
 
@@ -456,8 +457,10 @@ const READ: &str = r#"(() => {
         } else if (control?.tagName === "INPUT") {
             // A box that takes only digits, as a number box does, gets the number without its code.
             const digits = control.type === "number" || control.type === "tel";
-            const kind = type === "phone" || /phone/i.test(path) && (label.tagName === "LEGEND" || digits) ? "phone"
-                : type === "date" ? "date" : "text";
+            // So does a plain box named for the number, which sits beside a list of country codes.
+            const named = /^((mobile|cell|home|work|primary|contact|daytime) )?(tele)?phone( (number|no\.?))?$/i.test(title);
+            const kind = type === "phone" || named || /phone/i.test(path) && (label.tagName === "LEGEND" || digits)
+                ? "phone" : type === "date" ? "date" : "text";
             out.push({ ...base, control: kind, held: control.value.trim() !== "" });
         } else {
             out.push({ ...base, control: type || control?.tagName?.toLowerCase() || "unknown", held: false });
@@ -468,6 +471,8 @@ const READ: &str = r#"(() => {
 
 fn fields(seen: &[Seen]) -> Vec<Field> {
     seen.iter()
+        // The user has a phone number without an extension, and the phone number would fill it.
+        .filter(|seen| seen.required || !asks_for_extension(&seen.title))
         .map(|seen| {
             let (kind, role) = question_of(seen);
             Field {
@@ -482,6 +487,12 @@ fn fields(seen: &[Seen]) -> Vec<Field> {
             }
         })
         .collect()
+}
+
+/// True for a box that takes a phone number's extension, such as "Phone Extension".
+fn asks_for_extension(title: &str) -> bool {
+    let title = title.to_lowercase();
+    title.contains("phone") && title.contains("extension")
 }
 
 fn question_of(seen: &Seen) -> (Kind, Option<Role>) {
@@ -975,6 +986,23 @@ mod tests {
         assert_eq!(question_of(&kind).1, Some(Role::PhoneKind));
         let number = seen("Contact_Information_phone", "phone", "phone", "Phone", &[]);
         assert_eq!(question_of(&number), (Kind::Phone, None));
+    }
+
+    #[test]
+    fn an_optional_box_for_a_phone_extension_is_left_out() {
+        let optional = |path: &str, title: &str| Seen {
+            required: false,
+            ..seen(path, "", "phone", title, &[])
+        };
+        let asked = fields(&[
+            optional("Contact_Information_phone", "Phone Number"),
+            optional("Contact_Information_ext", "Phone Extension"),
+        ]);
+        let paths: Vec<_> = asked.iter().map(|field| field.path.as_str()).collect();
+        assert_eq!(paths, ["Contact_Information_phone"]);
+        // A required one stays, so that the form's own check does not surprise the user.
+        let required = seen("Contact_Information_ext", "", "phone", "Phone Extension", &[]);
+        assert_eq!(fields(&[required]).len(), 1);
     }
 
     #[test]
