@@ -18,6 +18,9 @@
 //!   Sign In or Create Account: the markup of the sign-in form, the create-account form and the
 //!   chooser, moving between them, typing into them and reading the text back, ticking the
 //!   consent box, and which element a click on a submit button lands on.
+//! - Checked against live applications of three employers, right after a sign-in or a new
+//!   account, in December 2026: a list that Workday draws anew while it is open, and the keyboard
+//!   focus put back in it. See `keys_reach`.
 //! - NOT checked against a live site: creating an account, what the wall shows after a refused
 //!   press, the pages "Voluntary Disclosures" and "Self Identify", the last page, a search list
 //!   whose options open lists of their own, groups of check boxes, and `SUBMITTED`. These rest
@@ -1057,8 +1060,8 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                 filled_some && matches!(outcome.result, FieldResult::Left(Unanswered::NoSuchOption(_)))
             };
             // An answer that could not be entered gets another try after the rest of the page is
-            // in. On live forms the Country list would not move on a first visit to an employer,
-            // and a second fill of the same page entered it.
+            // in. On live forms a second fill of the same page entered an answer the first one
+            // could not.
             let failed = |outcome: &Outcome| look <= FAILED_RETRIES && matches!(outcome.result, FieldResult::Failed(_));
             let again = |name: &String, outcome: &Outcome| lost(name, outcome) || stale(outcome) || failed(outcome);
             if look < MOST_LOOKS {
@@ -1084,6 +1087,10 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             _ => false,
         };
         let failed = entered.iter().filter(|(_, outcome)| stops(outcome)).count();
+        let country = entered.iter().find_map(|(name, outcome)| match &outcome.result {
+            FieldResult::Filled { shown, .. } if name == COUNTRY => Some(shown.clone()),
+            _ => None,
+        });
         // A second pass over a page reports only what it changed: the first pass named the rest.
         let again = refilled.as_ref() == Some(&at.step);
         whole.outcomes.extend(
@@ -1096,6 +1103,12 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             break End::Stopped(format!(
                 "Maverick stopped on \"{}\": it could not enter {failed} of its answers there. \
                  Fix them in the tab, then click Fill form again.",
+                at.step
+            ));
+        }
+        if let Some(wrong) = wrong_country(page, country.as_deref(), &answers.phone).await? {
+            break End::Stopped(format!(
+                "Maverick stopped on \"{}\": {wrong} Fix this in the tab, then click Fill form again.",
                 at.step
             ));
         }
@@ -1579,6 +1592,9 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
     Ok(fields.collect())
 }
 
+/// Workday's own id of the Country list on "My Information".
+const COUNTRY: &str = "country--country";
+
 /// What a field is for, where Workday's own id for the field says it.
 fn role_of(id: &str) -> Option<Role> {
     Some(match id {
@@ -1592,7 +1608,7 @@ fn role_of(id: &str) -> Option<Role> {
         "address--city" => Role::City,
         "address--countryRegion" => Role::Region,
         "address--postalCode" => Role::PostalCode,
-        "country--country" => Role::Country,
+        COUNTRY => Role::Country,
         "phoneNumber--phoneType" => Role::PhoneKind,
         "phoneNumber--countryPhoneCode" => Role::PhoneCode,
         "skills--skills" => Role::Skills,
@@ -1612,6 +1628,7 @@ fn titled_role(title: &str) -> Option<Role> {
         "address line 1" | "address" | "street address" | "home address" => Role::Street,
         "city" | "city/town" => Role::City,
         "postal code" | "zip code" | "zip" | "zip/postal code" | "zip / postal code" => Role::PostalCode,
+        "country" | "country/territory" | "country / territory" => Role::Country,
         _ => return None,
     })
 }
@@ -2156,16 +2173,46 @@ const ROWS_AWAY: &str = r#"((button, wanted) => {
     return active < 0 ? "no active row" : target - active;
 })"#;
 
+/// Whether the keyboard focus is in the list a button opens. With `take`, the list is given the
+/// focus first.
+const KEYS_REACH: &str = r#"((button, take) => {
+    const list = document.getElementById(button?.getAttribute("aria-controls") ?? "");
+    if (take) list?.focus();
+    return list !== null && list.contains(document.activeElement);
+})"#;
+
+/// Makes the keys reach a button's open list, and says whether they do.
+///
+/// Workday can draw an open list anew, and the new list does not have the keyboard focus: every
+/// key then goes to the page, and the list stays open on the row it was on. On live forms this
+/// happened to each list opened in the first seconds after a sign-in, and to the Country list
+/// most, because its walk is the longest.
+async fn keys_reach(page: &Page, button: &Locator) -> Result<bool, Problem> {
+    let reach = |take: bool| format!("{KEYS_REACH}({}, {take})", button.as_script());
+    if page.evaluate(&reach(false)).await? == true || page.evaluate(&reach(true)).await? == true {
+        return Ok(true);
+    }
+    // A list that does not take the focus is closed and opened again.
+    if page.evaluate(&expanded(button)).await? == true {
+        page.click(button).await?;
+        settles(page, &format!("!({})", expanded(button))).await?;
+    }
+    open(page, button).await?;
+    Ok(settles(page, &reach(true)).await?)
+}
+
 /// Picks an option of an open list with the arrow keys and Enter.
 ///
 /// A click is not used: on a live page a long list moved its rows between the look and the click,
 /// and the click picked another row. The keys go by the row the list itself calls active.
 async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Problem> {
     let away = format!("{ROWS_AWAY}({}, {})", button.as_script(), quoted(option));
+    let lost = format!("!{KEYS_REACH}({}, false)", button.as_script());
     settles(page, &format!("{away} !== null")).await?;
     // Workday can drop a key press while it draws the list, so the keys go in rounds, each
     // counted from the row the list calls active after the last round.
     for _ in 0..CHOOSE_ROUNDS {
+        keys_reach(page, button).await?;
         let rows = match page.evaluate(&away).await? {
             // A list with no answer yet names no active row until a key goes down. On a live
             // form the Country list opened that way.
@@ -2187,15 +2234,58 @@ async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Probl
         for _ in 0..rows.unsigned_abs() {
             page.press(key).await?;
         }
-        settles(page, &format!("{away} === 0")).await?;
+        // A list that lost the focus will not move, so the round ends without the wait.
+        settles(page, &format!("{away} === 0 || {lost}")).await?;
     }
-    if page.evaluate(&away).await?.as_i64() == Some(0) {
+    if keys_reach(page, button).await? && page.evaluate(&away).await?.as_i64() == Some(0) {
         page.press(Key::Enter).await?;
         return Ok(());
     }
     // Escape closes the list and leaves the field as it was.
     page.press(Key::Escape).await?;
     Err(Problem::Mismatch("the list did not move to the option"))
+}
+
+/// Why a page must not go on: it shows another country than the one Maverick entered, or
+/// another country code than the phone number's own.
+///
+/// Workday starts a new application on the country it guesses from where the user is, and puts
+/// that country's code beside the phone number. Both are read from the page once more before
+/// the page is left, so no form goes on with the guess.
+async fn wrong_country(page: &Page, entered: Option<&str>, phone: &str) -> Result<Option<String>, FillError> {
+    let reading = || during("reading the country the page shows");
+    let button = dropdown(COUNTRY);
+    let listed = page
+        .evaluate(&format!("!!({})", button.as_script()))
+        .await
+        .map_err(reading())?;
+    let shown = match listed == true {
+        true => Some(text_of(page, &button).await.map_err(reading())?),
+        false => None,
+    };
+    let code = country_code_for(page, phone).await.map_err(reading())?;
+    Ok(not_the_users(entered, shown.as_deref(), phone, code.as_deref()))
+}
+
+/// What is wrong with the country or the country code a page shows, in words for the user.
+/// `entered` is the option Maverick picked for Country, and `shown` is what the list shows now.
+fn not_the_users(entered: Option<&str>, shown: Option<&str>, phone: &str, code: Option<&str>) -> Option<String> {
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let (Some(entered), Some(shown)) = (entered, shown)
+        && plain(entered) != plain(shown)
+    {
+        return Some(format!(
+            "Country shows {:?}, and your answer is {:?}.",
+            plain(shown),
+            plain(entered)
+        ));
+    }
+    match (code, phone.trim().strip_prefix('+')) {
+        (Some(code), Some(international)) if !international.starts_with(code) => Some(format!(
+            "the country code beside the phone number shows +{code}, and your phone number has another."
+        )),
+        _ => None,
+    }
 }
 
 /// The phone number as Workday wants it typed: without the country code, which has its own field.
@@ -2669,6 +2759,40 @@ mod tests {
             disclosed,
             [(Kind::Choice { options: vec![] }, None), (Kind::Text, Some(Role::Name))]
         );
+    }
+
+    #[test]
+    fn a_page_that_shows_another_country_or_country_code_does_not_go_on() {
+        let (usa, phone) = ("United States of America", "+1 415 555 0100");
+        // The list held the user's country from the start, or took the pick: the page goes on.
+        assert_eq!(not_the_users(Some(usa), Some(usa), phone, Some("1")), None);
+        assert_eq!(
+            not_the_users(Some(usa), Some("United\u{a0}States of America"), phone, Some("1")),
+            None
+        );
+        // The list still shows the country Workday guessed.
+        assert_eq!(
+            not_the_users(Some(usa), Some("India"), phone, Some("1")).as_deref(),
+            Some("Country shows \"India\", and your answer is \"United States of America\".")
+        );
+        // The country is right and the code beside the phone number is still the guessed one.
+        assert_eq!(
+            not_the_users(Some(usa), Some(usa), phone, Some("91")).as_deref(),
+            Some("the country code beside the phone number shows +91, and your phone number has another.")
+        );
+        // A page with a phone number and no Country list is checked for the code alone.
+        assert!(not_the_users(None, None, phone, Some("91")).is_some());
+        assert_eq!(not_the_users(None, None, phone, Some("1")), None);
+        // A page that shows neither, and a phone number stored without a code, say nothing.
+        assert_eq!(not_the_users(None, None, phone, None), None);
+        assert_eq!(not_the_users(None, None, "415 555 0100", Some("91")), None);
+    }
+
+    #[test]
+    fn a_question_titled_country_takes_the_users_country() {
+        assert_eq!(titled_role("Country"), Some(Role::Country));
+        assert_eq!(titled_role("Country / Territory*"), Some(Role::Country));
+        assert_eq!(titled_role("Which country would you like to work in?"), None);
     }
 
     #[test]
