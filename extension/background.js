@@ -151,6 +151,24 @@ function tabsChanged() {
   }, TABS_DEBOUNCE_MS);
 }
 
+// Chrome refuses every change to its tabs while the user drags one, with "Tabs cannot be edited
+// right now (user may be dragging a tab)". A drag ends within moments, so the change waits for it.
+// The app waits 5 seconds for an answer, so the wait here stays under that.
+const DRAG_RETRY_MS = 250;
+const DRAG_TRIES = 16;
+
+async function onceNoTabIsDragged(change) {
+  for (let tried = 1; ; tried += 1) {
+    try {
+      return await change();
+    } catch (error) {
+      const dragging = /cannot be edited right now|dragging a tab/i.test(error instanceof Error ? error.message : String(error));
+      if (!dragging || tried >= DRAG_TRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, DRAG_RETRY_MS));
+    }
+  }
+}
+
 async function groupApplicationTab({ id: tabIds, windowId }) {
   // Session storage survives the extension going idle without reusing IDs after Chrome restarts.
   const key = `applicationGroup:${windowId}`;
@@ -172,14 +190,14 @@ async function run(request) {
     case "ping":
       return null;
     case "tabs.activate": {
-      const tab = await chrome.tabs.update(request.tabId, { active: true });
+      const tab = await onceNoTabIsDragged(() => chrome.tabs.update(request.tabId, { active: true }));
       // The user may have moved the tab to another window since the app saw it.
       await chrome.windows.update(tab.windowId, { focused: true });
       return null;
     }
     case "tabs.create":
     case "tabs.createApplication": {
-      const tab = await chrome.tabs.create({ url: request.url, active: request.active });
+      const tab = await onceNoTabIsDragged(() => chrome.tabs.create({ url: request.url, active: request.active }));
       if (request.method === "tabs.createApplication") {
         // The form can still be filled if Chrome cannot group the tab, e.g. during a tab drag.
         grouping = grouping.then(() => groupApplicationTab(tab)).catch((error) => {
