@@ -155,7 +155,14 @@ impl System {
                     return button && button.getClientRects().length > 0 && !button.disabled ? button : null;
                 })()"#
             }
-            Self::Icims | Self::Amazon | Self::Eightfold | Self::Generic => "null",
+            Self::Eightfold => {
+                r#"(() => {
+                    const found = [...document.querySelectorAll('button[data-test-id="submitApplicationButton"]')]
+                        .filter((button) => button.getClientRects().length > 0 && !button.disabled);
+                    return found.length === 1 ? found[0] : null;
+                })()"#
+            }
+            Self::Icims | Self::Amazon | Self::Generic => "null",
             Self::Ashby | Self::Greenhouse => {
                 r#"(() => {
                     const found = [...document.querySelectorAll("button")].filter((button) =>
@@ -187,7 +194,7 @@ impl System {
                     .into(),
             ));
         }
-        if matches!(self, Self::Icims | Self::Amazon | Self::Eightfold) {
+        if matches!(self, Self::Icims | Self::Amazon) {
             let name = self.name();
             return Ok(Sent::Unconfirmed(format!(
                 "Maverick filled the {name} application up to its last step. It leaves the submit on {name} to you \
@@ -208,6 +215,8 @@ impl System {
         let look = format!(
             r#"(() => {{
                 if (document.querySelector({confirmation}) || location.pathname.includes("/jobTasks/completed/")) return "confirmed";
+                const refused = {eightfold} ? {refused} : [];
+                if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
                 const text = document.body?.innerText ?? "";
                 if (/(security|verification) code/i.test(text)) return "code";
                 const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
@@ -218,6 +227,8 @@ impl System {
                 return asked ? "challenge" : "waiting";
             }})()"#,
             confirmation = quoted(self.submitted()),
+            eightfold = self == Self::Eightfold,
+            refused = eightfold::REFUSED,
         );
         let name = self.name();
         let deadline = Instant::now() + CONFIRM_WAIT;
@@ -229,6 +240,12 @@ impl System {
                 Err(error) if error.ends_the_work() => return Err(during("waiting for the confirmation")(error)),
                 // The page is between two documents right after a submission.
                 Err(_) => continue,
+            }
+            if let Some(errors) = last.strip_prefix("refused: ") {
+                return Ok(Sent::Unconfirmed(format!(
+                    "Maverick pressed Submit, and {name} did not take the form: {errors} Fix it in the tab, then \
+                     submit it yourself."
+                )));
             }
             match last.as_str() {
                 "confirmed" => return Ok(Sent::Confirmed),
@@ -313,6 +330,9 @@ pub enum FillError {
         system: &'static str,
         service: &'static str,
     },
+    /// The site turned the request away for now, as a limit on requests does. The text says what
+    /// the user does next.
+    Busy(String),
     /// Maverick tried to get past a system's sign-in and stopped. The text says what happened
     /// and what the user does next.
     SignIn(String),
@@ -339,7 +359,7 @@ impl fmt::Display for FillError {
                  in Terminal and type the password at the prompt. Then click Fill form again. \
                  Or sign in to {system} in that tab yourself."
             ),
-            Self::SignIn(what_happened) => f.write_str(what_happened),
+            Self::Busy(what_happened) | Self::SignIn(what_happened) => f.write_str(what_happened),
             Self::Page(error) => write!(f, "{error}"),
             Self::Interrupted { during, error } => write!(f, "{error} This happened while {during}."),
         }

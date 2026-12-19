@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use maverick_core::jobs::{Posting, Stage};
 
+use crate::motion::{self, current, ease};
 use crate::ui::{MONO, Palette, Signal};
 use maverick_core::platform::address_of;
 
@@ -69,9 +70,35 @@ pub struct Mark {
     pub title: String,
 }
 
+/// How long an applied cell keeps its marks.
+const LANDING_SHOWS: f32 = 4.0;
+/// How long the ring around an applied cell takes to widen and fade, and how far it gets.
+const RIPPLE: f32 = 0.9;
+const RIPPLE_REACH: f32 = 80.0;
+/// How long new cells stay bright after they come in.
+const ARRIVAL_SHOWS: f32 = 3.0;
+
+/// How much brighter a cell `distance` from an applied cell is, `age` seconds after it applied.
+fn ripple(distance: f32, age: f32) -> f32 {
+    let spread = age / RIPPLE;
+    if !(0.0..1.0).contains(&spread) {
+        return 0.0;
+    }
+    (1.0 - (distance - spread * RIPPLE_REACH).abs() / 10.0).max(0.0) * (1.0 - spread)
+}
+
+/// How far the `order`th new cell has dropped, from 0 (above the band) to 1 (in its place).
+fn fall(order: usize, age: f32) -> f32 {
+    ease((age - order.min(40) as f32 * 0.05) / 0.5)
+}
+
 pub struct Band {
     cells: Rc<Vec<Cell>>,
     started: Instant,
+    /// The cells that turned applied in this run, and when.
+    landings: Vec<(usize, Instant)>,
+    /// How many cells at the newest end came in last, and when.
+    arrival: Option<(usize, Instant)>,
 }
 
 impl Band {
@@ -79,11 +106,20 @@ impl Band {
         Self {
             cells: Rc::new(cells),
             started: Instant::now(),
+            landings: Vec::new(),
+            arrival: None,
         }
     }
 
     /// Shows `cells` in place of the current ones, without restarting the drift.
+    /// Postings found since the last time drop in at the newest end.
     pub fn replace(&mut self, cells: Vec<Cell>) {
+        let new = cells.len().saturating_sub(self.cells.len());
+        if new > 0 && !self.cells.is_empty() {
+            self.arrival = Some((new, Instant::now()));
+        }
+        self.landings
+            .retain(|(ix, at)| *ix < cells.len() && at.elapsed().as_secs_f32() < LANDING_SHOWS);
         self.cells = Rc::new(cells);
     }
 
@@ -100,6 +136,7 @@ impl Band {
             kind: Kind::Applied,
             address: None,
         };
+        self.landings.push((ix, Instant::now()));
     }
 
     /// The band as it looks now. `target` is the selected job and `tracked` are the next best.
@@ -109,6 +146,16 @@ impl Band {
             target,
             tracked,
             time: self.started.elapsed().as_secs_f32(),
+            landings: self
+                .landings
+                .iter()
+                .map(|(ix, at)| (*ix, at.elapsed().as_secs_f32()))
+                .filter(|(_, age)| *age < LANDING_SHOWS)
+                .collect(),
+            arrival: self
+                .arrival
+                .map(|(new, at)| (new, at.elapsed().as_secs_f32()))
+                .filter(|(_, age)| *age < ARRIVAL_SHOWS),
             palette: Palette::of(cx),
         };
         canvas(
@@ -189,15 +236,6 @@ fn scatter(column: usize, row: usize) -> u32 {
     mixed ^ (mixed >> 13)
 }
 
-/// How strong the current is at a cell, from 0 to 1. Most of the band is still water.
-fn current(column: f32, row: f32, time: f32) -> f32 {
-    let wave = 0.5
-        + 0.25 * (column * 0.11 + time * 0.35 + 1.3 * (row * 0.19 - time * 0.22).sin()).sin()
-        + 0.25 * (row * 0.27 - time * 0.3 + 1.7 * (column * 0.06 + time * 0.18).sin()).sin();
-    let rise = ((wave - 0.52) / (0.9 - 0.52)).clamp(0.0, 1.0);
-    rise * rise * (3.0 - 2.0 * rise)
-}
-
 /// The signal a cell is drawn in, or `None` for ink, and how opaque. `None` overall leaves the cell dark.
 fn shade(kind: Kind, current: f32, slot: usize, time: f32) -> Option<(Option<Signal>, f32)> {
     const STILL: f32 = 0.04;
@@ -219,6 +257,10 @@ struct Scene {
     target: Option<Mark>,
     tracked: Vec<Mark>,
     time: f32,
+    /// The cells that turned applied a moment ago, and how many seconds ago.
+    landings: Vec<(usize, f32)>,
+    /// How many of the newest cells just came in, and how many seconds ago.
+    arrival: Option<(usize, f32)>,
     palette: Palette,
 }
 
@@ -237,15 +279,43 @@ impl Scene {
 
         let slots = grid.spread(shown.len());
 
-        for (held, &slot) in shown.iter().zip(&slots) {
-            let (x, y) = grid.corner(slot);
+        // The first cell shown is this far into the cells.
+        let first = self.cells.len() - shown.len();
+        let middle = (grid.pitch - 1.0) / 2.0;
+        let landed: Vec<((f32, f32), f32)> = self
+            .landings
+            .iter()
+            .filter_map(|(ix, age)| {
+                let (x, y) = grid.corner(*slots.get(ix.checked_sub(first)?)?);
+                Some(((x + middle, y + middle), *age))
+            })
+            .collect();
+        let new_from = self
+            .arrival
+            .map(|(new, age)| (self.cells.len().saturating_sub(new), age));
+
+        for (ix, (held, &slot)) in shown.iter().zip(&slots).enumerate() {
+            let (x, mut y) = grid.corner(slot);
             let flow = current(x / grid.pitch, y / grid.pitch, self.time);
-            if let Some((signal, opacity)) = shade(held.kind, flow, slot, self.time) {
+            let mut lift: f32 = landed
+                .iter()
+                .map(|((landed_x, landed_y), age)| ripple((x + middle - landed_x).hypot(y + middle - landed_y), *age))
+                .sum();
+            if let Some((from, age)) = new_from
+                && first + ix >= from
+            {
+                let fallen = fall(first + ix - from, age);
+                y -= (1.0 - fallen) * height;
+                if y < 0.0 {
+                    continue;
+                }
+                lift += 1.0 - ease(age / ARRIVAL_SHOWS);
+            }
+            let (signal, opacity) = shade(held.kind, flow, slot, self.time).unwrap_or((None, 0.0));
+            let opacity = (opacity + lift * 0.7).clamp(0.0, 1.0);
+            if opacity > 0.0 {
                 let color = signal.map_or(self.palette.ink, |signal| self.palette.signal(signal));
-                window.paint_quad(fill(
-                    Bounds::new(at(x, y), size(cell, cell)),
-                    color.opacity(opacity.clamp(0.0, 1.0)),
-                ));
+                window.paint_quad(fill(Bounds::new(at(x, y), size(cell, cell)), color.opacity(opacity)));
             }
         }
 
@@ -300,20 +370,7 @@ impl Scene {
         if let Some((mark, (x, y))) = target {
             window.paint_quad(fill(Bounds::new(at(x - half, y - half), size(cell, cell)), yours));
             let reach = half + 7.0;
-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let (corner_x, corner_y) = (x + dx * reach, y + dy * reach);
-                let arm = 5.0;
-                let across = Bounds::new(
-                    at(corner_x.min(corner_x - dx * arm), corner_y - 0.5),
-                    size(px(arm), px(1.0)),
-                );
-                let down = Bounds::new(
-                    at(corner_x - 0.5, corner_y.min(corner_y - dy * arm)),
-                    size(px(1.0), px(arm)),
-                );
-                window.paint_quad(fill(across, self.palette.ink));
-                window.paint_quad(fill(down, self.palette.ink));
-            }
+            motion::corners(origin, (x, y), (reach, reach), 5.0, self.palette.ink, window);
             let named = match mark.score {
                 Some(score) => format!("TARGET {score}"),
                 None => "TARGET".to_owned(),
@@ -342,8 +399,37 @@ impl Scene {
             );
         }
 
+        // The marks close in on a cell that just turned applied, and a label says what happened.
+        let done = self.palette.signal(Signal::Done);
+        for ((x, y), age) in &landed {
+            let reach = half + 5.0 + (1.0 - ease(age / 0.45)) * 16.0;
+            motion::corners(origin, (*x, *y), (reach, reach), 4.0, self.palette.ink, window);
+            self.label(
+                "APPLIED",
+                (x + half + 12.0, y - 8.0),
+                width,
+                Plate::Boxed(done),
+                done,
+                origin,
+                window,
+                cx,
+            );
+        }
+
         let open = self.cells.iter().filter(|held| held.kind == Kind::Open).count();
         let applied = self.cells.iter().filter(|held| held.kind == Kind::Applied).count();
+        if let Some((new, _)) = self.arrival {
+            self.label(
+                &format!("+{new} NEW"),
+                (width, 32.0),
+                width - 14.0,
+                Plate::Boxed(self.palette.ink),
+                self.palette.ink,
+                origin,
+                window,
+                cx,
+            );
+        }
         self.label(
             &format!("TRACKING {open} OPEN"),
             (14.0, 10.0),
@@ -510,6 +596,42 @@ mod tests {
 
         band.mark_applied(ashby);
         assert_eq!(kinds(&band)[1], Kind::Applied);
+        // The cell that turned applied is the one the marks close in on, and only once.
+        band.mark_applied(ashby);
+        assert_eq!(band.landings.iter().map(|(ix, _)| *ix).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn postings_found_since_the_last_pass_come_in_and_the_first_load_does_not() {
+        let found = |count: usize| {
+            (0..count)
+                .map(|ix| {
+                    posting(
+                        &format!("https://boards.example.com/{ix}"),
+                        "2026-11-01T00:00:00Z",
+                        Stage::Found,
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut band = Band::new(Vec::new());
+        band.replace(cells(&found(4), &[]));
+        assert_eq!(band.arrival.map(|(new, _)| new), None);
+        band.replace(cells(&found(4), &[]));
+        assert_eq!(band.arrival.map(|(new, _)| new), None);
+        band.replace(cells(&found(7), &[]));
+        assert_eq!(band.arrival.map(|(new, _)| new), Some(3));
+    }
+
+    #[test]
+    fn a_ring_widens_from_an_applied_cell_and_new_cells_drop_one_after_another() {
+        // Early on the ring is near the cell, later it is far, and then it is gone.
+        assert!(ripple(8.0, 0.1) > ripple(60.0, 0.1));
+        assert!(ripple(60.0, 0.7) > ripple(8.0, 0.7));
+        assert_eq!(ripple(8.0, RIPPLE + 0.1), 0.0);
+        assert_eq!((fall(0, 0.0), fall(0, 1.0)), (0.0, 1.0));
+        assert!(fall(0, 0.2) > fall(3, 0.2));
     }
 
     #[test]

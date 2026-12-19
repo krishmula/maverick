@@ -17,11 +17,29 @@ use crate::page::{Key, Locator, Page};
 const HOST: &str = "https://jobs.ashbyhq.com/";
 const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
+const LOCATION_WAIT: Duration = Duration::from_secs(4);
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
 const FORM_QUERY: &str = "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { \
     jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) { \
     title locationName descriptionHtml applicationForm { sections { fieldEntries { ... on FormFieldEntry { field isRequired } } } } } }";
+
+/// How long the fill waits before each further try when Ashby limits requests.
+const RATE_LIMIT_WAITS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+];
+
+/// True for Ashby's reply to a network that asked for too many forms: `{"error": "Rate limit exceeded"}`.
+fn rate_limited(reply: &Value) -> bool {
+    reply
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|error| error.to_lowercase().contains("rate limit"))
+}
 
 /// The element Ashby shows in place of the form once an application went through.
 pub const SUBMITTED: &str = ".ashby-application-form-success-container";
@@ -96,6 +114,14 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
     #[serde(rename_all = "camelCase")]
     struct Section {
         field_entries: Vec<Entry>,
+    }
+    if rate_limited(reply) {
+        return Err(FillError::Busy(
+            "Ashby is limiting how many forms this network may open. Wait a few minutes, then try again.".into(),
+        ));
+    }
+    if let Some(error) = reply.get("error").and_then(Value::as_str) {
+        return Err(FillError::UnexpectedForm(format!("Ashby answered {error:?}")));
     }
     /// An entry that is not a field comes back empty.
     #[derive(Deserialize)]
@@ -206,10 +232,18 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             .await
             .map_err(during("opening the form"))?;
     }
-    let described = page
-        .evaluate(&form_request())
-        .await
-        .map_err(during("asking Ashby for the form's fields"))?;
+    // Ashby limits how often one network may ask for forms. The limit lifts within a minute or two.
+    let mut waits = RATE_LIMIT_WAITS.iter();
+    let described = loop {
+        let described = page
+            .evaluate(&form_request())
+            .await
+            .map_err(during("asking Ashby for the form's fields"))?;
+        match waits.next() {
+            Some(wait) if rate_limited(&described) => tokio::time::sleep(*wait).await,
+            _ => break described,
+        }
+    };
     let Form {
         job,
         description,
@@ -229,35 +263,69 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             description,
             fields,
         },
-        &Ashby,
+        &Ashby {
+            country: answers
+                .address
+                .as_ref()
+                .map(|address| crate::answers::spellings(&address.country))
+                .unwrap_or_default(),
+        },
     )
     .await
 }
 
 /// How answers go into an Ashby form.
-struct Ashby;
+struct Ashby {
+    /// The ways forms spell the user's country, for a location list that holds only countries.
+    country: Vec<String>,
+}
 
 impl Enter for Ashby {
     async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
-        enter(page, field, answer).await
+        enter(page, field, answer, &self.country).await
     }
 }
 
 /// Enters one answer and returns what the field shows afterwards.
-async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) -> Result<String, Problem> {
     let path = &field.path;
     match (answer, &field.question.kind) {
         (Answer::Text(text), Kind::Location) => {
             let search = combobox(path);
-            page.fill(&search, text).await?;
             let first = Locator::css("[role=\"option\"]");
-            page.wait_for(&first, OPTIONS_WAIT).await?;
-            let offered = text_of(page, &first).await?;
-            if !offered.to_lowercase().starts_with(&text.to_lowercase()) {
-                return Err(Problem::Shows(format!("{offered} as the closest place")));
+            // Some location lists hold only countries, and some find a city only by its name
+            // alone, so the place is typed in shorter forms until the list offers something.
+            let city = text.split(',').next().unwrap_or(text).trim();
+            let places = [text.as_str(), city].into_iter().map(|place| (place, false));
+            let countries = country.iter().map(|name| (name.as_str(), true));
+            let mut seen = None;
+            for (typed, whole) in places.chain(countries) {
+                if seen.as_ref().is_some_and(|(last, _): &(String, String)| last == typed) {
+                    continue;
+                }
+                page.fill(&search, typed).await?;
+                if page.wait_for(&first, LOCATION_WAIT).await.is_err() {
+                    seen = Some((typed.to_owned(), String::new()));
+                    continue;
+                }
+                let offered = text_of(page, &first).await?;
+                let fits = if whole {
+                    offered.eq_ignore_ascii_case(typed)
+                } else {
+                    offered.to_lowercase().starts_with(&typed.to_lowercase())
+                };
+                if fits {
+                    page.click(&first).await?;
+                    return expect_value(page, &search, &offered).await;
+                }
+                seen = Some((typed.to_owned(), offered));
             }
-            page.click(&first).await?;
-            expect_value(page, &search, &offered).await
+            match seen {
+                Some((_, offered)) if !offered.is_empty() => {
+                    Err(Problem::Shows(format!("{offered} as the closest place")))
+                }
+                _ => Err(Problem::Mismatch("the location list offers no such place")),
+            }
         }
         (Answer::Text(text), _) => {
             let input = Locator::css(&format!("[id=\"{path}\"]"));
@@ -315,12 +383,12 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                     format!(
                         "[...document.querySelectorAll('[role=\"option\"]')]\
                          .find((element) => element.textContent.trim() === {}) ?? null",
-                        quoted(option)
+                        quoted(option.trim())
                     ),
                 );
                 page.wait_for(&offered, OPTIONS_WAIT).await?;
                 page.click(&offered).await?;
-                expect_value(page, &search, option).await
+                expect_value(page, &search, option.trim()).await
             } else {
                 check(page, path, option).await?;
                 Ok(option.clone())
@@ -342,7 +410,7 @@ async fn check(page: &Page, path: &str, option: &str) -> Result<(), Problem> {
         format!(
             "[...document.querySelectorAll('label[for=\"{path}\"] ~ div label')]\
              .find((label) => label.textContent.trim() === {}) ?? null",
-            quoted(option)
+            quoted(option.trim())
         ),
     );
     let ticked = format!("(({})?.control?.checked) === true", label.as_script());
@@ -390,6 +458,16 @@ fn form_request() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_reply_says_to_wait_and_is_not_an_unreadable_form() {
+        let said = form(&json!({ "error": "Rate limit exceeded" }))
+            .unwrap_err()
+            .to_string();
+        assert!(said.starts_with("Ashby is limiting"), "{said}");
+        let said = form(&json!({ "error": "Not found" })).unwrap_err().to_string();
+        assert!(said.contains("Ashby answered \"Not found\""), "{said}");
+    }
 
     #[test]
     fn a_posting_address_is_recognized_with_or_without_the_form() {

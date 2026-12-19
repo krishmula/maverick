@@ -1,7 +1,7 @@
 //! The main window: a bar, the band, and either a list beside a detail pane or the steps to connect Chrome.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::list::{List, ListEvent, ListState};
@@ -25,6 +25,7 @@ use crate::connections::Connections;
 use crate::connections::OpenSetup;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
+use crate::motion;
 use crate::outreach::{OutreachView, PostsEvent};
 use crate::pane_widths::Pane;
 use crate::report;
@@ -76,6 +77,8 @@ pub struct MainView {
     /// How many of the applications sent in this run Mav has offered a follow-up for.
     followed_up: usize,
     band: Band,
+    /// What Chrome last reported, and when that changed.
+    heard: (String, Instant),
     /// What the last funnel pass did, for the bar.
     funnel_status: Option<String>,
     /// A newer GitHub release when one is available.
@@ -134,6 +137,12 @@ impl MainView {
             ),
             cx.observe_in(&browser, window, |this, browser, window, cx| {
                 this.show_current_tabs(window, cx);
+                // The Chrome square beats when what Chrome reports changes: its tabs or the round trip.
+                let browser_now = browser.read(cx);
+                let said = format!("{:?} {:?}", browser_now.state(), browser_now.latency());
+                if said != this.heard.0 {
+                    this.heard = (said, Instant::now());
+                }
                 // A job's cell turns applied once its application went through.
                 for sent in browser.read(cx).applied() {
                     this.band.mark_applied(&sent.address);
@@ -187,6 +196,7 @@ impl MainView {
             setup,
             followed_up: 0,
             band: Band::new(cells),
+            heard: (String::new(), Instant::now()),
             funnel_status: None,
             update: None,
             pending_funnel: None,
@@ -534,7 +544,10 @@ impl MainView {
             .gap_2()
             .text_color(palette.muted)
             .hover(move |face| face.text_color(ink))
-            .child(ui::square(palette.signal(signal)))
+            .child(motion::beat(
+                palette.signal(signal),
+                self.heard.1.elapsed().as_secs_f32(),
+            ))
             .child(SharedString::from(format!("chrome {latency}")));
         ui::button(
             "measure-latency",

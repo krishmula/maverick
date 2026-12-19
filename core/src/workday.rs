@@ -18,6 +18,9 @@
 //!   Sign In or Create Account: the markup of the sign-in form, the create-account form and the
 //!   chooser, moving between them, typing into them and reading the text back, ticking the
 //!   consent box, and which element a click on a submit button lands on.
+//! - Checked against live applications of three employers, right after a sign-in or a new
+//!   account, in December 2026: a list that Workday draws anew while it is open, and the keyboard
+//!   focus put back in it. See `keys_reach`.
 //! - NOT checked against a live site: creating an account, what the wall shows after a refused
 //!   press, the pages "Voluntary Disclosures" and "Self Identify", the last page, a search list
 //!   whose options open lists of their own, groups of check boxes, and `SUBMITTED`. These rest
@@ -37,7 +40,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, Unanswered, WorkPart};
 use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, during, expect_value, plain_text,
     quoted, settles, text_of,
@@ -93,7 +96,7 @@ const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 ///
 /// Workday's apply script ends a submission with `location.pathname = <site>/jobTasks/completed/application`,
 /// and every public page of a Workday site repeats its own address in this `meta` element.
-/// That the completed page does so too is an assumption.
+/// The completed page does so on some sites and not on others, so the address is checked too.
 pub const SUBMITTED: &str = r#"meta[property="og:url"][content$="/jobTasks/completed/application"]"#;
 
 /// Where in a posting's pages an address points.
@@ -129,6 +132,8 @@ impl<'a> Address<'a> {
         let labels: Vec<&str> = host.split('.').collect();
         let (tenant, shared) = match labels.as_slice() {
             [tenant, center, "myworkdayjobs", "com"] if is_data_center(center) => (*tenant, false),
+            // Some employers' sites leave the data center out, as a live posting's address did.
+            [tenant, "myworkdayjobs", "com"] => (*tenant, false),
             [center, "myworkdaysite", "com"] if is_data_center(center) => {
                 parts.next_if_eq(&"recruiting")?;
                 (parts.next()?, true)
@@ -551,7 +556,8 @@ async fn look(page: &Page) -> Result<(Screen, Wall), PageError> {
 /// With one, it signs in. Workday gives the same answer for a wrong password and for an email
 /// address it does not know, so a refused sign-in is followed by ONE try to create the account
 /// with the same email and password. It never tries either a second time in one fill. When
-/// Workday wants the email address verified, it stops and says so: it never reads email.
+/// Workday wants the email address verified, it reads Workday's mail from the user's connected
+/// Gmail and opens the link in it: see `verify_by_mail`.
 ///
 /// Typing into the wall is verified on live sites. Everything after a press is NOT: see the top
 /// of this module.
@@ -593,13 +599,10 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     let refused = match press(page, "signInSubmitButton", &typed, "signing in to Workday").await? {
         Pressed::Application => return Ok(Entry::SignedIn),
         Pressed::Nothing => return Err(no_answer("Sign In")),
+        // The account exists and Workday wants its email address verified first.
         Pressed::Said(wall) if !wall.unverified.is_empty() => {
-            return Err(FillError::SignIn(format!(
-                "Workday did not sign you in and says the account may need its email address verified: {}. \
-                 Open the email from Workday and verify, then click Fill form again. \
-                 Maverick tried the sign-in once and created no account.",
-                wall.said()
-            )));
+            verify_by_mail(page, sign_in, None).await?;
+            return Ok(Entry::SignedIn);
         }
         // Only a refusal from Workday itself can mean that there is no account yet.
         Pressed::Said(wall) if wall.refusals.is_empty() => {
@@ -612,6 +615,7 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     };
 
     let (typed, consented) = create_form(page, email, password).await?;
+    let created_at = Timestamp::now();
     match press(
         page,
         "createAccountSubmitButton",
@@ -622,16 +626,94 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
     {
         Pressed::Application => Ok(Entry::CreatedAccount { consented }),
         Pressed::Nothing => Err(no_answer("Create Account")),
-        Pressed::Said(wall) if !wall.has_errors() => Err(FillError::SignIn(format!(
-            "Workday refused the sign-in, so Maverick asked it to create your account at this employer. \
-             Workday now shows: {}. If it asks you to verify your email address, open the email from Workday \
-             and verify. Then click Fill form again.",
-            wall.said()
-        ))),
+        // Workday made the account and sent a mail to verify its email address.
+        Pressed::Said(wall) if !wall.has_errors() => {
+            verify_by_mail(page, sign_in, Some(created_at)).await?;
+            Ok(Entry::CreatedAccount { consented })
+        }
         Pressed::Said(wall) => Err(FillError::SignIn(format!(
             "Workday refused the sign-in with {refused}, and then refused to create an account with {}. \
              Maverick tried each once and stopped. Check the email and the password in the Keychain item \
              {SIGN_IN_SERVICE}, or sign in to Workday in that tab yourself. Then click Fill form again.",
+            wall.said()
+        ))),
+    }
+}
+
+/// The Gmail search for Workday's mail with the link that verifies an account's email address.
+const VERIFY_MAIL: &str = "verify your account";
+
+/// True for the link in Workday's mail that verifies an account at the employer whose site is
+/// `host`. No other link from a mail is opened.
+fn verifies(link: &str, host: &str) -> bool {
+    link.strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(at, path)| at == host && path.split('/').any(|part| part == "activate"))
+}
+
+/// Verifies the account's email address and signs in: reads Workday's mail from the user's
+/// connected Gmail, opens its link in the tab, and signs in again on the application's page.
+/// With no `sent_since`, it first asks Workday to send the mail again. Each step is tried once.
+async fn verify_by_mail(page: &Page, sign_in: &SignIn, sent_since: Option<Timestamp>) -> Result<(), FillError> {
+    let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
+    let yourself = "Open the email from Workday and verify, then click Fill form again.";
+    let doing = "verifying your Workday account";
+    let application = page.evaluate("location.href").await.map_err(during(doing))?;
+    let application = application.as_str().unwrap_or_default().to_owned();
+    let host = application
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default()
+        .to_owned();
+    let since = match sent_since {
+        Some(since) => since,
+        None => {
+            let since = Timestamp::now();
+            page.click(&in_wall("informationalBlurbButton"))
+                .await
+                .map_err(during("asking Workday to send its verification email again"))?;
+            since
+        }
+    };
+    let link = crate::mail::link(email, VERIFY_MAIL, since, |link| verifies(link, &host))
+        .await
+        .map_err(|problem| {
+            FillError::SignIn(format!(
+                "Workday wants the email address of your account verified, and Maverick could not read \
+                 its email to {email}: {problem}. {yourself}"
+            ))
+        })?
+        .ok_or_else(|| {
+            FillError::SignIn(format!(
+                "Workday wants the email address of your account verified and sent an email to {email}. \
+                 Maverick found no such email: it reads mail only from a connected Google profile, and waits \
+                 a minute and a half. {yourself}"
+            ))
+        })?;
+    page.navigate(&link)
+        .await
+        .map_err(during("opening Workday's verification link"))?;
+    page.navigate(&application)
+        .await
+        .map_err(during("going back to the application"))?;
+    // The application's address can show the ways to apply again, or the application itself.
+    let mut screen = shown(page, &[]).await?;
+    if screen == Screen::Choice {
+        page.click(&marked("applyManually"))
+            .await
+            .map_err(during("choosing Apply Manually"))?;
+        screen = shown(page, &[Screen::Choice]).await?;
+    }
+    if screen == Screen::Page {
+        return Ok(());
+    }
+    let typed = sign_in_form(page, email, password).await?;
+    match press(page, "signInSubmitButton", &typed, "signing in to Workday").await? {
+        Pressed::Application => Ok(()),
+        Pressed::Nothing => Err(no_answer("Sign In")),
+        Pressed::Said(wall) => Err(FillError::SignIn(format!(
+            "Maverick opened the link in Workday's verification email, and Workday still did not sign you \
+             in. It shows: {}. Sign in to Workday in that tab yourself, then click Fill form again.",
             wall.said()
         ))),
     }
@@ -885,7 +967,9 @@ async fn press(page: &Page, button: &str, typed: &Typed<'_>, doing: &'static str
             Err(error) => return Err(during(doing)(error)),
         }
         if Instant::now() >= deadline {
-            let news = last != before && last.says_something();
+            // A field can show its error before the press, as a password that breaks the
+            // employer's rules does. The wall then looks the same after the press.
+            let news = (last != before && last.says_something()) || !last.field_errors.is_empty();
             return Ok(if news { Pressed::Said(last) } else { Pressed::Nothing });
         }
     }
@@ -895,6 +979,8 @@ async fn press(page: &Page, button: &str, typed: &Typed<'_>, doing: &'static str
 const MOST_PAGES: usize = 12;
 /// The most looks one fill takes at a page.
 const MOST_LOOKS: usize = 4;
+/// How many looks at a page try again an answer that could not be entered.
+const FAILED_RETRIES: usize = 2;
 /// The only text on the button at the foot of a page that Maverick presses.
 const NEXT: &str = "Save and Continue";
 /// How often in a row the page must look the same after a press of the button, before what it
@@ -903,6 +989,14 @@ const ANSWER_LOOKS: u32 = 4;
 const ANSWER_GAP: Duration = Duration::from_millis(500);
 
 const UNVERIFIED: &str = "Check every answer: most of Maverick's Workday filling is not verified on live pages yet.";
+
+/// Whether the button at the foot of a page saves the page and shows the next one. Most
+/// employers call it "Save and Continue", and one live form calls it "Next".
+fn moves_on(button: &str) -> bool {
+    [NEXT, "Next", "Continue"]
+        .iter()
+        .any(|name| button.trim().eq_ignore_ascii_case(name))
+}
 
 /// Fills the page on screen, presses "Save and Continue", and does the same on each next page.
 ///
@@ -917,14 +1011,19 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         end: End::Review,
     };
     let mut steps: Vec<String> = Vec::new();
+    // The page Workday refused once, which Maverick then fills once more.
+    let mut refilled: Option<String> = None;
     whole.end = loop {
         let at = place(page).await?;
-        if !at.next.eq_ignore_ascii_case(NEXT) {
+        if at.step.eq_ignore_ascii_case("Review") {
+            break End::Review;
+        }
+        if !moves_on(&at.next) {
             break match at.next.eq_ignore_ascii_case("Submit") {
                 true => End::Review,
                 false => End::Stopped(format!(
                     "Maverick stopped on \"{}\": the button at the foot of the page says {:?}, and Maverick only \
-                     presses \"{NEXT}\".",
+                     presses \"{NEXT}\" and \"Next\".",
                     at.step, at.next
                 )),
             };
@@ -952,13 +1051,26 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             let lost = |name: &String, outcome: &Outcome| {
                 matches!(outcome.result, FieldResult::Filled { .. }) && empty.contains(name)
             };
+            // An answer can change another list's options, as Country does to State. A list read
+            // before that answer had none of the user's options, so it is read once more.
+            let filled_some = entered[entered.len() - (done.len() - before)..]
+                .iter()
+                .any(|(_, outcome)| matches!(outcome.result, FieldResult::Filled { .. }));
+            let stale = |outcome: &Outcome| {
+                filled_some && matches!(outcome.result, FieldResult::Left(Unanswered::NoSuchOption(_)))
+            };
+            // An answer that could not be entered gets another try after the rest of the page is
+            // in. On live forms a second fill of the same page entered an answer the first one
+            // could not.
+            let failed = |outcome: &Outcome| look <= FAILED_RETRIES && matches!(outcome.result, FieldResult::Failed(_));
+            let again = |name: &String, outcome: &Outcome| lost(name, outcome) || stale(outcome) || failed(outcome);
             if look < MOST_LOOKS {
                 done.retain(|name| {
                     !entered
                         .iter()
-                        .any(|(entered, outcome)| entered == name && lost(name, outcome))
+                        .any(|(entered, outcome)| entered == name && again(name, outcome))
                 });
-                entered.retain(|(name, outcome)| !lost(name, outcome));
+                entered.retain(|(name, outcome)| !again(name, outcome));
             } else {
                 for (name, outcome) in &mut entered {
                     if lost(name, outcome) {
@@ -967,11 +1079,26 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                 }
             }
         }
-        let failed = entered
-            .iter()
-            .filter(|(_, outcome)| matches!(outcome.result, FieldResult::Failed(_)))
-            .count();
-        whole.outcomes.extend(entered.into_iter().map(|(_, outcome)| outcome));
+        // A search that found no fitting row left its field as it was. When the form does not
+        // require the field, the page can go on without it, and the report still names it. On a
+        // live form the Field of Study list had no "Computer Science".
+        let stops = |outcome: &Outcome| match &outcome.result {
+            FieldResult::Failed(problem) => outcome.required || problem != NO_SEARCH_ROW,
+            _ => false,
+        };
+        let failed = entered.iter().filter(|(_, outcome)| stops(outcome)).count();
+        let country = entered.iter().find_map(|(name, outcome)| match &outcome.result {
+            FieldResult::Filled { shown, .. } if name == COUNTRY => Some(shown.clone()),
+            _ => None,
+        });
+        // A second pass over a page reports only what it changed: the first pass named the rest.
+        let again = refilled.as_ref() == Some(&at.step);
+        whole.outcomes.extend(
+            entered
+                .into_iter()
+                .map(|(_, outcome)| outcome)
+                .filter(|outcome| !again || !matches!(outcome.result, FieldResult::Left(_))),
+        );
         if failed > 0 {
             break End::Stopped(format!(
                 "Maverick stopped on \"{}\": it could not enter {failed} of its answers there. \
@@ -979,10 +1106,20 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                 at.step
             ));
         }
+        if let Some(wrong) = wrong_country(page, country.as_deref(), &answers.phone).await? {
+            break End::Stopped(format!(
+                "Maverick stopped on \"{}\": {wrong} Fix this in the tab, then click Fill form again.",
+                at.step
+            ));
+        }
+        let old_fields = page
+            .evaluate(FIELD_IDS)
+            .await
+            .map_err(during("reading the page's fields"))?;
         page.click(&marked("pageFooterNextButton"))
             .await
             .map_err(during(format!("pressing \"{NEXT}\" on \"{}\"", at.step)))?;
-        let mut moved = after_next(page, &at, PRESS_WAIT).await?;
+        let mut moved = after_next(page, &at, &old_fields, PRESS_WAIT).await?;
         if matches!(moved, Moved::Nowhere) && place(page).await? == at {
             // Workday can draw the page anew while the button is pressed, and that press does
             // nothing. On a live page a second press moved on. The page is the same one, and
@@ -990,10 +1127,13 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             page.click(&marked("pageFooterNextButton"))
                 .await
                 .map_err(during(format!("pressing \"{NEXT}\" on \"{}\" again", at.step)))?;
-            moved = after_next(page, &at, PAGE_WAIT).await?;
+            moved = after_next(page, &at, &old_fields, PAGE_WAIT).await?;
         }
         match moved {
             Moved::On => {}
+            // Workday can draw a page anew after the last answer and drop it. On live forms a
+            // ticked box on "Self Identify" was gone by the press, and the next fill kept it.
+            Moved::Refused(_) if refilled.as_ref() != Some(&at.step) => refilled = Some(at.step),
             Moved::Refused(errors) => {
                 break End::Stopped(format!(
                     "Workday did not take \"{}\": {} Fix this in the tab, then click Fill form again.",
@@ -1069,6 +1209,10 @@ async fn place(page: &Page) -> Result<Place, FillError> {
     })
 }
 
+/// The names of the fields on the page, in order, as one text.
+const FIELD_IDS: &str =
+    r#"[...document.querySelectorAll("[data-fkit-id]")].map((field) => field.getAttribute("data-fkit-id")).join("|")"#;
+
 /// What a press of "Save and Continue" led to.
 enum Moved {
     /// The application shows another page.
@@ -1082,13 +1226,25 @@ enum Moved {
 ///
 /// A page that was refused before can still list its old errors for a moment, so errors count
 /// only once the page has looked the same `ANSWER_LOOKS` times in a row.
-async fn after_next(page: &Page, before: &Place, limit: Duration) -> Result<Moved, FillError> {
+async fn after_next(page: &Page, before: &Place, old_fields: &Value, limit: Duration) -> Result<Moved, FillError> {
     let deadline = Instant::now() + limit;
     let (mut last, mut steady) = (None, 0);
     loop {
         tokio::time::sleep(ANSWER_GAP).await;
         let now = place(page).await?;
         if !now.step.is_empty() && now.step != before.step {
+            // The progress bar can name the next step while the old page's fields still show.
+            // On a live form Maverick then filled the old fields again, and they were gone.
+            let gone = Instant::now() + FORM_WAIT;
+            while Instant::now() < gone
+                && page
+                    .evaluate(FIELD_IDS)
+                    .await
+                    .map_err(during("waiting for the next page"))?
+                    == *old_fields
+            {
+                tokio::time::sleep(PAGE_GAP).await;
+            }
             // The next page draws piece by piece.
             shown(page, &[]).await?;
             return Ok(Moved::On);
@@ -1142,6 +1298,7 @@ async fn fill_one(
     };
     let read = match fields(&seen, disclose) {
         Ok(mut fields) => {
+            crate::answers::name_follow_ups(fields.iter_mut().map(|field| &mut field.question.title).collect());
             fields.retain(|field| !done.contains(&name_of(field)));
             done.extend(fields.iter().map(name_of));
             with_options(page, fields).await
@@ -1279,7 +1436,10 @@ const READ: &str = r#"(() => {
             : control === "dropdown" ? field.querySelector('button[aria-haspopup="listbox"]').value !== ""
             : control === "radio" ? radios.some((radio) => radio.checked)
             : control === "checkboxes" ? boxes.some((box) => box.checked)
-            : control === "text" || control === "textarea" ? texts[0].value !== ""
+            // Workday can refuse a box as empty while the box still shows its text. On a live
+            // form the same text typed once more went through, so such a box counts as empty.
+            : control === "text" || control === "textarea"
+                ? texts[0].value !== "" && texts[0].getAttribute("aria-invalid") !== "true"
             : false;
         return {
             id,
@@ -1387,11 +1547,14 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
         let id = field.id.filter(|id| field.unique && plain(id)).unwrap_or_default();
         let unsupported = |kind: &str| Kind::Unsupported(kind.to_owned());
         let named = !field.options.is_empty() && field.options.iter().all(|option| !option.is_empty());
+        // The first entry of the languages list is answered from the user's facts. Its fields
+        // are titled "Language" and "Level", so each title says what the entry is about.
+        let spoken = id.starts_with("language-") && field.entry == Some(0);
         let kind = match field.control.as_str() {
             _ if voluntary && !disclose => unsupported("voluntary disclosure"),
             _ if id.is_empty() => unsupported("unidentified"),
             // The same question repeats for each job and each school, and each needs its own answer.
-            _ if in_a_list(&id) && entry_role(&id, field.entry).is_none() => unsupported("repeated entry"),
+            _ if in_a_list(&id) && entry_role(&id, field.entry).is_none() && !spoken => unsupported("repeated entry"),
             "text" => text_kind(&id, &field.title, field.input.as_deref()),
             "textarea" => Kind::LongText,
             "dropdown" => Kind::Choice { options: Vec::new() },
@@ -1408,13 +1571,19 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
             text.contains("resume") || text.contains("cv")
         };
         let resume = (kind == Kind::File && (about_resume(&id) || about_resume(&field.title))).then_some(Role::Resume);
-        let role = resume.or_else(|| role_of(&id)).or_else(|| entry_role(&id, field.entry));
+        let role = resume
+            .or_else(|| role_of(&id))
+            .or_else(|| entry_role(&id, field.entry))
+            .or_else(|| titled_role(&field.title));
         Field {
             path: id,
             required: field.required,
             held: field.held,
             question: Question {
-                title: field.title,
+                title: match spoken {
+                    true => format!("{} (about the language you speak best)", field.title),
+                    false => field.title,
+                },
                 kind,
                 role,
             },
@@ -1422,6 +1591,9 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
     });
     Ok(fields.collect())
 }
+
+/// Workday's own id of the Country list on "My Information".
+const COUNTRY: &str = "country--country";
 
 /// What a field is for, where Workday's own id for the field says it.
 fn role_of(id: &str) -> Option<Role> {
@@ -1436,12 +1608,27 @@ fn role_of(id: &str) -> Option<Role> {
         "address--city" => Role::City,
         "address--countryRegion" => Role::Region,
         "address--postalCode" => Role::PostalCode,
-        "country--country" => Role::Country,
+        COUNTRY => Role::Country,
         "phoneNumber--phoneType" => Role::PhoneKind,
         "phoneNumber--countryPhoneCode" => Role::PhoneCode,
         "skills--skills" => Role::Skills,
         "selfIdentifiedDisabilityData--name" => Role::Name,
         "selfIdentifiedDisabilityData--dateSignedOn" => Role::Today,
+        _ => return None,
+    })
+}
+
+/// What a question an employer wrote itself is for, where its title is a part of the address.
+/// Such a question has no id of Workday's own. A title may add a hint in brackets, such as
+/// "Postal Code (Please enter your ZIP/postal code.)".
+fn titled_role(title: &str) -> Option<Role> {
+    let named = title.split('(').next().unwrap_or(title);
+    let named = named.trim().trim_end_matches(['*', ':']).trim().to_lowercase();
+    Some(match named.as_str() {
+        "address line 1" | "address" | "street address" | "home address" => Role::Street,
+        "city" | "city/town" => Role::City,
+        "postal code" | "zip code" | "zip" | "zip/postal code" | "zip / postal code" => Role::PostalCode,
+        "country" | "country/territory" | "country / territory" => Role::Country,
         _ => return None,
     })
 }
@@ -1501,6 +1688,10 @@ fn text_kind(id: &str, title: &str, input: Option<&str>) -> Kind {
     }
 }
 
+/// How often a list that did not open is tried again, and the pause before each try.
+const LIST_RETRIES: usize = 2;
+const LIST_RETRY_GAP: Duration = Duration::from_millis(1500);
+
 /// Opens each drop-down list once to read its options, and closes it again.
 /// A list that does not open, or shows nothing, is left for the user.
 async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>, FillError> {
@@ -1508,7 +1699,23 @@ async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>,
         if !matches!(&field.question.kind, Kind::Choice { options } if options.is_empty()) {
             continue;
         }
-        field.question.kind = match options(page, &field.path).await {
+        let mut read = options(page, &field.path).await;
+        for _ in 0..LIST_RETRIES {
+            let unread = match &read {
+                Ok(options) => options.is_empty(),
+                Err(Problem::Page(error)) => !error.ends_the_work(),
+                Err(_) => true,
+            };
+            if !unread {
+                break;
+            }
+            // Workday draws "My Experience" anew after it reads the resume, and a list pressed
+            // in that moment does not open. On two live forms the Degree list opened a moment
+            // later.
+            tokio::time::sleep(LIST_RETRY_GAP).await;
+            read = options(page, &field.path).await;
+        }
+        field.question.kind = match read {
             Ok(options) if !options.is_empty() => Kind::Choice { options },
             Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NotNeeded) => {
                 Kind::Unsupported("list that did not open".into())
@@ -1612,6 +1819,9 @@ impl Enter for Workday {
     }
 }
 
+/// How long Workday gets to change the phone's country code after the Country answer.
+const PHONE_CODE_WAIT: Duration = Duration::from_secs(8);
+
 const TYPED: &str = "textarea, input:not([type]), input[type=\"text\"], input[type=\"email\"], \
     input[type=\"tel\"], input[type=\"number\"], input[type=\"url\"]";
 
@@ -1622,7 +1832,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
         (Answer::Text(text), Kind::Search) => search(page, id, text).await,
         (Answer::Text(text), kind) => {
             let text = match kind {
-                Kind::Phone => national_number(text, shown_country_code(page).await?.as_deref())?,
+                Kind::Phone => national_number(text, country_code_for(page, text).await?.as_deref())?,
                 _ => text.clone(),
             };
             let input = within(id, TYPED);
@@ -1653,19 +1863,47 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             }
             // An earlier answer can make the page draw new questions, and a list that is open at
             // that moment loses its pick. On a live page the second try went through.
-            for last in [false, true] {
+            let closed = format!("{shows} && !({})", expanded(&button));
+            for last in [false, false, true] {
+                // The field can hold the pick while its list still counts as open. Keys pressed
+                // then go to whatever has the keyboard focus, so the list is not walked again.
+                if page.evaluate(&shows).await? == true {
+                    break;
+                }
                 open(page, &button).await?;
                 match choose(page, &button, option).await {
-                    Err(Problem::Mismatch(_)) if !last => continue,
+                    // Right after a sign-in Workday loads the account's own data into the page,
+                    // and a list walked in that moment loses its place.
+                    Err(Problem::Mismatch(_)) if !last => {
+                        tokio::time::sleep(ANSWER_GAP).await;
+                        continue;
+                    }
                     chosen => chosen?,
                 }
                 // A list still counts as open for a moment after a pick. On a live page, lists
                 // stayed open when the fill moved on before that moment had passed.
-                if settles(page, &format!("{shows} && !({})", expanded(&button))).await? {
+                if settles(page, &closed).await? {
                     return Ok(option.clone());
                 }
             }
-            Err(Problem::Shows(text_of(page, &button).await?))
+            // Workday draws "My Information" anew after the Country answer. On live forms the
+            // button then showed the pick late, or the list stayed open with the keyboard focus
+            // in another field, where Escape did not close it. A click on the button put the
+            // focus back in the list, and Enter on the picked row closed it.
+            tokio::time::sleep(ANSWER_GAP).await;
+            if page.evaluate(&shows).await? != true {
+                return Err(Problem::Shows(text_of(page, &button).await?));
+            }
+            if page.evaluate(&expanded(&button)).await? == true {
+                page.click(&button).await?;
+                // The answer is in. A list that will not close is not a reason to lose it.
+                match choose(page, &button, option).await {
+                    Ok(()) | Err(Problem::Mismatch(_)) => {}
+                    Err(other) => return Err(other),
+                }
+                settles(page, &closed).await?;
+            }
+            Ok(option.clone())
         }
         (Answer::Choices(skills), Kind::Search) => search_each(page, id, skills).await,
         (Answer::Choices(options), _) => {
@@ -1692,11 +1930,28 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             if page.evaluate(&format!("!!({})", listed.as_script())).await? == true {
                 return Ok(name);
             }
-            // Workday keeps a file from an earlier application. Replacing it means deleting it first.
+            // Workday keeps a file from an earlier application or an earlier try. The application
+            // sends the resume chosen for it, so each other file is deleted first.
             let other = within(id, "[data-automation-id=\"file-upload-item\"]");
+            let delete = within(
+                id,
+                "[data-automation-id=\"file-upload-item\"] [data-automation-id=\"delete-file\"]",
+            );
+            for _ in 0..MOST_OLD_FILES {
+                if page.evaluate(&format!("!!({})", delete.as_script())).await? != true {
+                    break;
+                }
+                let held = format!(
+                    "({}?.querySelectorAll('[data-automation-id=\"file-upload-item\"]') ?? []).length",
+                    container(id)
+                );
+                let before = page.evaluate(&held).await?;
+                page.click(&delete).await?;
+                settles(page, &format!("{held} !== {before}")).await?;
+            }
             if page.evaluate(&format!("!!({})", other.as_script())).await? == true {
                 return Err(Problem::Mismatch(
-                    "another file is attached already, so this one was not added",
+                    "another file is attached already and could not be removed, so this one was not added",
                 ));
             }
             page.upload(&within(id, "input[type=\"file\"]"), &[file]).await?;
@@ -1831,9 +2086,7 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     let Some(row) = spelled else {
         // Tab closes the list and leaves the field as it was.
         page.press(Key::Tab).await?;
-        return Err(Problem::Mismatch(
-            "the search found no option, or several options and none of them spelled like the answer",
-        ));
+        return Err(Problem::Mismatch(NO_SEARCH_ROW));
     };
     // The row is found by its label when it is clicked: the list can still reorder its rows
     // after the look, and on a live page a click by place then missed the option.
@@ -1857,8 +2110,14 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     }
 }
 
+/// What a search list says when it left its field as it was.
+const NO_SEARCH_ROW: &str = "the search found no option, or several options and none of them spelled like the answer";
+
+/// How many files of an earlier try are taken off an upload field before the new one goes in.
+const MOST_OLD_FILES: usize = 5;
+
 /// How many times `choose` counts the rows again and presses the keys left.
-const CHOOSE_ROUNDS: usize = 4;
+const CHOOSE_ROUNDS: usize = 5;
 
 /// How many skills go into a skills list, and how many searches it may take to find them.
 /// Each search waits on Workday's server for a second or two.
@@ -1903,15 +2162,44 @@ fn unqualified(label: &str) -> String {
     label.strip_suffix(" programming language").unwrap_or(label).to_owned()
 }
 
-/// How many rows below the list's active row an option is. Negative when it is above, and null
-/// when the list names no active row or has no such option.
+/// How many rows below the list's active row an option is. Negative when it is above, null
+/// when the list has no such option, and a text when the list names no active row yet.
 const ROWS_AWAY: &str = r#"((button, wanted) => {
     const list = document.getElementById(button?.getAttribute("aria-controls") ?? "");
     const rows = [...(list?.querySelectorAll('[role="option"]') ?? [])];
     const active = rows.findIndex((row) => row.id !== "" && row.id === list.getAttribute("aria-activedescendant"));
     const target = rows.findIndex((row) => row.textContent.replace(/\s+/g, " ").trim() === wanted);
-    return active < 0 || target < 0 ? null : target - active;
+    if (target < 0) return null;
+    return active < 0 ? "no active row" : target - active;
 })"#;
+
+/// Whether the keyboard focus is in the list a button opens. With `take`, the list is given the
+/// focus first.
+const KEYS_REACH: &str = r#"((button, take) => {
+    const list = document.getElementById(button?.getAttribute("aria-controls") ?? "");
+    if (take) list?.focus();
+    return list !== null && list.contains(document.activeElement);
+})"#;
+
+/// Makes the keys reach a button's open list, and says whether they do.
+///
+/// Workday can draw an open list anew, and the new list does not have the keyboard focus: every
+/// key then goes to the page, and the list stays open on the row it was on. On live forms this
+/// happened to each list opened in the first seconds after a sign-in, and to the Country list
+/// most, because its walk is the longest.
+async fn keys_reach(page: &Page, button: &Locator) -> Result<bool, Problem> {
+    let reach = |take: bool| format!("{KEYS_REACH}({}, {take})", button.as_script());
+    if page.evaluate(&reach(false)).await? == true || page.evaluate(&reach(true)).await? == true {
+        return Ok(true);
+    }
+    // A list that does not take the focus is closed and opened again.
+    if page.evaluate(&expanded(button)).await? == true {
+        page.click(button).await?;
+        settles(page, &format!("!({})", expanded(button))).await?;
+    }
+    open(page, button).await?;
+    Ok(settles(page, &reach(true)).await?)
+}
 
 /// Picks an option of an open list with the arrow keys and Enter.
 ///
@@ -1919,12 +2207,24 @@ const ROWS_AWAY: &str = r#"((button, wanted) => {
 /// and the click picked another row. The keys go by the row the list itself calls active.
 async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Problem> {
     let away = format!("{ROWS_AWAY}({}, {})", button.as_script(), quoted(option));
+    let lost = format!("!{KEYS_REACH}({}, false)", button.as_script());
     settles(page, &format!("{away} !== null")).await?;
     // Workday can drop a key press while it draws the list, so the keys go in rounds, each
     // counted from the row the list calls active after the last round.
     for _ in 0..CHOOSE_ROUNDS {
-        let Some(rows) = page.evaluate(&away).await?.as_i64() else {
-            break;
+        keys_reach(page, button).await?;
+        let rows = match page.evaluate(&away).await? {
+            // A list with no answer yet names no active row until a key goes down. On a live
+            // form the Country list opened that way.
+            Value::String(_) => {
+                page.press(Key::ArrowDown).await?;
+                settles(page, &format!("typeof {away} === 'number'")).await?;
+                continue;
+            }
+            rows => match rows.as_i64() {
+                Some(rows) => rows,
+                None => break,
+            },
         };
         if rows == 0 {
             page.press(Key::Enter).await?;
@@ -1934,15 +2234,58 @@ async fn choose(page: &Page, button: &Locator, option: &str) -> Result<(), Probl
         for _ in 0..rows.unsigned_abs() {
             page.press(key).await?;
         }
-        settles(page, &format!("{away} === 0")).await?;
+        // A list that lost the focus will not move, so the round ends without the wait.
+        settles(page, &format!("{away} === 0 || {lost}")).await?;
     }
-    if page.evaluate(&away).await?.as_i64() == Some(0) {
+    if keys_reach(page, button).await? && page.evaluate(&away).await?.as_i64() == Some(0) {
         page.press(Key::Enter).await?;
         return Ok(());
     }
     // Escape closes the list and leaves the field as it was.
     page.press(Key::Escape).await?;
     Err(Problem::Mismatch("the list did not move to the option"))
+}
+
+/// Why a page must not go on: it shows another country than the one Maverick entered, or
+/// another country code than the phone number's own.
+///
+/// Workday starts a new application on the country it guesses from where the user is, and puts
+/// that country's code beside the phone number. Both are read from the page once more before
+/// the page is left, so no form goes on with the guess.
+async fn wrong_country(page: &Page, entered: Option<&str>, phone: &str) -> Result<Option<String>, FillError> {
+    let reading = || during("reading the country the page shows");
+    let button = dropdown(COUNTRY);
+    let listed = page
+        .evaluate(&format!("!!({})", button.as_script()))
+        .await
+        .map_err(reading())?;
+    let shown = match listed == true {
+        true => Some(text_of(page, &button).await.map_err(reading())?),
+        false => None,
+    };
+    let code = country_code_for(page, phone).await.map_err(reading())?;
+    Ok(not_the_users(entered, shown.as_deref(), phone, code.as_deref()))
+}
+
+/// What is wrong with the country or the country code a page shows, in words for the user.
+/// `entered` is the option Maverick picked for Country, and `shown` is what the list shows now.
+fn not_the_users(entered: Option<&str>, shown: Option<&str>, phone: &str, code: Option<&str>) -> Option<String> {
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let (Some(entered), Some(shown)) = (entered, shown)
+        && plain(entered) != plain(shown)
+    {
+        return Some(format!(
+            "Country shows {:?}, and your answer is {:?}.",
+            plain(shown),
+            plain(entered)
+        ));
+    }
+    match (code, phone.trim().strip_prefix('+')) {
+        (Some(code), Some(international)) if !international.starts_with(code) => Some(format!(
+            "the country code beside the phone number shows +{code}, and your phone number has another."
+        )),
+        _ => None,
+    }
 }
 
 /// The phone number as Workday wants it typed: without the country code, which has its own field.
@@ -1974,6 +2317,25 @@ async fn shown_country_code(page: &Page) -> Result<Option<String>, PageError> {
         )
         .await?;
     Ok(code.as_str().map(str::to_owned))
+}
+
+/// The country code the form shows, once it is the phone number's own or the wait is over.
+/// A new application can start on another country, and Workday changes the code a moment after
+/// the Country answer goes in.
+async fn country_code_for(page: &Page, phone: &str) -> Result<Option<String>, PageError> {
+    let deadline = Instant::now() + PHONE_CODE_WAIT;
+    loop {
+        let shown = shown_country_code(page).await?;
+        let fits = match (&shown, phone.trim().strip_prefix('+')) {
+            (Some(code), Some(international)) => international.starts_with(code.as_str()),
+            // A number without a country code is typed as it is, whatever the form shows.
+            _ => true,
+        };
+        if fits || Instant::now() >= deadline {
+            return Ok(shown);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 /// Sets a check box or a radio button, unless it is set already. A second click would undo it.
@@ -2044,6 +2406,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_question_titled_as_a_part_of_the_address_is_answered_from_it() {
+        assert_eq!(
+            titled_role("Address Line 1 (Please enter Address line 1)"),
+            Some(Role::Street)
+        );
+        assert_eq!(
+            titled_role("Postal Code (Please enter your ZIP/postal code.)"),
+            Some(Role::PostalCode)
+        );
+        assert_eq!(titled_role("City*"), Some(Role::City));
+        assert_eq!(titled_role("Why do you want to work in this city?"), None);
+    }
+
+    #[test]
     fn a_posting_address_is_recognized_on_both_hosts_and_at_each_stage() {
         let own = "https://example-co.wd5.myworkdayjobs.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042";
         fn at(address: &str) -> Option<(&str, &str, &str, Stage)> {
@@ -2053,6 +2429,11 @@ mod tests {
         assert_eq!(at(own), Some((job.0, job.1, job.2, Stage::Posting)));
         assert_eq!(
             at("https://example-co.wd5.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042?source=x#top"),
+            Some((job.0, job.1, job.2, Stage::Posting))
+        );
+        // A site can leave the data center out of its host.
+        assert_eq!(
+            at("https://example-co.myworkdayjobs.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042"),
             Some((job.0, job.1, job.2, Stage::Posting))
         );
         assert_eq!(
@@ -2092,7 +2473,6 @@ mod tests {
             "https://example-co.wd5.myworkdayjobs.com/Careers/job/a/b/apply/c/d",
             "https://example-co.wd5.myworkdayjobs.com/Careers/jobTasks/completed/application",
             "https://wd1.myworkdaysite.com/example-co/Careers/job/Backend-Engineer_R-1042",
-            "https://example-co.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042",
             "https://example-co.wd5.myworkdayjobs.com.example.com/Careers/job/Backend-Engineer_R-1042",
             "https://example.com/Careers/job/Springfield-IL/Backend-Engineer_R-1042",
             "http://example-co.wd5.myworkdayjobs.com/Careers/job/Backend-Engineer_R-1042",
@@ -2245,6 +2625,7 @@ mod tests {
             entry("education-20--degree", "Degree", "dropdown", 0),
             entry("education-20--fieldOfStudy", "Field of Study", "prompt", 0),
             entry("language-4--language", "Language", "dropdown", 0),
+            entry("language-9--language", "Language", "dropdown", 1),
         ] });
         let read: Vec<(Kind, Option<Role>)> = fields(&seen, false)
             .unwrap()
@@ -2262,9 +2643,29 @@ mod tests {
                     Some(Role::School(0, SchoolPart::Degree))
                 ),
                 (Kind::Search, Some(Role::School(0, SchoolPart::Field))),
+                // The first language is answered from the user's facts, a second one is not.
+                (Kind::Choice { options: vec![] }, None),
                 (unsupported("repeated entry"), None),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_employers_own_activation_link_verifies_an_account() {
+        let host = "example.wd1.myworkdayjobs.com";
+        assert!(verifies(
+            "https://example.wd1.myworkdayjobs.com/jobs/activate/abc123?redirect=x",
+            host
+        ));
+        assert!(!verifies("https://example.wd1.myworkdayjobs.com/jobs/login", host));
+        assert!(!verifies(
+            "https://other.wd1.myworkdayjobs.com/jobs/activate/abc123",
+            host
+        ));
+        assert!(!verifies(
+            "https://attacker.io/example.wd1.myworkdayjobs.com/activate/abc",
+            host
+        ));
     }
 
     #[test]
@@ -2358,6 +2759,40 @@ mod tests {
             disclosed,
             [(Kind::Choice { options: vec![] }, None), (Kind::Text, Some(Role::Name))]
         );
+    }
+
+    #[test]
+    fn a_page_that_shows_another_country_or_country_code_does_not_go_on() {
+        let (usa, phone) = ("United States of America", "+1 415 555 0100");
+        // The list held the user's country from the start, or took the pick: the page goes on.
+        assert_eq!(not_the_users(Some(usa), Some(usa), phone, Some("1")), None);
+        assert_eq!(
+            not_the_users(Some(usa), Some("United\u{a0}States of America"), phone, Some("1")),
+            None
+        );
+        // The list still shows the country Workday guessed.
+        assert_eq!(
+            not_the_users(Some(usa), Some("India"), phone, Some("1")).as_deref(),
+            Some("Country shows \"India\", and your answer is \"United States of America\".")
+        );
+        // The country is right and the code beside the phone number is still the guessed one.
+        assert_eq!(
+            not_the_users(Some(usa), Some(usa), phone, Some("91")).as_deref(),
+            Some("the country code beside the phone number shows +91, and your phone number has another.")
+        );
+        // A page with a phone number and no Country list is checked for the code alone.
+        assert!(not_the_users(None, None, phone, Some("91")).is_some());
+        assert_eq!(not_the_users(None, None, phone, Some("1")), None);
+        // A page that shows neither, and a phone number stored without a code, say nothing.
+        assert_eq!(not_the_users(None, None, phone, None), None);
+        assert_eq!(not_the_users(None, None, "415 555 0100", Some("91")), None);
+    }
+
+    #[test]
+    fn a_question_titled_country_takes_the_users_country() {
+        assert_eq!(titled_role("Country"), Some(Role::Country));
+        assert_eq!(titled_role("Country / Territory*"), Some(Role::Country));
+        assert_eq!(titled_role("Which country would you like to work in?"), None);
     }
 
     #[test]
