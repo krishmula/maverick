@@ -10,7 +10,11 @@
 //!    (such as Apply or Continue) or when to stop.
 //!
 //! Maverick never presses Submit on an unconfigured site. Whatever the model asks for, the code
-//! presses only a button whose words say it opens the form or moves to the next step.
+//! presses only a button whose words say it opens the form, adds an entry or leads to the review.
+//! A button that only says it goes on, such as Next or Continue, can be the one that sends the
+//! application. Maverick presses it only when the page's own list of steps marks the current step
+//! and names a review or submit step after it (`names_a_later_review`). Otherwise the form waits
+//! for the user.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -321,7 +325,7 @@ pub async fn fill_with(
             let has_next = snapshot
                 .buttons
                 .iter()
-                .any(|button| !button.disabled && is_advance_button(&button.text));
+                .any(|button| !button.disabled && (is_advance_button(&button.text) || leads_to_review(&button.text)));
 
             // Fast path: a screen with unprocessed fields (including newly revealed conditional
             // fields on a second pass) fills directly via `apply::fill_form`.
@@ -452,12 +456,23 @@ pub async fn fill_with(
                         };
                     }
                     let opening = !has_fields && screens_filled == 0;
-                    if !may_press(button, opening) {
-                        break 'screens End::Stopped(format!(
-                            "Maverick did not press {:?}, because it could send the application. Press it yourself \
-                             if it only goes on, then click Let Maverick finish.",
-                            button.text
-                        ));
+                    match may_press(button, opening, names_a_later_review(&snapshot.step_lists)) {
+                        Press::Allowed => {}
+                        Press::MayBeTheLastStep => {
+                            break 'screens End::Stopped(format!(
+                                "Maverick did not press {:?}, because it could not tell that this is not the last \
+                                 step, where the press would send the application. Press it yourself if it only \
+                                 goes on, then click Let Maverick finish.",
+                                button.text
+                            ));
+                        }
+                        Press::MaySend => {
+                            break 'screens End::Stopped(format!(
+                                "Maverick did not press {:?}, because it could send the application. Press it \
+                                 yourself if it only goes on, then click Let Maverick finish.",
+                                button.text
+                            ));
+                        }
                     }
                     if button.disabled {
                         break 'screens End::Stopped(format!(
@@ -835,6 +850,8 @@ pub fn is_final_submit(label: &str, has_fields: bool) -> bool {
     false
 }
 
+/// True for a button whose words only say that it goes on. They do not say where to: on the last
+/// step of a form such a button sends the application.
 fn is_advance_button(label: &str) -> bool {
     starts_with_any(
         label,
@@ -847,31 +864,110 @@ fn is_advance_button(label: &str) -> bool {
             "save & next",
             "go to next",
             "proceed",
-            "review",
         ],
     )
 }
 
+/// True for a button whose words say it leads to the review, the page an application is sent from.
+/// "Review and submit" is a Submit: `is_final_submit` takes it first.
+fn leads_to_review(label: &str) -> bool {
+    starts_with_any(label, &["review"])
+}
+
+/// What the code answers when the model asks for a button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Press {
+    Allowed,
+    /// The button only says it goes on, and the page does not show that a review comes later.
+    MayBeTheLastStep,
+    /// The button's words say it sends, or say nothing Maverick knows.
+    MaySend,
+}
+
 /// Whether Maverick may press a button the model picked. Words it does not know count as a Submit.
 /// `opening` says nothing is filled yet and the page has no fields, so "Apply" opens the form.
-fn may_press(button: &ScannedButton, opening: bool) -> bool {
+/// `review_later` says the page's own list of steps names a review after the current step.
+fn may_press(button: &ScannedButton, opening: bool, review_later: bool) -> Press {
     if is_final_submit(&button.text, !opening) {
-        return false;
+        return Press::MaySend;
     }
-    if is_advance_button(&button.text) || starts_with_any(&button.text, &["add"]) {
-        return true;
+    if leads_to_review(&button.text) || starts_with_any(&button.text, &["add"]) {
+        return Press::Allowed;
+    }
+    // A link on a page with no fields goes to another address. It sends no form.
+    if opening && button.href.is_some() {
+        return Press::Allowed;
+    }
+    // A page the user hands back can be the last one, with no fields left on it. So a button
+    // that only goes on needs the same proof there as on a form.
+    if is_advance_button(&button.text) {
+        return if review_later {
+            Press::Allowed
+        } else {
+            Press::MayBeTheLastStep
+        };
     }
     let label = normalize(&button.text);
-    opening
-        && (button.href.is_some()
-            || has_word(&label, "apply")
+    let opens = opening
+        && (has_word(&label, "apply")
             || label.ends_with("interested")
             || starts_with_any(
                 &label,
                 &[
                     "start", "begin", "accept", "agree", "allow", "got it", "reject", "decline",
                 ],
-            ))
+            ));
+    if opens { Press::Allowed } else { Press::MaySend }
+}
+
+/// True when a step's name says the application is looked over or sent on it.
+fn names_review(label: &str) -> bool {
+    ["review", "summary", "preview", "submit", "submission"]
+        .iter()
+        .any(|word| has_word(label, word))
+}
+
+/// True when a step's name says the application is already sent on it.
+fn names_the_end(label: &str) -> bool {
+    [
+        "confirm",
+        "confirmation",
+        "done",
+        "complete",
+        "completed",
+        "finish",
+        "finished",
+        "thanks",
+        "thank",
+        "success",
+    ]
+    .iter()
+    .any(|word| has_word(label, word))
+}
+
+/// True when the page proves that the current step is not the one that sends the application:
+/// every list of steps on it marks one current step, and names a review or submit step after it
+/// and none at or before it.
+///
+/// A later step alone is no proof. A site can send the application on one step and show an
+/// assessment or a confirmation as the steps after it. A step named for the review or the submit
+/// is where the site itself says the application is sent, so a press before it only goes on.
+///
+/// A list of how the company hires ("Apply, Review, Interview, Offer") is not a list of the
+/// form's steps, so nothing but the end of the form may follow the review.
+pub fn names_a_later_review(lists: &[StepList]) -> bool {
+    !lists.is_empty()
+        && lists.iter().all(|list| {
+            let (upto, later) = list.labels.split_at((list.current + 1).min(list.labels.len()));
+            let Some(review) = later.iter().position(|label| names_review(label)) else {
+                return false;
+            };
+            list.current < list.labels.len()
+                && !upto.iter().any(|label| names_review(label))
+                && later[review..]
+                    .iter()
+                    .all(|label| names_review(label) || names_the_end(label))
+        })
 }
 
 fn has_word(label: &str, wanted: &str) -> bool {
@@ -919,6 +1015,18 @@ pub struct Snapshot {
     pub buttons: Vec<ScannedButton>,
     #[serde(default)]
     pub fields: Vec<ScannedField>,
+    /// Each list of steps the page shows with exactly one step marked as the current one.
+    #[serde(default)]
+    pub step_lists: Vec<StepList>,
+}
+
+/// A page's own list of its steps, in order.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepList {
+    pub labels: Vec<String>,
+    /// The place in `labels` of the step the page marks as the current one.
+    pub current: usize,
 }
 
 impl Snapshot {
@@ -2550,6 +2658,45 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         buttons.push({ id: regButton(el), text, disabled, href, opensNewTab });
     }
 
+    // Lists of steps with exactly one step marked as the current one. Only a mark the site sets
+    // for the purpose counts: aria-current, a selected tab, or an active item in a list named for steps.
+    const stepLists = [];
+    const stepParents = new Set();
+    const STEP_NAMED = /step|wizard|progress|breadcrumb/i;
+    const ACTIVE = /(^|[\s_-])(active|current|selected)([\s_-]|$)/i;
+    const namedForSteps = (el) => {
+        for (let at = el, depth = 0; at && depth < 3; at = at.parentElement, depth++) {
+            const cls = typeof at.className === "string" ? at.className : "";
+            if (STEP_NAMED.test(`${cls} ${at.id ?? ""} ${at.getAttribute?.("aria-label") ?? ""}`)) return true;
+        }
+        return false;
+    };
+    const isCurrentStep = (el) => {
+        if (el.getAttribute("aria-current") === "step") return true;
+        if (el.getAttribute("role") === "tab") {
+            return el.getAttribute("aria-selected") === "true" && !!el.closest('[role="tablist"]');
+        }
+        const cls = typeof el.className === "string" ? el.className : "";
+        return el.tagName === "LI" && ACTIVE.test(cls) && !!el.parentElement && namedForSteps(el.parentElement);
+    };
+    for (const marked of allElements) {
+        if (!marked.getAttribute || !isVisible(marked) || !isCurrentStep(marked)) continue;
+        let item = marked.closest('li, [role="tab"], [role="listitem"]') ?? marked;
+        while (item.parentElement && item.parentElement.children.length < 2) item = item.parentElement;
+        const parent = item.parentElement;
+        if (!parent || stepParents.has(parent)) continue;
+        stepParents.add(parent);
+        const items = [...parent.children].filter((child) =>
+            child.tagName === item.tagName && isVisible(child) && clean(child.textContent));
+        const current = items.filter((child) =>
+            isCurrentStep(child) || [...child.querySelectorAll("*")].some((inner) => isCurrentStep(inner)));
+        if (items.length < 2 || items.length > 12 || current.length !== 1) continue;
+        stepLists.push({
+            labels: items.map((child) => clean(child.textContent).slice(0, 80)),
+            current: items.indexOf(current[0]),
+        });
+    }
+
     // Visible errors
     const errors = [];
     const seenErrors = new Set();
@@ -2598,6 +2745,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         errors,
         buttons,
         fields,
+        stepLists,
     };
 })()"##;
 
@@ -2709,19 +2857,13 @@ mod tests {
     }
 
     #[test]
-    fn only_buttons_that_open_or_move_on_may_be_pressed() {
+    fn only_buttons_that_open_add_or_lead_to_the_review_may_be_pressed() {
         let button = |text: &str| ScannedButton {
             text: text.into(),
             ..Default::default()
         };
-        for text in [
-            "Next",
-            "Next \u{2192}",
-            "Save & Continue",
-            "+ Add another",
-            "Review application",
-        ] {
-            assert!(may_press(&button(text), false), "{text}");
+        for text in ["+ Add another", "Add experience", "Review application", "Review"] {
+            assert_eq!(may_press(&button(text), false, false), Press::Allowed, "{text}");
         }
         for text in [
             "Apply",
@@ -2730,8 +2872,16 @@ mod tests {
             "Start application",
             "Accept all cookies",
         ] {
-            assert!(may_press(&button(text), true), "{text} opens the form");
-            assert!(!may_press(&button(text), false), "{text} on a form");
+            assert_eq!(
+                may_press(&button(text), true, false),
+                Press::Allowed,
+                "{text} opens the form"
+            );
+            assert_eq!(
+                may_press(&button(text), false, false),
+                Press::MaySend,
+                "{text} on a form"
+            );
         }
         // A review page the user hands back has no fields, so it looks like a first page.
         for text in [
@@ -2742,15 +2892,71 @@ mod tests {
             "Complete",
             "Confirm and apply",
             "Submit",
+            "Review and submit",
         ] {
-            assert!(!may_press(&button(text), true), "{text} on a page without fields");
+            assert_eq!(
+                may_press(&button(text), true, true),
+                Press::MaySend,
+                "{text} on a page without fields"
+            );
         }
         let link = ScannedButton {
             href: Some("https://careers.example.com/bewerben".into()),
             ..button("Jetzt bewerben")
         };
-        assert!(may_press(&link, true));
-        assert!(!may_press(&link, false));
+        assert_eq!(may_press(&link, true, false), Press::Allowed);
+        assert_eq!(may_press(&link, false, false), Press::MaySend);
+    }
+
+    #[test]
+    fn a_button_that_only_goes_on_needs_a_review_named_later_in_the_steps() {
+        let button = |text: &str| ScannedButton {
+            text: text.into(),
+            ..Default::default()
+        };
+        for text in ["Next", "Next \u{2192}", "Continue", "Save & Continue", "Proceed"] {
+            for opening in [false, true] {
+                assert_eq!(
+                    may_press(&button(text), opening, false),
+                    Press::MayBeTheLastStep,
+                    "{text} with no proof"
+                );
+                assert_eq!(
+                    may_press(&button(text), opening, true),
+                    Press::Allowed,
+                    "{text} with proof"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_review_after_the_current_step_proves_the_step_is_not_the_last() {
+        let list = |labels: &[&str], current: usize| StepList {
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            current,
+        };
+        let form = ["1 Your details", "2 Questions", "3 Review & submit"];
+        assert!(names_a_later_review(&[list(&form, 0)]));
+        assert!(names_a_later_review(&[list(&form, 1)]));
+        assert!(names_a_later_review(&[list(&["Details", "Review", "Confirmation"], 0)]));
+        assert!(names_a_later_review(&[list(&["Details", "Summary", "Done"], 0)]));
+
+        // No list, the review itself, and a mark outside the list.
+        assert!(!names_a_later_review(&[]));
+        assert!(!names_a_later_review(&[list(&form, 2)]));
+        assert!(!names_a_later_review(&[list(&form, 3)]));
+        // Later steps that do not say where the application is sent.
+        assert!(!names_a_later_review(&[list(&["Details", "Questions"], 0)]));
+        assert!(!names_a_later_review(&[list(&["Profile", "Assessments"], 0)]));
+        assert!(!names_a_later_review(&[list(&["Details", "Confirmation"], 0)]));
+        // How the company hires is not the form's steps.
+        assert!(!names_a_later_review(&[list(
+            &["Apply", "Review", "Interview", "Offer"],
+            0
+        )]));
+        // Two lists that disagree.
+        assert!(!names_a_later_review(&[list(&form, 0), list(&form, 2)]));
     }
 
     #[test]

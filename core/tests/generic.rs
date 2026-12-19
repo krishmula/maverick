@@ -179,7 +179,8 @@ async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
                             "fields": [
                                 { "id": "f1", "widget": "text", "label": "First Name", "required": true, "held": false, "autocomplete": "given-name" },
                                 { "id": "f2", "widget": "email", "label": "Email", "required": true, "held": false }
-                            ]
+                            ],
+                            "stepLists": [{ "labels": ["Your details", "Review"], "current": 0 }]
                         }),
                         _ => json!({
                             "url": "https://careers.example.com/jobs/42/review",
@@ -629,8 +630,17 @@ async fn a_button_that_could_send_the_application_is_never_pressed() {
             "the report names {button}: {end:?}"
         );
     }
-    let (_, pressed, _) = run_one_form("Save & Next", false).await;
-    assert_eq!(pressed, ["Save & Next"]);
+    // A button that only goes on can be the last one. This page names no review after its step.
+    for button in ["Next", "Continue", "Save & Next"] {
+        let (end, pressed, _) = run_one_form(button, false).await;
+        assert_eq!(pressed, Vec::<String>::new(), "{button} was pressed");
+        assert!(
+            matches!(&end, End::Stopped(why) if why.contains("last step")),
+            "the report says why {button} was left: {end:?}"
+        );
+    }
+    let (_, pressed, _) = run_one_form("Review application", false).await;
+    assert_eq!(pressed, ["Review application"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

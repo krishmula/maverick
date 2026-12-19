@@ -1713,7 +1713,7 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
 }
 
 /// A company's own application: a job page, a form behind Apply, and a last page whose button says
-/// Finish. It keeps the ids of the buttons pressed in `window.pressed`.
+/// Finish. The form shows its two steps. It keeps the ids of the buttons pressed in `window.pressed`.
 const COMPANY_SITE: &str = r##"<!doctype html>
 <title>Backend Engineer - Example Co</title>
 <style> .options { border: 1px solid } .options div { padding: 4px } </style>
@@ -1724,6 +1724,7 @@ const COMPANY_SITE: &str = r##"<!doctype html>
 </main>
 <main id="form" hidden>
   <h1>Your details</h1>
+  <ol class="steps"><li aria-current="step">Your details</li><li>Review</li></ol>
   <p><label for="first">First name *</label> <input id="first" required></p>
   <p><label for="place">Location</label> <input id="place" autocomplete="off"></p>
   <div id="places" class="options" role="listbox" hidden>
@@ -1742,6 +1743,7 @@ const COMPANY_SITE: &str = r##"<!doctype html>
 </main>
 <main id="review" hidden>
   <h1>Check your answers</h1>
+  <ol class="steps"><li>Your details</li><li aria-current="step">Review</li></ol>
   <button id="finish" type="button">Finish</button>
 </main>
 <script>
@@ -1818,6 +1820,114 @@ async fn a_company_site_is_filled_to_its_last_page_and_finish_is_never_pressed()
     let mut pressed: Vec<String> = serde_json::from_value(page.evaluate("pressed").await.unwrap()).unwrap();
     pressed.retain(|button| button != "country");
     assert_eq!(pressed, ["apply", "next"]);
+}
+
+/// An application built from its address: `?steps=<names split by |>&listed=<0 or 1>&button=<words>`.
+/// Each step asks one question, but a step named Review asks none. With `listed=1` each step shows
+/// the list of steps with its own marked. Every step has one button with the same words, and the
+/// last step's button sends the application. It keeps the buttons pressed in `window.pressed` and
+/// sets `window.sent` once the application is sent.
+const STEPPED_SITE: &str = r##"<!doctype html>
+<title>Apply - Example Co</title>
+<body>
+<script>
+  const asked = new URLSearchParams(location.search);
+  const names = asked.get("steps").split("|");
+  const QUESTIONS = ["First name", "Last name", "Email"];
+  window.pressed = [];
+  window.sent = false;
+  const show = (at) => {
+    const list = asked.get("listed") === "1"
+      ? `<ol class="steps">${names.map((name, i) => `<li${i === at ? ' aria-current="step"' : ""}>${name}</li>`).join("")}</ol>`
+      : "";
+    const question = /review/i.test(names[at])
+      ? ""
+      : `<p><label for="q${at}">${QUESTIONS[at]} *</label> <input id="q${at}" required></p>`;
+    document.body.innerHTML =
+      `<main><h1>${names[at]}</h1>${list}${question}<button id="go${at}" type="button">${asked.get("button")}</button></main>`;
+    document.getElementById(`go${at}`).onclick = () => {
+      pressed.push(`go${at}`);
+      if (at + 1 < names.length) return show(at + 1);
+      sent = true;
+      document.body.innerHTML = "<main><h1>Thank you</h1></main>";
+    };
+  };
+  show(0);
+</script>
+"##;
+
+/// Fills `STEPPED_SITE` as asked for in `query`, with a model that always asks for the button.
+/// Gives how the fill ended, the buttons pressed, and whether the application was sent.
+async fn fill_stepped_site(query: &str) -> (End, Vec<String>, bool) {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&format!("{}?{query}", serve(STEPPED_SITE).await))
+        .await
+        .unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 415 555 0100", "resume": "/unused.pdf",
+    }))
+    .unwrap();
+
+    let (system, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(system, System::Generic);
+    let pressed = serde_json::from_value(page.evaluate("pressed").await.unwrap()).unwrap();
+    let sent = page.evaluate("sent").await.unwrap() == true;
+    (report.end, pressed, sent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_one_page_form_whose_continue_sends_is_filled_and_not_sent() {
+    let (end, pressed, sent) = fill_stepped_site("steps=Your%20details&listed=0&button=Continue").await;
+
+    assert!(!sent, "the application was sent");
+    assert_eq!(pressed, Vec::<String>::new());
+    assert!(
+        matches!(&end, End::Stopped(why) if why.contains("\"Continue\"") && why.contains("last step")),
+        "{end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn next_is_pressed_up_to_the_review_the_steps_name_and_not_on_it() {
+    let (end, pressed, sent) =
+        fill_stepped_site("steps=Your%20details%7CQuestions%7CReview&listed=1&button=Next").await;
+
+    assert!(!sent, "the application was sent");
+    assert_eq!(pressed, ["go0", "go1"]);
+    assert!(
+        matches!(&end, End::Stopped(why) if why.contains("\"Next\"") && why.contains("last step")),
+        "{end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn next_is_not_pressed_when_the_page_names_no_review_later() {
+    // No list of steps at all, and a list whose later step is not a review.
+    for query in [
+        "steps=Your%20details%7CQuestions&listed=0&button=Next",
+        "steps=Your%20details%7CQuestions&listed=1&button=Next",
+    ] {
+        let (end, pressed, sent) = fill_stepped_site(query).await;
+
+        assert!(!sent, "the application was sent: {query}");
+        assert_eq!(pressed, Vec::<String>::new(), "{query}");
+        assert!(
+            matches!(&end, End::Stopped(why) if why.contains("\"Next\"") && why.contains("last step")),
+            "{query}: {end:?}"
+        );
+    }
 }
 
 /// Fills a live application on a site with no tailored module, with made-up answers. It uploads a
