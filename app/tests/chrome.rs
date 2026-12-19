@@ -960,6 +960,81 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
     );
 }
 
+/// A reconstruction of the country fields of Workday's "My Information": see the comment at its
+/// top.
+const WORKDAY_COUNTRY: &str = include_str!("workday_country.html");
+
+/// Workday starts a new application on the country it guesses from where the user is. The fill
+/// must leave the page with the user's own country and country code, whatever the page showed
+/// first, and must not leave it otherwise.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary"]
+async fn a_reconstructed_workday_page_is_left_only_with_the_users_country() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let form = serve(WORKDAY_COUNTRY).await;
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+    }))
+    .unwrap();
+    let job = || workday::Job {
+        job: "Backend Engineer, Springfield".into(),
+        description: String::new(),
+    };
+    const SHOWN: &str = "[window.left, window.picks, window.redrawn > 0, window.submitted === true]";
+    let (usa, code) = ("United States of America", "United States of America (+1)");
+
+    // The page shows another country, and draws each list anew right after it opens, which
+    // takes the keyboard focus from the list. The pick still goes in, once.
+    page.navigate(&format!("{form}?start=India&redraw")).await.unwrap();
+    let picked = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
+        .await
+        .unwrap();
+    assert_eq!(picked.end, End::Review, "{:?}", picked.outcomes);
+    assert_eq!(
+        page.evaluate(SHOWN).await.unwrap(),
+        json!([[usa, code, "415 555 0100"], 1, true, false])
+    );
+
+    // The page shows the user's country from the start. Nothing is picked, and the page goes on.
+    let start = usa.replace(' ', "%20");
+    page.navigate(&format!("{form}?start={start}&redraw")).await.unwrap();
+    let kept = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
+        .await
+        .unwrap();
+    assert_eq!(kept.end, End::Review, "{:?}", kept.outcomes);
+    assert_eq!(
+        page.evaluate(SHOWN).await.unwrap(),
+        json!([[usa, code, "415 555 0100"], 0, true, false])
+    );
+
+    // The page puts its first country back after the pick. The fill does not leave the page.
+    page.navigate(&format!("{form}?start=India&revert")).await.unwrap();
+    let reverted = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
+        .await
+        .unwrap();
+    let End::Stopped(why) = &reverted.end else {
+        panic!("the fill ended with {:?}", reverted.end);
+    };
+    assert!(
+        why.contains("Country shows \"India\", and your answer is \"United States of America\"."),
+        "{why}"
+    );
+    assert_eq!(page.evaluate("window.left === undefined").await.unwrap(), true);
+}
+
 /// Proves the part of Workday that needs no account, on a live posting: the job is read, the
 /// application is opened by way of "Apply Manually", and the sign-in wall is reported.
 /// It is given no sign-in and never reads the Keychain, so it types nothing, creates no account
