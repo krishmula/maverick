@@ -66,6 +66,7 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
     match &report.end {
         // The form's own checks let every page through.
         End::Review => return Step::Ready,
+        End::Sent => return Step::Submitting,
         End::Stopped(why) => return Step::NeedsYou(why.clone()),
         End::Page => {}
     }
@@ -306,6 +307,8 @@ mod tests {
         // An answer the form held already leaves nothing for the user to do.
         assert_eq!(after_fill_alone(&report(End::Page)), Step::Ready);
         assert_eq!(after_fill_alone(&report(End::Review)), Step::Ready);
+        // A press on the way sent the application, so it goes on to be recorded.
+        assert_eq!(after_fill_alone(&report(End::Sent)), Step::Submitting);
         assert_eq!(
             after_fill_alone(&report(End::Stopped("Workday did not take My Experience.".into()))),
             Step::NeedsYou("Workday did not take My Experience.".into())

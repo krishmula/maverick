@@ -1119,7 +1119,7 @@ async fn fill_form(
         Some(form) => match page.navigate(&form).await {
             Ok(()) => {
                 progress(Progress::Filling);
-                system.fill(&page, &answers).await
+                system.fill(&page, &answers, &may_submit).await
             }
             Err(error) => Err(error.into()),
         },
@@ -1136,19 +1136,21 @@ async fn fill_form(
                 Some(form) => match page.navigate(&form).await {
                     Ok(()) => {
                         progress(Progress::Filling);
-                        system.fill(&page, &answers).await
+                        system.fill(&page, &answers, &may_submit).await
                     }
                     Err(error) => Err(error.into()),
                 },
                 None => {
                     progress(Progress::Filling);
-                    system.fill(&page, &answers).await
+                    system.fill(&page, &answers, &may_submit).await
                 }
             }
         }
     };
     // Maverick submits only a form in which nothing is left for the user.
     let sent = match &report {
+        // The fill's own press of a step's button sent it, as an iCIMS site can do.
+        Ok(report) if report.end == apply::End::Sent => Some(Sent::Confirmed),
         Ok(report) if may_submit.load(Ordering::SeqCst) && report.held_for_the_user().is_none() => {
             // A form in a background tab can sit on its submit until the tab shows, so the tab
             // comes forward for the press and the wait. One submit shows at a time.

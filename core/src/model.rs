@@ -28,7 +28,8 @@ In basis, name the fact you used in one short sentence.";
 
 const REQUIRED: &str = "The request says which questions the form requires. Every other question is \
 optional. Where a fact says to give something only when it is required, an optional question about it \
-takes null.";
+takes null. A required question that asks for a detail only in case something is true of the applicant, \
+such as the name of the employee who referred them, takes N/A when no fact says that it is true.";
 
 const NO_TERMS: &str = "Always answer null for agreements, acknowledgments and certifications.";
 const AGREES_TO_TERMS: &str = "The applicant agrees to every form's terms. Where a question only asks the \

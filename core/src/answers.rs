@@ -423,6 +423,11 @@ impl Answers {
         let stated = match self.rule_answer(own_words(&question.title))? {
             Some(stated) => stated,
             None => match (&question.kind, question.role) {
+                // A list that follows a question can hold that question's answer. On live forms
+                // "Please specify" came after "How did you hear about us?" and listed the sites.
+                (Kind::Choice { .. }, _) if self.answer_to_the_question_before(question).is_some() => {
+                    return self.answer_to_the_question_before(question).ok_or(Unanswered::NoRule);
+                }
                 // A form asks for today's date where the applicant signs a statement.
                 (Kind::Date, _)
                     if normalized(own_words(&question.title))
@@ -444,6 +449,14 @@ impl Answers {
             },
         };
         question.kind.answer_from(stated)
+    }
+
+    /// The standard answer to the question that `question` follows, when it is one of the
+    /// options of `question`.
+    fn answer_to_the_question_before(&self, question: &Question) -> Option<Answer> {
+        let before = question.title.split_once(FOLLOWS)?.1.strip_suffix(')')?;
+        let stated = self.rule_answer(before).ok()??;
+        question.kind.answer_from(stated).ok()
     }
 
     /// The name, or the part of it, that a question asks for. `None` for a question about
@@ -1190,6 +1203,20 @@ mod tests {
             kind,
             role: None,
         })
+    }
+
+    #[test]
+    fn a_list_that_follows_a_question_takes_that_questions_answer_when_it_lists_it() {
+        let follows = "Please specify (This follows the question: How did you hear about us?)";
+        let sites = Kind::Choice {
+            options: options(&["Facebook", "LinkedIn", "Other"]),
+        };
+        assert_eq!(ask(follows, sites), Ok(Answer::Choice("LinkedIn".into())));
+        let others = Kind::Choice {
+            options: options(&["Career fair", "Employee referral"]),
+        };
+        assert_eq!(ask(follows, others), Err(Unanswered::NoRule));
+        assert_eq!(ask(follows, Kind::Text), Err(Unanswered::NoRule));
     }
 
     fn options(labels: &[&str]) -> Vec<String> {
