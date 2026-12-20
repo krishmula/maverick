@@ -335,6 +335,12 @@ impl Page {
 
     /// Clicks the middle of an element with the mouse.
     pub async fn click(&self, element: &Locator) -> Result<(), PageError> {
+        self.click_if(element, || true).await.map(|_| ())
+    }
+
+    /// A covered button may take time to become clickable. Check approval immediately before
+    /// mouse-down and return false if the user withdrew it while we waited.
+    pub(crate) async fn click_if(&self, element: &Locator, approved: impl FnOnce() -> bool) -> Result<bool, PageError> {
         let find = format!(
             r#"(() => {{
                     const element = {};
@@ -374,15 +380,25 @@ impl Page {
                 },
             });
         };
-        for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-            let button = if kind == "mouseMoved" { "none" } else { "left" };
+        self.send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 1
+            }),
+        )
+        .await?;
+        if !approved() {
+            return Ok(false);
+        }
+        for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+            let button = "left";
             self.send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": 1 }),
             )
             .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Puts files from this computer into a file input, as if the user had picked them.

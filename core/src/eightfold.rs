@@ -39,7 +39,7 @@ pub const SUBMITTED: &str = r#"#form-submission-success-message, [data-test-id="
 
 /// Script for the messages Eightfold writes under the fields its own check refused, after a
 /// press on Submit.
-pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
+pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].filter(error => error.getClientRects().length && getComputedStyle(error).visibility !== "hidden").map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
 
 /// How long the application gets to show its form, or a sign-in, after it opens.
 const SCREEN_WAIT: Duration = Duration::from_secs(30);
@@ -141,19 +141,6 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         }
     }
 
-    // An Eightfold form asks its voluntary questions beside the rest, so the model reads the
-    // user's disclosures with the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = match answers.disclosures.is_empty() {
-        true => answers,
-        false => {
-            disclosing = Answers {
-                facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-                ..answers.clone()
-            };
-            &disclosing
-        }
-    };
     let eightfold = Eightfold {
         agrees_to_terms: answers.standing.agrees_to_terms,
         controls: Mutex::new(HashMap::new()),

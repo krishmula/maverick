@@ -466,18 +466,9 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .await
         .map_err(during("waiting for the form to appear"))?;
 
-    // The model reads the disclosures beside the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = if answers.disclosures.is_empty() {
+    if answers.disclosures.is_empty() {
         form.fields.retain(|field| !VOLUNTARY.contains(&field.path.as_str()));
-        answers
-    } else {
-        disclosing = Answers {
-            facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-            ..answers.clone()
-        };
-        &disclosing
-    };
+    }
     apply::fill_form(page, answers, form, &Greenhouse).await
 }
 

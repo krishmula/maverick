@@ -120,17 +120,9 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     };
 
     let mut form_fields = fields(&page_data.fields);
-    let disclosing;
-    let answers = if answers.disclosures.is_empty() {
+    if answers.disclosures.is_empty() {
         form_fields.retain(|field| !is_voluntary(&field.path));
-        answers
-    } else {
-        disclosing = Answers {
-            facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-            ..answers.clone()
-        };
-        &disclosing
-    };
+    }
 
     apply::fill_form(
         page,

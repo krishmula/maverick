@@ -65,12 +65,13 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
     }
     match &report.end {
         // The form's own checks let every page through.
-        End::Review => return Step::Ready,
+        End::Review => return report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
+        End::Sent => return Step::Submitting,
         End::Stopped(why) => return Step::NeedsYou(why.clone()),
         End::Page => {}
     }
     match report.outcomes.iter().filter(|outcome| outcome.is_open()).count() {
-        0 => Step::Ready,
+        0 => report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
         1 => Step::NeedsYou("1 required field needs your answer.".into()),
         open => Step::NeedsYou(format!("{open} required fields need your answer.")),
     }
@@ -103,6 +104,8 @@ pub fn ready(report: Option<&Report>) -> String {
 /// One approved posting in the queue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
+    /// Set only if Auto-apply covered this company when the posting was approved.
+    pub auto_company: Option<String>,
     pub title: String,
     /// The posting's own address, or the link it was found by when Maverick cannot fill it.
     pub address: String,
@@ -153,6 +156,7 @@ impl Queue {
             }
             Some(_) => {}
             None => self.runs.push(Run {
+                auto_company: None,
                 title,
                 address,
                 step: Step::Queued,
@@ -326,6 +330,8 @@ mod tests {
         // An answer the form held already leaves nothing for the user to do.
         assert_eq!(after_fill_alone(&report(End::Page)), Step::Ready);
         assert_eq!(after_fill_alone(&report(End::Review)), Step::Ready);
+        // A press on the way sent the application, so it goes on to be recorded.
+        assert_eq!(after_fill_alone(&report(End::Sent)), Step::Submitting);
         assert_eq!(
             after_fill_alone(&report(End::Stopped("Workday did not take My Experience.".into()))),
             Step::NeedsYou("Workday did not take My Experience.".into())

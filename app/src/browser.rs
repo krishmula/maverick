@@ -386,7 +386,7 @@ impl Browser {
         }
         let (bridge, database) = (self.bridge.clone(), self.database.clone());
         let recorded = self.background.spawn(async move {
-            let watched = if system == System::Generic {
+            let watched = if matches!(system, System::Generic | System::Amazon) {
                 submitted_by_tab(&bridge, tab.connection, tab.tab.id, &tab.tab.url, &tab.tab.title).await
             } else {
                 let confirmation = system.submitted();
@@ -490,12 +490,45 @@ impl Browser {
         &self.queue
     }
 
-    /// Queues an approved posting. It fills in a background tab once a slot is free, and Maverick
-    /// submits it when nothing in the form is left for the user.
-    pub fn enqueue(&mut self, title: String, address: String, cx: &mut Context<Self>) {
-        self.queue.add(title, address);
+    /// A later opt-in must never authorize a previously queued application.
+    pub fn enqueue(&mut self, title: String, address: String, company: &str, cx: &mut Context<Self>) {
+        let fresh = self
+            .queue
+            .get(&address)
+            .is_none_or(|run| matches!(run.step, Step::Failed(..)));
+        self.queue.add(title, address.clone());
+        if fresh && let Some(run) = self.queue.get_mut(&address) {
+            run.auto_company = self
+                .database
+                .as_deref()
+                .filter(|db| {
+                    maverick_core::auto::is_on(db) && maverick_core::auto::Scope::load(db).covers(&address, company)
+                })
+                .map(|_| company.to_owned());
+        }
         self.pump(cx);
         cx.notify();
+    }
+
+    /// Narrow permissions for queued and active forms, leaving explicit handbacks alone.
+    pub fn restrict_auto_apply(&mut self, scope: Option<&maverick_core::auto::Scope>) {
+        let revoked: Vec<_> = self
+            .queue
+            .runs()
+            .iter()
+            .filter(|run| {
+                run.auto_company
+                    .as_ref()
+                    .is_some_and(|company| !scope.is_some_and(|s| s.covers(&run.address, company)))
+            })
+            .map(|run| run.address.clone())
+            .collect();
+        for address in revoked {
+            self.queue.get_mut(&address).unwrap().auto_company = None;
+            if let Some(flag) = self.may_submit.get(&address) {
+                flag.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Takes a posting out of the queue if it has not started.
@@ -576,6 +609,7 @@ impl Browser {
             "You handed the form back to Maverick.",
         );
         self.log(entry, cx);
+        self.queue.get_mut(address).unwrap().auto_company = None;
         if !filled {
             if tab.tab.url.is_empty() {
                 tab.tab.url = address.to_owned();
@@ -592,7 +626,11 @@ impl Browser {
         }
         self.log_step(address, cx);
         cx.notify();
-        let pressed = self.background.spawn(submit_in_tab(self.bridge.clone(), system, tab));
+        let may_submit = Arc::new(AtomicBool::new(true));
+        self.may_submit.insert(address.to_owned(), may_submit.clone());
+        let pressed = self
+            .background
+            .spawn(submit_in_tab(self.bridge.clone(), system, tab, may_submit));
         let address = address.to_owned();
         cx.spawn(async move |this, cx| {
             let sent = pressed.await.unwrap_or_else(|stopped| Err(stopped.to_string()));
@@ -630,7 +668,9 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
-        let may_submit = Arc::new(AtomicBool::new(true));
+        let may_submit = Arc::new(AtomicBool::new(
+            handed_back || self.queue.get(&address).is_some_and(|run| run.auto_company.is_some()),
+        ));
         self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
             self.bridge.clone(),
@@ -793,6 +833,7 @@ impl Browser {
             };
             let why = "Maverick restarted while this form was open. Submit it in the tab, and Maverick records it.";
             let adopted = self.queue.adopt(queue::Run {
+                auto_company: None,
                 title: title.clone(),
                 address: address.clone(),
                 step: Step::NeedsYou(why.to_owned()),
@@ -875,7 +916,7 @@ enum Watched {
     Gone,
 }
 
-/// Watches an unconfigured site's tab through Chrome's tab list (which needs no host permissions)
+/// Watches the application tab through Chrome's tab list (which needs no host permissions)
 /// until its URL or title changes to a confirmation page, or the tab closes.
 async fn submitted_by_tab(
     bridge: &Bridge,
@@ -895,7 +936,7 @@ async fn submitted_by_tab(
                 {
                     Some(current) => {
                         seen_tab = true;
-                        if maverick_core::generic::looks_submitted(
+                        if maverick_core::generic::confirms_application(
                             initial_url,
                             initial_title,
                             &current.tab.url,
@@ -1056,7 +1097,12 @@ impl From<&str> for Stopped {
 static SUBMIT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Presses Submit on the form in `tab`, with the tab forward, and says what the page showed.
-async fn submit_in_tab(bridge: Arc<Bridge>, system: System, tab: Tab) -> Result<Sent, String> {
+async fn submit_in_tab(
+    bridge: Arc<Bridge>,
+    system: System,
+    tab: Tab,
+    may_submit: Arc<AtomicBool>,
+) -> Result<Sent, String> {
     let _turn = SUBMIT_TURN.lock().await;
     let forward = Command::ActivateTab {
         tab_id: tab.tab.id,
@@ -1069,11 +1115,14 @@ async fn submit_in_tab(bridge: Arc<Bridge>, system: System, tab: Tab) -> Result<
     let page = Page::attach(bridge.clone(), &tab)
         .await
         .map_err(|error| error.to_string())?;
-    let sent = system.submit(&page).await.unwrap_or_else(|error| {
-        Sent::Unconfirmed(format!(
-            "{error} Look at the tab before you do anything else: the application may have gone through."
-        ))
-    });
+    let sent = system
+        .submit_if_approved(&page, &may_submit)
+        .await
+        .unwrap_or_else(|error| {
+            Sent::Unconfirmed(format!(
+                "{error} Look at the tab before you do anything else: the application may have gone through."
+            ))
+        });
     if sent == Sent::Confirmed {
         let _ = page.send("Page.close", serde_json::json!({})).await;
     }
@@ -1174,7 +1223,7 @@ async fn fill_form(
         Some(form) => match page.navigate(&form).await {
             Ok(()) => {
                 progress(Progress::Filling);
-                system.fill_resolved(&page, &answers).await
+                system.fill_resolved(&page, &answers, &may_submit).await
             }
             Err(error) => Err(error.into()),
         },
@@ -1191,18 +1240,18 @@ async fn fill_form(
                 Some(form) => match page.navigate(&form).await {
                     Ok(()) => {
                         progress(Progress::Filling);
-                        system.fill_resolved(&page, &answers).await
+                        system.fill_resolved(&page, &answers, &may_submit).await
                     }
                     Err(error) => Err(error.into()),
                 },
                 None => {
                     progress(Progress::Filling);
-                    system.fill_resolved(&page, &answers).await
+                    system.fill_resolved(&page, &answers, &may_submit).await
                 }
             }
         }
     };
-    let (resolved_system, report) = match filled {
+    let (resolved_system, mut report) = match filled {
         Ok((resolved, report)) => (resolved, Ok(report)),
         Err(error) => (system, Err(error)),
     };
@@ -1221,7 +1270,8 @@ async fn fill_form(
     }
     // Maverick submits only a form in which nothing is left for the user, and only on systems it
     // is allowed to submit.
-    let sent = match &report {
+    let sent = match &mut report {
+        Ok(report) if report.end == apply::End::Sent => Some(Sent::Confirmed),
         Ok(report)
             if resolved_system.auto_submits()
                 && may_submit.load(Ordering::SeqCst)
@@ -1238,7 +1288,7 @@ async fn fill_form(
                     window_id: tab.tab.window_id,
                 };
                 let _ = bridge.request(tab.connection, &forward).await;
-                Some(resolved_system.submit(&page).await.unwrap_or_else(|error| {
+                Some(resolved_system.submit_completed(&page, &answers, report, &may_submit).await.unwrap_or_else(|error| {
                     Sent::Unconfirmed(format!(
                         "{error} Look at the tab before you do anything else: the application may have gone through."
                     ))
@@ -1256,7 +1306,10 @@ async fn fill_form(
     // Chrome's debugging bar goes away with the detach, whether or not the fill worked.
     let detached = page.detach().await;
     let report = report.map_err(|error| Stopped {
-        needs_you: matches!(error, FillError::SignInNeeded { .. } | FillError::SignIn(_)),
+        needs_you: matches!(
+            error,
+            FillError::SignInNeeded { .. } | FillError::SignIn(_) | FillError::Changed(_)
+        ),
         failure: match error {
             FillError::Closed => Failure::Closed,
             _ => Failure::Failed,
@@ -1455,10 +1508,10 @@ mod tests {
         browser.update(cx, |browser, cx| {
             browser.set_parallel(2, cx);
             for id in 1..=3 {
-                browser.enqueue(format!("Engineer {id} at Example Co"), ashby(id), cx);
+                browser.enqueue(format!("Engineer {id} at Example Co"), ashby(id), "Example Co", cx);
             }
-            browser.enqueue("Engineer 8 at Example Co".into(), company.into(), cx);
-            browser.enqueue("Engineer 7 at Example Co".into(), elsewhere.into(), cx);
+            browser.enqueue("Engineer 8 at Example Co".into(), company.into(), "Example Co", cx);
+            browser.enqueue("Engineer 7 at Example Co".into(), elsewhere.into(), "Example Co", cx);
         });
 
         let ended = || {
@@ -1781,6 +1834,40 @@ mod tests {
         assert!(chrome.join().unwrap() >= 2);
     }
 
+    #[gpui_kit::test]
+    fn auto_apply_only_authorizes_new_covered_runs_and_revokes_active_ones(cx: &mut gpui_kit::TestAppContext) {
+        use maverick_core::auto;
+        let (browser, _, _runtime) = waiting_browser(cx, None);
+        let scratch = tempfile::tempdir().unwrap();
+        let db = scratch.path().join("test.db");
+        let first = "https://jobs.lever.co/example/1";
+        let second = "https://jobs.lever.co/example/2";
+        let third = "https://jobs.lever.co/example/3";
+        browser.update(cx, |browser, cx| {
+            browser.database = Some(db.clone());
+            browser.enqueue("Engineer".into(), first.into(), "Example", cx);
+            auto::set_on(&db, true).unwrap();
+            browser.enqueue("Engineer".into(), first.into(), "Example", cx);
+            assert!(browser.queue.get(first).unwrap().auto_company.is_none());
+            let mut scope = auto::Scope::default();
+            scope.toggle_company("Excluded");
+            scope.save(&db).unwrap();
+            browser.enqueue("Engineer".into(), second.into(), "Excluded", cx);
+            assert!(browser.queue.get(second).unwrap().auto_company.is_none());
+            browser.enqueue("Engineer".into(), third.into(), "Example", cx);
+            assert_eq!(
+                browser.queue.get(third).unwrap().auto_company.as_deref(),
+                Some("Example")
+            );
+            let flag = Arc::new(AtomicBool::new(true));
+            browser.may_submit.insert(third.into(), flag.clone());
+            scope.toggle_company("Example");
+            browser.restrict_auto_apply(Some(&scope));
+            assert!(!flag.load(Ordering::SeqCst));
+            assert!(browser.queue.get(third).unwrap().auto_company.is_none());
+        });
+    }
+
     /// A decision taken back while its form fills keeps Maverick from pressing Submit on it.
     #[gpui_kit::test]
     fn taking_an_approval_back_stops_its_submit(cx: &mut gpui_kit::TestAppContext) {
@@ -1830,6 +1917,7 @@ mod tests {
         };
         browser.update(cx, |browser, _| {
             browser.queue.adopt(queue::Run {
+                auto_company: None,
                 title: "Backend Engineer at Example Co".into(),
                 address: address.clone(),
                 step: Step::NeedsYou("1 required field needs your answer.".into()),
@@ -1966,6 +2054,7 @@ mod tests {
         };
         browser.update(cx, |browser, _| {
             browser.queue.adopt(queue::Run {
+                auto_company: None,
                 title: "Backend Engineer at Example Co".into(),
                 address: address.clone(),
                 step: Step::NeedsYou("Workday did not take My Experience.".into()),

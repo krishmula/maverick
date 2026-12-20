@@ -9,7 +9,7 @@
 //! 3. On multi-step flows or landing pages, ask the model which non-submit button to click next
 //!    (such as Apply or Continue) or when to stop.
 //!
-//! Maverick never presses Submit on an unconfigured site. Whatever the model asks for, the code
+//! Filling stops before Submit. Only the separate submission step may press it. Whatever the model asks for, the code
 //! presses only a button whose words say it opens the form, adds an entry or leads to the review.
 //! A button that only says it goes on, such as Next or Continue, can be the one that sends the
 //! application. Maverick presses it only when the page's own list of steps marks the current step
@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -51,7 +52,7 @@ const LIST_WAIT: Duration = Duration::from_secs(3);
 const SUGGESTION_WAIT: Duration = Duration::from_millis(1800);
 const LIST_GAP: Duration = Duration::from_millis(120);
 
-const GENERIC_NOTE: &str = "Filled with Maverick's general form filler. Check every answer before you submit.";
+const GENERIC_NOTE: &str = "Filled with the General Filler.";
 
 /// Hosts Maverick deliberately leaves out of the general filler.
 /// LinkedIn is driven separately with account limits; Simplify is a job board wrapper.
@@ -98,6 +99,44 @@ pub fn posting_address(address: &str) -> Option<String> {
 /// Generic postings open at their own address; the filler clicks Apply if needed.
 pub fn form_address(address: &str) -> Option<String> {
     is_posting(address).then(|| address.to_owned())
+}
+
+/// Recording an application needs stronger evidence than stopping navigation.
+/// A generic success page can also follow an upload or a sign-in.
+pub fn confirms_application(initial_url: &str, initial_title: &str, url: &str, title: &str) -> bool {
+    let receipt_url = |address: &str| {
+        let path = address
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        url_looks_submitted(address)
+            && matches!(
+                path.rsplit('/').next(),
+                Some("application-submitted" | "application-received")
+            )
+    };
+    let receipt_title = |text: &str| {
+        let lower = text.trim().to_lowercase();
+        let heading = lower
+            .split(" - ")
+            .next()
+            .unwrap_or_default()
+            .split(" | ")
+            .next()
+            .unwrap_or_default();
+        matches!(
+            heading.trim_end_matches(['!', '.']),
+            "thank you for applying"
+                | "thanks for applying"
+                | "application submitted"
+                | "application received"
+                | "we received your application"
+                | "your application has been submitted"
+                | "your application has been received"
+        )
+    };
+    (receipt_url(url) && !receipt_url(initial_url)) || (receipt_title(title) && !receipt_title(initial_title))
 }
 
 /// True when a tab's URL or title changed from its pre-submit state to one that clearly confirms
@@ -182,14 +221,18 @@ fn host_of(address: &str) -> Option<&str> {
 /// Fills an application on an unconfigured site, or hands off to a configured system if the page
 /// embeds or redirects to one. Never presses Submit.
 pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
-    let (_, report) = fill_or_handoff(page, answers).await?;
+    let (_, report) = fill_or_handoff(page, answers, &AtomicBool::new(false)).await?;
     Ok(report)
 }
 
 /// Like `fill`, and also returns which `System` actually filled the form (e.g., `System::Greenhouse`
 /// if an embedded Greenhouse iframe was detected and handed off).
-pub async fn fill_or_handoff(page: &Page, answers: &Answers) -> Result<(System, Report), FillError> {
-    fill_with(page, answers, &ModelDecider).await
+pub(crate) async fn fill_or_handoff(
+    page: &Page,
+    answers: &Answers,
+    may_submit: &AtomicBool,
+) -> Result<(System, Report), FillError> {
+    fill_steps(page, answers, &ModelDecider, may_submit).await
 }
 
 /// What the screen-level model decision asks the loop to do next.
@@ -232,6 +275,15 @@ pub async fn fill_with(
     answers: &Answers,
     decider: &impl ScreenDecider,
 ) -> Result<(System, Report), FillError> {
+    fill_steps(page, answers, decider, &AtomicBool::new(false)).await
+}
+
+async fn fill_steps(
+    page: &Page,
+    answers: &Answers,
+    decider: &impl ScreenDecider,
+    may_submit: &AtomicBool,
+) -> Result<(System, Report), FillError> {
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
@@ -242,6 +294,7 @@ pub async fn fill_with(
     let mut job_description = String::new();
     let mut processed_fields: HashSet<String> = HashSet::new();
     let mut passes_on_screen: HashMap<String, usize> = HashMap::new();
+    let mut repaired_screens = HashSet::new();
     let mut clicked_buttons: HashSet<(String, String)> = HashSet::new();
     let mut opened_iframes: HashSet<String> = HashSet::new();
     let mut screens_filled: usize = 0;
@@ -254,7 +307,7 @@ pub async fn fill_with(
                         .await
                         .map_err(during("opening the embedded application form"))?;
                 }
-                let report = system.fill_configured(page, answers).await?;
+                let report = system.fill_configured(page, answers, may_submit).await?;
                 return Ok((system, report));
             }
 
@@ -266,7 +319,7 @@ pub async fn fill_with(
                         .await
                         .map_err(during("opening the embedded application form"))?;
                 }
-                let report = system.fill_configured(page, answers).await?;
+                let report = system.fill_configured(page, answers, may_submit).await?;
                 return Ok((system, report));
             }
 
@@ -317,7 +370,18 @@ pub async fn fill_with(
                 .fields
                 .iter()
                 .any(|field| !field.held && !processed_fields.contains(&field_key(&screen_id, field)));
-            let already_filled = pass_count > 0 && (!has_new_fields || pass_count >= MAX_PASSES_PER_SCREEN);
+            if has_new_fields && pass_count >= MAX_PASSES_PER_SCREEN {
+                break 'screens End::Stopped(
+                    "The page keeps adding questions. Check the new fields in the tab.".into(),
+                );
+            }
+            let already_filled = pass_count > 0 && !has_new_fields;
+            if already_filled && snapshot.fields.iter().any(|field| !field.validation.is_empty()) {
+                if repaired_screens.insert(screen_id.clone()) && repair(page, answers, &snapshot, &mut whole).await? {
+                    continue;
+                }
+                break 'screens End::Stopped("The page still shows a field error. Check it in the tab.".into());
+            }
             let has_submit = snapshot
                 .buttons
                 .iter()
@@ -517,6 +581,26 @@ pub async fn fill_with(
                             button.text
                         ));
                     }
+                    // A field error can change the fingerprint without advancing the form.
+                    if screen_key(&after) == screen_key(&snapshot) && !opening {
+                        let key = screen_key(&snapshot);
+                        if after.step_lists == snapshot.step_lists
+                            && after.fields.iter().any(|field| {
+                                !field.validation.is_empty() && snapshot.fields.iter().any(|old| old.id == field.id)
+                            })
+                        {
+                            if repaired_screens.insert(key) && repair(page, answers, &snapshot, &mut whole).await? {
+                                clicked_buttons.remove(&(fingerprint, button_id));
+                                continue;
+                            }
+                            break 'screens End::Stopped(
+                                "The site still rejects an answer. Check the highlighted fields in the tab.".into(),
+                            );
+                        }
+                        if !after.errors.is_empty() {
+                            break 'screens End::Stopped(format!("The page did not advance: {}", after.errors[0]));
+                        }
+                    }
                     if after.fingerprint() == fingerprint {
                         let problem = after
                             .errors
@@ -547,6 +631,192 @@ pub async fn fill_with(
     Ok((System::Generic, whole))
 }
 
+fn same_question(left: &str, right: &str) -> bool {
+    let label = |s: &str| {
+        let s = s.trim();
+        let s = s
+            .split_once("No location found.")
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| {
+                prefix
+                    .trim_end_matches(['✱', '*', ' '])
+                    .eq_ignore_ascii_case("Current location")
+            })
+            .unwrap_or(s);
+        normalize(s.trim_end_matches(['✱', '*', ' ', ':']))
+    };
+    !left.is_empty() && label(left) == label(right)
+}
+
+fn entered_by_maverick(field: &ScannedField, whole: &Report) -> bool {
+    field.held
+        && whole.outcomes.iter().any(|outcome| {
+            let FieldResult::Filled { shown, .. } = &outcome.result else {
+                return false;
+            };
+            same_question(&field.label, &outcome.title) && shown.split_whitespace().eq(field.value.split_whitespace())
+        })
+}
+
+/// Only extend an application if a value Maverick entered identifies exactly one form.
+fn followups(snapshot: &Snapshot, whole: &Report) -> Option<(String, Form)> {
+    let mut forms = snapshot
+        .fields
+        .iter()
+        .filter(|field| !field.form_id.is_empty() && entered_by_maverick(field, whole))
+        .map(|field| &field.form_id);
+    let form_id = forms.next()?;
+    if forms.any(|id| id != form_id) {
+        return None;
+    }
+    let mut form = build_form(snapshot, &pick_job_title(snapshot), "", &HashMap::new());
+    form.fields = form
+        .fields
+        .into_iter()
+        .zip(&snapshot.fields)
+        .filter(|(_, field)| {
+            &field.form_id == form_id
+                && field.required
+                && !field.held
+                && !field.label.is_empty()
+                && field.widget != "file"
+                && !whole
+                    .outcomes
+                    .iter()
+                    .any(|outcome| same_question(&field.label, &outcome.title))
+        })
+        .map(|(target, _)| target)
+        .collect();
+    Some((form_id.clone(), form))
+}
+
+/// A configured form's API can omit questions revealed by an earlier answer.
+pub(crate) async fn fill_followups(page: &Page, answers: &Answers, whole: &mut Report) -> Result<(), FillError> {
+    let mut origin = None;
+    for pass in 0..=MAX_PASSES_PER_SCREEN {
+        let snapshot = scan_page(page).await?;
+        if snapshot.sign_in || snapshot.captcha || snapshot.closed {
+            return Ok(());
+        }
+        let Some((id, form)) = followups(&snapshot, whole) else {
+            return Ok(());
+        };
+        let key = (snapshot.document_id.clone(), snapshot.url.clone(), id);
+        if origin.as_ref().is_some_and(|first| first != &key) {
+            return Err(FillError::Changed(
+                "The application changed while checking follow-up questions.".into(),
+            ));
+        }
+        origin = Some(key);
+        if form.fields.is_empty() {
+            return Ok(());
+        }
+        if pass == MAX_PASSES_PER_SCREEN {
+            whole.end = End::Stopped("More required questions appeared. Check the new fields in the tab.".into());
+            return Ok(());
+        }
+        let step = apply::fill_form(page, answers, form, &GenericEnter::new(&snapshot)).await?;
+        merge_report(whole, step);
+        tokio::time::sleep(LOOK_GAP).await;
+    }
+    Ok(())
+}
+
+/// Only correct fields the same page now rejects. A changed document, an unrelated
+/// control, a challenge, or a stale error cannot authorize another button press.
+pub(crate) async fn repair(
+    page: &Page,
+    answers: &Answers,
+    before: &Snapshot,
+    whole: &mut Report,
+) -> Result<bool, FillError> {
+    let current = scan_page(page).await?;
+    if current.url.is_empty()
+        || before.document_id != current.document_id
+        || screen_key(before) != screen_key(&current)
+        || current.sign_in
+        || current.closed
+        || current.captcha
+        || before.step_lists != current.step_lists
+    {
+        return Ok(false);
+    }
+    // Do not send the text of the completed application as a job description.
+    let mut form = build_form(&current, &pick_job_title(&current), "", &HashMap::new());
+    let mut rejected = Vec::new();
+    for (field, control) in form.fields.iter().zip(&current.fields) {
+        if control.validation.is_empty() {
+            continue;
+        }
+        let Some(old) = before.fields.iter().find(|old| {
+            old.id == control.id
+                && old.label == control.label
+                && old.widget == control.widget
+                && old.form_id == control.form_id
+                && old.name == control.name
+                && old.section == control.section
+        }) else {
+            return Ok(false);
+        };
+        let title = field.question.title.to_lowercase();
+        let known = whole
+            .outcomes
+            .iter()
+            .any(|outcome| same_question(&field.question.title, &outcome.title));
+        let in_application = !old.form_id.is_empty()
+            && before
+                .fields
+                .iter()
+                .any(|other| other.form_id == old.form_id && entered_by_maverick(other, whole));
+        if title.is_empty()
+            || matches!(field.question.kind, Kind::File | Kind::Unsupported(_))
+            || ["signature", "password", "verification code", "one-time code", "captcha"]
+                .iter()
+                .any(|word| title.contains(word))
+            || (!known && !in_application)
+            || (old.held && !entered_by_maverick(old, whole))
+            || (control.held && control.value != old.value)
+        {
+            return Ok(false);
+        }
+        let mut target = field.clone();
+        target.held = false;
+        rejected.push(target);
+    }
+    if rejected.is_empty() {
+        return Ok(false);
+    }
+    form.fields = rejected;
+    let report = apply::fill_form(page, answers, form, &GenericEnter::new(&current)).await?;
+    let entered = report.model_problem.is_none()
+        && report
+            .outcomes
+            .iter()
+            .all(|outcome| matches!(outcome.result, FieldResult::Filled { .. }));
+    merge_report(whole, report);
+    if !entered {
+        return Ok(false);
+    }
+    tokio::time::sleep(LOOK_GAP).await;
+    let after = scan_page(page).await?;
+    Ok(after.document_id == current.document_id
+        && screen_key(&after) == screen_key(&current)
+        && after.step_lists == current.step_lists
+        && !after.captcha
+        && !after.sign_in
+        && !after.closed
+        && after.errors.is_empty()
+        && after.fields.len() == current.fields.len()
+        && after.fields.iter().zip(&current.fields).all(|(now, old)| {
+            now.id == old.id
+                && now.label == old.label
+                && now.form_id == old.form_id
+                && now.widget == old.widget
+                && now.validation.is_empty()
+                && (!old.validation.is_empty() || now.value == old.value)
+        }))
+}
+
 async fn run_page_fill(
     page: &Page,
     answers: &Answers,
@@ -557,17 +827,7 @@ async fn run_page_fill(
 ) -> Result<(Report, usize, usize), FillError> {
     let form = build_form(snapshot, job_title, job_description, role_overrides);
     let system = GenericEnter::new(snapshot);
-    // The model reads the disclosures beside the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = if answers.disclosures.is_empty() {
-        answers
-    } else {
-        disclosing = Answers {
-            facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-            ..answers.clone()
-        };
-        &disclosing
-    };
+
     let report = apply::fill_form(page, answers, form, &system).await?;
     let failed = report
         .outcomes
@@ -714,7 +974,7 @@ async fn probe_comboboxes(page: &Page, snapshot: &mut Snapshot) -> Result<(), Fi
         let mut found: Vec<String> = Vec::new();
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(80)).await;
-            if let Ok(value) = page.evaluate(VISIBLE_OPTIONS_SCRIPT).await
+            if let Ok(value) = page.evaluate(&offered_options_script(&locator)).await
                 && let Ok(options) = serde_json::from_value::<Vec<String>>(value)
                 && !options.is_empty()
             {
@@ -830,7 +1090,10 @@ pub fn is_final_submit(label: &str, has_fields: bool) -> bool {
     if lower.contains("submit") {
         return true;
     }
-    const ALWAYS_SUBMIT: [&str; 6] = [
+    const ALWAYS_SUBMIT: [&str; 9] = [
+        "send my application",
+        "send your application",
+        "send job application",
         "send application",
         "complete application",
         "finish application",
@@ -991,6 +1254,8 @@ fn starts_with_any(label: &str, openings: &[&str]) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     #[serde(default)]
+    pub document_id: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub title: String,
@@ -1067,6 +1332,14 @@ pub struct ScannedField {
     pub id: String,
     pub widget: String,
     #[serde(default)]
+    pub html_id: String,
+    #[serde(default)]
+    pub form_id: String,
+    #[serde(default)]
+    pub constraints: String,
+    #[serde(default)]
+    pub validation: String,
+    #[serde(default)]
     pub label: String,
     #[serde(default)]
     pub section: String,
@@ -1095,12 +1368,48 @@ pub struct ScannedOption {
     pub id: Option<String>,
 }
 
-async fn scan_page(page: &Page) -> Result<Snapshot, FillError> {
+pub(crate) async fn scan_page(page: &Page) -> Result<Snapshot, FillError> {
     let raw = page
         .evaluate(SCAN_PAGE_SCRIPT)
         .await
         .map_err(during("reading the application page"))?;
     serde_json::from_value(raw).map_err(|error| FillError::UnexpectedForm(error.to_string()))
+}
+
+/// Match a platform field to a live control. A repeated label alone is ambiguous. Never
+/// let the model choose a selector, or fall back to the position of a field on the page.
+impl Snapshot {
+    pub(crate) fn control(&self, field: &Field) -> Option<&ScannedField> {
+        let title = normalize(field.question.title.trim_end_matches(['*', ' ', ':']));
+        let same_label =
+            |item: &ScannedField| !title.is_empty() && normalize(item.label.trim_end_matches(['*', ' ', ':'])) == title;
+        let mut exact = self.fields.iter().filter(|item| {
+            !field.path.is_empty()
+                && (item.html_id == field.path
+                    || item.name == field.path
+                    || (item.id == field.path && same_label(item)))
+        });
+        if let Some(item) = exact.next() {
+            return exact.next().is_none().then_some(item);
+        }
+        let mut labeled = self.fields.iter().filter(|item| same_label(item));
+        let item = labeled.next()?;
+        labeled.next().is_none().then_some(item)
+    }
+}
+
+pub(crate) async fn enter_control(
+    page: &Page,
+    control: &ScannedField,
+    field: &Field,
+    answer: &Answer,
+) -> Result<String, Problem> {
+    let mut target = field.clone();
+    target.path = control.id.clone();
+    let system = GenericEnter {
+        fields: HashMap::from([(target.path.clone(), control.clone())]),
+    };
+    system.enter(page, &target, answer).await
 }
 
 /// Converts a scanned page snapshot into Maverick's `apply::Form`.
@@ -1256,7 +1565,7 @@ fn infer_school_part(field: &ScannedField) -> Option<SchoolPart> {
     }
 }
 
-fn infer_kind(field: &ScannedField, role: Option<Role>) -> Kind {
+pub(crate) fn infer_kind(field: &ScannedField, role: Option<Role>) -> Kind {
     let option_labels = || -> Vec<String> {
         field
             .options
@@ -1436,9 +1745,7 @@ impl Enter for GenericEnter {
                 enter_combobox(page, &locator, wanted).await
             }
             ("combobox", Answer::Choice(choice)) => enter_combobox(page, &locator, choice).await,
-            ("combobox", Answer::Text(query)) if field.question.kind != Kind::Location => {
-                enter_combobox(page, &locator, query).await
-            }
+            ("combobox", Answer::Text(query)) => enter_combobox(page, &locator, query).await,
             ("date" | "month", Answer::Date(date)) => {
                 let formatted = if meta.widget == "month" {
                     date.strftime("%Y-%m").to_string()
@@ -1451,14 +1758,10 @@ impl Enter for GenericEnter {
                 let formatted = date.strftime("%m/%d/%Y").to_string();
                 enter_text(page, &locator, &formatted, meta.widget == "contenteditable").await
             }
-            ("combobox", Answer::Text(place)) => match enter_search_text(page, &locator, place).await {
-                // A list button takes no typing. It opens instead.
-                Err(Problem::Page(error)) if !error.ends_the_work() => enter_combobox(page, &locator, place).await,
-                entered => entered,
-            },
             (_, Answer::Text(text)) if field.question.kind == Kind::Location => {
                 enter_search_text(page, &locator, text).await
             }
+            ("tel", Answer::Text(text)) => enter_phone(page, &locator, text).await,
             (_, Answer::Text(text)) => enter_text(page, &locator, text, meta.widget == "contenteditable").await,
             _ => Err(Problem::Mismatch("answer did not fit the field's widget")),
         }
@@ -1481,6 +1784,46 @@ async fn enter_file(page: &Page, locator: &Locator, path: &Path, role: Option<Ro
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(Problem::Shows(String::new()))
+}
+
+/// Some telephone widgets strip the calling code and show it on a separate button.
+/// A local number alone is not evidence that the international number was accepted.
+async fn enter_phone(page: &Page, locator: &Locator, text: &str) -> Result<String, Problem> {
+    let entered = enter_text(page, locator, text, false).await;
+    let Some(international) = text.trim().strip_prefix('+') else {
+        return entered;
+    };
+    let shown = page
+        .evaluate(&format!(
+            r#"(() => {{
+        const field = {};
+        for (let box = field?.parentElement, depth = 0; box && depth < 4; box = box.parentElement, depth++) {{
+            if (box.querySelectorAll('input[type=tel]').length !== 1) break;
+            const button = box.querySelector('button[aria-label*="country for phone" i]');
+            if (!button) continue;
+            const prefix = button.getAttribute("aria-label").match(/\+(\d+)/)?.[1];
+            return {{prefix, number: field.value}};
+        }}
+        return null;
+    }})()"#,
+            locator.as_script()
+        ))
+        .await?;
+    if shown.is_null() {
+        return entered;
+    }
+    let code = shown["prefix"].as_str().unwrap_or_default();
+    let number = shown["number"].as_str().unwrap_or_default();
+    if phone_matches_country(code, number, international) {
+        return Ok(format!("+{code} {number}"));
+    }
+    Err(Problem::Mismatch(
+        "the selected country code and number do not match the saved phone",
+    ))
+}
+
+fn phone_matches_country(code: &str, number: &str, international: &str) -> bool {
+    !code.is_empty() && same_phone(&format!("{code}{number}"), international)
 }
 
 async fn enter_text(page: &Page, locator: &Locator, text: &str, contenteditable: bool) -> Result<String, Problem> {
@@ -1587,7 +1930,7 @@ async fn enter_checkbox(page: &Page, locator: &Locator, wanted: bool) -> Result<
     }
 }
 
-async fn enter_select(page: &Page, locator: &Locator, wanted: &str) -> Result<String, Problem> {
+pub(crate) async fn enter_select(page: &Page, locator: &Locator, wanted: &str) -> Result<String, Problem> {
     let script = format!(
         r#"(() => {{
             const el = {el};
@@ -1681,12 +2024,19 @@ async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<
         ),
     );
     if page.evaluate(&format!("!!({})", input.as_script())).await? == true {
-        let _ = page.fill(&input, wanted).await;
+        // Greenhouse filters "United States +1" out for the longer country name.
+        let query = if wanted.eq_ignore_ascii_case("United States of America") {
+            "United States"
+        } else {
+            wanted
+        };
+        let _ = page.fill(&input, query).await;
     }
     match pick_from_list(page, locator, wanted, LIST_WAIT).await? {
         Picked::Entered(shown) => Ok(shown),
         Picked::NoMatch(_) | Picked::NoList => {
             let _ = page.press(Key::Escape).await;
+            page.evaluate(&format!("({})?.blur()", input.as_script())).await?;
             Err(Problem::Shows(format!("could not pick {wanted:?}")))
         }
     }
@@ -1719,7 +2069,10 @@ async fn pick_from_list(page: &Page, control: &Locator, wanted: &str, wait: Dura
     let mut before: Vec<String> = Vec::new();
     while Instant::now() < deadline {
         tokio::time::sleep(LIST_GAP).await;
-        let offered = page.evaluate(&offered_options_script()).await.unwrap_or_default();
+        let offered = page
+            .evaluate(&offered_options_script(control))
+            .await
+            .unwrap_or_default();
         let offered: Vec<String> = serde_json::from_value(offered).unwrap_or_default();
         // A list still filtering may not hold the exact option yet, so a looser match waits for it to settle.
         let settled = offered == before;
@@ -1729,7 +2082,14 @@ async fn pick_from_list(page: &Page, control: &Locator, wanted: &str, wait: Dura
         let label = before.swap_remove(index);
         click_or_js(
             page,
-            &Locator::script(&label, format!("window.__maverickOptions[{index}]")),
+            &Locator::script(
+                &label,
+                format!(
+                    "(() => {{ const labels = {}; return window.__maverickOptions?.[labels.indexOf({})] ?? null; }})()",
+                    offered_options_script(control),
+                    quoted(&label)
+                ),
+            ),
         )
         .await?;
         return if settles(page, &shows_script(control, &label)).await? {
@@ -1767,7 +2127,7 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
     find(&|option| option == wanted)
         .or_else(|| {
             US.contains(&wanted.as_str())
-                .then(|| find(&|option| US.contains(&option)))?
+                .then(|| find(&|option| US.contains(&option) || option == "united states +1"))?
         })
         .or_else(|| find(&|option| opens_with(&normalize(&as_searched(option)), &wanted)))
         .or_else(|| {
@@ -1786,7 +2146,7 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
 }
 
 /// A script that keeps the options on screen in `window.__maverickOptions` and gives their texts.
-fn offered_options_script() -> String {
+fn offered_options_script(control: &Locator) -> String {
     format!(
         r##"(() => {{
             {QUERY_DEEP_JS}
@@ -1798,7 +2158,16 @@ fn offered_options_script() -> String {
                 const rect = el.getBoundingClientRect();
                 return rect.width > 0 && rect.height > 0;
             }};
-            const found = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"], .pac-item').filter(visible);
+            const field = {};
+            if (!field) return [];
+            const container = field.closest('[data-field-path]');
+            const ids = (field.getAttribute("aria-controls") || field.getAttribute("aria-owns") || "").split(/\s+/).filter(Boolean);
+            const lists = ids.map(id => field.getRootNode().getElementById?.(id)).filter(Boolean);
+            const found = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"], .pac-item').filter(visible).filter(option => {{
+                if (ids.length) return lists.some(list => list.contains(option));
+                if (container) return container.contains(option);
+                return !option.closest('[data-field-path]') && option.ownerDocument === field.ownerDocument;
+            }});
             // A box around the options matches the same selector. An option holds no other option.
             const options = found.filter((el) => !found.some((other) => other !== el && el.contains(other)));
             window.__maverickOptions = options;
@@ -1806,7 +2175,8 @@ fn offered_options_script() -> String {
             return options.map((el) => el.matches(".pac-item")
                 ? [...el.children].map((part) => clean(part.textContent)).filter(Boolean).join(", ")
                 : clean(el.textContent));
-        }})()"##
+        }})()"##,
+        control.as_script()
     )
 }
 
@@ -1819,6 +2189,13 @@ fn shows_script(control: &Locator, label: &str) -> String {
             const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
             const label = norm({label});
             const input = control.matches("input") ? control : control.querySelector("input");
+            // Greenhouse collapses the country to a flag and a shared calling code.
+            if (input?.id === "country" && label === "united states +1") {{
+                const picked = input.closest(".select__value-container")?.querySelector(".select__single-value");
+                if (picked?.querySelector(".iti__flag")) {{
+                    return !!picked.querySelector(".iti__us") && norm(picked.textContent) === "+1";
+                }}
+            }}
             const value = norm(input?.value);
             if (value && (value.includes(label) || (value.length > 3 && label.startsWith(value)))) return true;
             const questions = 'input:not([type="hidden"]):not([aria-hidden="true"]):not([tabindex="-1"]), select, textarea';
@@ -1961,7 +2338,11 @@ async fn decide_screen(snapshot: &Snapshot, already_filled: bool, answers: &Answ
 
 fn screen_prompt(snapshot: &Snapshot, already_filled: bool, answers: &Answers) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "URL: {}", snapshot.url);
+    let _ = writeln!(
+        out,
+        "URL: {}",
+        snapshot.url.split(['?', '#']).next().unwrap_or_default()
+    );
     let _ = writeln!(out, "Title: {}", snapshot.title);
     if !snapshot.heading.is_empty() {
         let _ = writeln!(out, "Heading: {}", snapshot.heading);
@@ -2157,53 +2538,23 @@ const QUERY_DEEP_JS: &str = r#"
     };
 "#;
 
-/// Reads currently visible options inside an open dropdown/listbox (including shadow DOM).
-const VISIBLE_OPTIONS_SCRIPT: &str = r#"(() => {
-    const queryDeep = (selector) => {
-        const out = [];
-        const walk = (root) => {
-            if (!root || !root.querySelectorAll) return;
-            for (const el of root.querySelectorAll(selector)) out.push(el);
-            for (const el of root.querySelectorAll("*")) {
-                if (el.shadowRoot) walk(el.shadowRoot);
-                if (el.tagName === "IFRAME") {
-                    try { if (el.contentDocument) walk(el.contentDocument); } catch {}
-                }
-            }
-        };
-        walk(document);
-        return out;
-    };
-    const visible = (el) => {
-        const win = el.ownerDocument?.defaultView ?? window;
-        const style = win.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden") return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-    };
-    const seen = new Set();
-    const out = [];
-    for (const el of queryDeep('[role="option"], [role="listbox"] li, [role="menuitem"], ul[class*="option"] li, li[class*="option"]')) {
-        if (!visible(el)) continue;
-        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-        if (!text || seen.has(text)) continue;
-        seen.add(text);
-        out.push(text);
-    }
-    return out;
-})()"#;
-
 /// Scans the current document, open shadow roots, and same-origin iframes into a `Snapshot`,
 /// tagging discovered elements in `window.__maverickElements` for reliable interaction.
 const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     const registry = Object.create(null);
     window.__maverickElements = registry;
-    let fieldSeq = 0;
+    // Never reuse an earlier field's locator for a different element after a redraw.
+    const ids = window.__maverickIds ??= { nodes: new WeakMap(), seq: 0 };
+    const register = (prefix, el) => {
+        if (!ids.nodes.has(el)) ids.nodes.set(el, ++ids.seq);
+        const id = prefix + ids.nodes.get(el);
+        registry[id] = el;
+        return id;
+    };
+    const regField = (el) => register("f", el);
     let buttonSeq = 0;
-    let optSeq = 0;
-    const regField = (el) => { const id = `f${++fieldSeq}`; registry[id] = el; return id; };
     const regButton = (el) => { const id = `b${++buttonSeq}`; registry[id] = el; return id; };
-    const regOpt = (el) => { const id = `o${++optSeq}`; registry[id] = el; return id; };
+    const regOpt = (el) => register("o", el);
 
     const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
     const isPlaceholderOption = (text, value) => {
@@ -2527,7 +2878,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
                 section: sectionOf(el),
                 required,
                 held: val.length > 0,
-                value: val.slice(0, 120),
+                value: val,
                 autocomplete: el.getAttribute("autocomplete") ?? "",
                 name: el.name || el.id || "",
                 options,
@@ -2579,7 +2930,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
                 section: sectionOf(el),
                 required: el.getAttribute("aria-required") === "true" || hasStar,
                 held,
-                value: held ? shown.slice(0, 120) : "",
+                value: held ? shown : "",
                 autocomplete: "",
                 name: el.id || "",
                 options,
@@ -2614,7 +2965,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
                 section: sectionOf(el),
                 required: el.getAttribute("aria-required") === "true" || hasStar,
                 held: val.length > 0,
-                value: val.slice(0, 120),
+                value: val,
                 autocomplete: "",
                 name: el.id || "",
                 options: [],
@@ -2697,6 +3048,28 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         });
     }
 
+    // Only field-local diagnostics go to the answer model. Do not include raw HTML or
+    // unrelated values, hidden inputs, credentials or page scripts.
+    for (const field of fields) {
+        const el = registry[field.id];
+        field.htmlId = el.id || "";
+        field.formId = el.form ? register("form", el.form) : "";
+        field.constraints = ["placeholder", "pattern", "min", "max", "maxlength", "step"]
+            .filter(key => el.hasAttribute(key))
+            .map(key => key + "=" + clean(el.getAttribute(key)).slice(0, 100)).join(", ");
+        const invalid = el.getAttribute("aria-invalid") === "true";
+        const ref = invalid && (el.getAttribute("aria-errormessage") || el.getAttribute("aria-describedby"));
+        const message = ref && ref.split(/\s+/).map(id => el.getRootNode().getElementById?.(id))
+            .filter(isVisible).map(node => clean(node.textContent)).join(" ");
+        const root = el.getRootNode();
+        const linked = el.id && ["_error", "-error", "_err"].map(suffix => root.getElementById?.(el.id + suffix))
+            .find(node => node && isVisible(node) && clean(node.textContent));
+        const group = el.closest('.form-group, .iCIMS_FieldRow, [data-automation-id^="formField-"]');
+        const local = group && group.querySelectorAll("input:not([type=hidden]),textarea,select").length === 1
+            && [...group.querySelectorAll('.invalid-feedback,.iCIMS_ErrorMessage,[role=alert],.error-message,[data-automation-id="inputAlert"]')].find(isVisible);
+        field.validation = (message || clean((linked || local)?.textContent) || el.validationMessage || (invalid ? "The site marked this field invalid" : "")).slice(0, 240);
+    }
+
     // Visible errors
     const errors = [];
     const seenErrors = new Set();
@@ -2733,6 +3106,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     const description = (main?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
 
     return {
+        documentId: String(performance.timeOrigin),
         url: location.href,
         title: document.title.replace(/^[\u2800-\u28ff] /, "").trim(),
         heading,
@@ -2752,6 +3126,35 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn followups_stay_in_the_identified_application_and_preserve_existing_values() {
+        let mut snapshot: Snapshot = serde_json::from_value(json!({"fields":[
+            {"id":"f1","formId":"job","label":"Email *","widget":"email","held":true,"value":"ada@example.com"},
+            {"id":"f2","formId":"job","label":"License number","widget":"text","required":true},
+            {"id":"f3","formId":"newsletter","label":"Full name","widget":"text","required":true},
+            {"id":"f4","formId":"job","label":"City","widget":"text","required":true,"held":true,"value":"Chicago"}
+        ]}))
+        .unwrap();
+        let whole = Report {
+            outcomes: vec![apply::Outcome {
+                title: "Email".into(),
+                required: true,
+                result: FieldResult::Filled {
+                    shown: "ada@example.com".into(),
+                    by: apply::Source::StandardAnswer,
+                },
+            }],
+            model_problem: None,
+            note: None,
+            end: End::Page,
+        };
+        let (_, form) = followups(&snapshot, &whole).unwrap();
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.fields[0].path, "f2");
+        snapshot.fields[0].value = "another@example.com".into();
+        assert!(followups(&snapshot, &whole).is_none());
+    }
 
     #[test]
     fn generic_accepts_company_sites_and_excludes_linkedin_and_simplify() {
@@ -2806,6 +3209,7 @@ mod tests {
         assert!(is_final_submit("Submit", false));
         assert!(is_final_submit("Submit Application", true));
         assert!(is_final_submit("Send application", true));
+        assert!(is_final_submit("Send my application", false));
         assert!(is_final_submit("Apply Now", true));
         // On a job description page with no fields yet, "Apply" opens the form.
         assert!(!is_final_submit("Apply", false));
@@ -2815,11 +3219,25 @@ mod tests {
     }
 
     #[test]
+    fn lever_required_marks_and_location_feedback_do_not_create_new_questions() {
+        assert!(same_question(
+            "Current location ✱No location found. Try entering a different locationLoading",
+            "Current location"
+        ));
+        assert!(same_question("Undergraduate GPA?✱", "Undergraduate GPA?"));
+        assert!(!same_question("Graduate GPA?✱", "Undergraduate GPA?"));
+    }
+
+    #[test]
     fn a_list_option_is_picked_only_when_it_says_the_answer() {
         let pick = |wanted: &str, options: &[&str]| {
             let options: Vec<String> = options.iter().map(|option| (*option).to_owned()).collect();
             best_option(wanted, &options).map(|index| options[index].clone())
         };
+        assert_eq!(
+            pick("United States of America", &["Canada +1", "United States +1"]).as_deref(),
+            Some("United States +1")
+        );
         let places = ["Springfield, MO, USA", "Springfield, IL, USA"];
         assert_eq!(
             pick("Springfield, Illinois", &places).as_deref(),
@@ -2957,6 +3375,43 @@ mod tests {
         )]));
         // Two lists that disagree.
         assert!(!names_a_later_review(&[list(&form, 0), list(&form, 2)]));
+    }
+
+    #[test]
+    fn recording_requires_a_new_application_receipt() {
+        let start = "https://careers.example/apply";
+        for end in ["success", "thank-you", "confirmation", "auth/application-submitted"] {
+            assert!(!confirms_application(
+                start,
+                "Apply",
+                &format!("{start}/{end}"),
+                "Thank you"
+            ));
+        }
+        assert!(!confirms_application(
+            start,
+            "Apply",
+            start,
+            "Application submitted? Check here"
+        ));
+        assert!(!confirms_application(
+            start,
+            "Application submitted",
+            start,
+            "Application submitted - ACME"
+        ));
+        assert!(confirms_application(
+            start,
+            "Apply",
+            start,
+            "Application received - ACME"
+        ));
+        assert!(confirms_application(
+            start,
+            "Apply",
+            "https://careers.example/application-submitted",
+            "Done"
+        ));
     }
 
     #[test]
@@ -3112,6 +3567,8 @@ mod tests {
 
     #[test]
     fn a_phone_number_a_site_redrew_counts_as_entered() {
+        assert!(phone_matches_country("1", "(415) 555-0100", "14155550100"));
+        assert!(!phone_matches_country("91", "(415) 555-0100", "14155550100"));
         assert!(same_phone("+14155550100", "+1 415 555 0100"));
         assert!(same_phone("(415) 555-0100", "415 555 0100"));
         assert!(!same_phone("+14155550199", "+1 415 555 0100"));

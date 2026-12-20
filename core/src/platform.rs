@@ -6,8 +6,7 @@ use crate::apply::{self, System};
 use crate::jobs::{self, Posting};
 
 /// Where a posting takes applications. Maverick fills and submits forms on Ashby, Greenhouse,
-/// Lever and Workday, fills iCIMS and Amazon Jobs up to the last step and Eightfold up to its Submit,
-/// and opens the rest for the user.
+/// Lever, Workday, iCIMS and Eightfold. Other sites may need the user to submit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Platform {
     Ashby,
@@ -69,7 +68,7 @@ impl Platform {
         }
     }
 
-    /// Whether Maverick fills and submits forms here by itself.
+    /// Whether this platform starts selected in the default Auto-apply scope.
     pub fn fillable(self) -> bool {
         matches!(self, Self::Ashby | Self::Greenhouse | Self::Lever | Self::Workday)
     }

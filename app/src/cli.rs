@@ -987,7 +987,7 @@ pub fn gaps(limit: usize, show_answers: bool) -> Result<(), Box<dyn Error>> {
         done
     });
 
-    let (mut submits, mut drafts, mut gaps, mut unread) = (0, 0, 0, 0);
+    let (mut submits, mut held_count, mut gaps, mut unread) = (0, 0, 0, 0);
     // Each open question, with the forms that ask it and why it got no answer.
     let mut asked: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (title, report) in &rehearsed {
@@ -1011,7 +1011,7 @@ pub fn gaps(limit: usize, show_answers: bool) -> Result<(), Box<dyn Error>> {
         let held = report.held_for_the_user();
         match (&held, open.is_empty()) {
             (None, _) => submits += 1,
-            (Some(_), true) => drafts += 1,
+            (Some(_), true) => held_count += 1,
             (Some(_), false) => gaps += 1,
         }
         println!(
@@ -1032,7 +1032,7 @@ pub fn gaps(limit: usize, show_answers: bool) -> Result<(), Box<dyn Error>> {
         }
     }
     println!(
-        "\n{submits} would be submitted, {drafts} wait only for a draft or a model problem, {gaps} have open required questions, {unread} could not be read."
+        "\n{submits} would be submitted, {held_count} have other blockers, {gaps} have unanswered or untested required questions, {unread} could not be read."
     );
     let mut asked: Vec<_> = asked.into_iter().collect();
     asked.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));

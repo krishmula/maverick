@@ -259,7 +259,7 @@ async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
         report
             .note
             .as_deref()
-            .is_some_and(|note| note.contains("general form filler"))
+            .is_some_and(|note| note.contains("General Filler"))
     );
     assert_eq!(report.outcomes.len(), 2);
     assert_eq!(
@@ -277,10 +277,7 @@ async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
         }
     );
     let final_state = state.lock().unwrap();
-    assert!(
-        !final_state.clicked_submit,
-        "Maverick must never click Submit on an unconfigured site"
-    );
+    assert!(!final_state.clicked_submit, "Filling alone must never press Submit");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -615,13 +612,7 @@ async fn run_one_form(button: &'static str, captcha: bool) -> (End, Vec<String>,
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_button_that_could_send_the_application_is_never_pressed() {
-    for button in [
-        "Finish",
-        "Confirm",
-        "Send my application",
-        "Apply for this position",
-        "Done",
-    ] {
+    for button in ["Finish", "Confirm", "Apply for this position", "Done"] {
         let (end, pressed, first_name) = run_one_form(button, false).await;
         assert_eq!(first_name.as_deref(), Some("Ada"), "{button} form was filled");
         assert_eq!(pressed, Vec::<String>::new(), "{button} was pressed");
@@ -630,6 +621,11 @@ async fn a_button_that_could_send_the_application_is_never_pressed() {
             "the report names {button}: {end:?}"
         );
     }
+    // An explicit final action is ready for the separate permission check.
+    let (end, pressed, first_name) = run_one_form("Send my application", false).await;
+    assert_eq!(first_name.as_deref(), Some("Ada"));
+    assert!(pressed.is_empty());
+    assert_eq!(end, End::Page);
     // A button that only goes on can be the last one. This page names no review after its step.
     for button in ["Next", "Continue", "Save & Next"] {
         let (end, pressed, _) = run_one_form(button, false).await;
@@ -649,4 +645,186 @@ async fn a_captcha_box_on_the_form_does_not_stop_the_fill() {
     assert_eq!(first_name.as_deref(), Some("Ada"));
     assert_eq!(end, End::Page);
     assert_eq!(pressed, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_fields() {
+    use maverick_core::answers::Answer;
+    use maverick_core::apply::{self, Enter, Field, Problem};
+    use maverick_core::greenhouse;
+    use maverick_core::model::ModelAnswer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Controls(Mutex<Vec<(String, Answer)>>);
+    impl Enter for Controls {
+        async fn enter(&self, _: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+            let mut entries = self.0.lock().unwrap();
+            entries.push((field.path.clone(), answer.clone()));
+            if field.path == "phone" && entries.len() == 1 {
+                return Err(Problem::Mismatch("Only digits allowed"));
+            }
+            Ok(format!("{answer:?}"))
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let text =
+        |name: &str, label: &str| json!({"label":label, "required":true, "fields":[{"name":name,"type":"input_text"}]});
+    let form = greenhouse::form(&json!({
+        "title":"Example engineer",
+        "questions":[
+            text("phone","Phone"),
+            text("python","Please briefly describe your experience developing applications or tools using Python."),
+            text("sql","Please briefly describe your experience using SQL, including writing queries, joining tables and validating data."),
+            {"label":"Technologies", "required":true, "fields":[{"name":"tech[]", "type":"multi_value_multi_select",
+                "values":[{"label":"SQL"},{"label":"Python"},{"label":"Go"}]}]},
+            text("employee","Employee ID at this company"),
+            {"label":"Signature", "required":true, "fields":[{"name":"sig","type":"signature"}]}
+        ]
+    })).unwrap();
+    let controls = Controls(Mutex::new(Vec::new()));
+    let calls = AtomicUsize::new(0);
+    let answers = Answers {
+        background: vec!["Built Python tools and wrote SQL joins.".into()],
+        ..sample_answers()
+    };
+    let report = apply::fill_form_with(&page, &answers, form, &controls, |instructions, request, count| {
+        let reply = |value: Option<&str>| ModelAnswer {
+            answer: value.map(str::to_owned),
+            written: false,
+            basis: "No employee number on record".into(),
+        };
+        assert!(!request.contains("Signature"));
+        assert!(request.contains("Built Python tools"));
+        assert!(instructions.contains("Never guess"));
+        let replies = match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(count, 5);
+                assert_eq!(controls.0.lock().unwrap().len(), 1);
+                assert!(request.contains("Only digits allowed"));
+                assert!(request.contains("select all that apply"));
+                vec![
+                    reply(Some("15550100")),
+                    reply(Some("I developed Python tools.")),
+                    reply(Some("I built [project].")),
+                    reply(Some("SQL\nPython")),
+                    reply(None),
+                ]
+            }
+            1 => {
+                assert_eq!(count, 2);
+                assert!(request.contains("placeholder"));
+                assert!(request.contains("No employee number on record"));
+                assert!(!request.contains("developing applications"));
+                assert!(!request.contains("Only digits allowed"));
+                vec![reply(Some("I wrote SQL joins.")), reply(None)]
+            }
+            _ => panic!("more than one recovery attempt"),
+        };
+        std::future::ready(Ok(replies))
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(report.outcomes.iter().filter(|o| o.is_open()).count(), 2);
+    for index in [1, 2] {
+        assert!(matches!(
+            report.outcomes[index].result,
+            FieldResult::Filled {
+                by: Source::Draft { .. },
+                ..
+            }
+        ));
+    }
+    assert!(
+        controls
+            .0
+            .lock()
+            .unwrap()
+            .contains(&("tech[]".into(), Answer::Choices(vec!["SQL".into(), "Python".into()])))
+    );
+    assert!(
+        matches!(&report.outcomes[4].result, FieldResult::Left(why) if why.to_string().contains("No employee number"))
+    );
+    assert!(report.held_for_the_user().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_company_site_handing_off_to_icims_cannot_grant_permission_to_send() {
+    let (_bridge, page, _scratch) = attach_mock(|command, params| match command {
+        "Page.getFrameTree" => {
+            json!({"frameTree":{"frame":{"id":"1","url":"https://careers-example.icims.com/jobs/123/example/job"}}})
+        }
+        "Runtime.evaluate" => {
+            let script = params["expression"].as_str().unwrap();
+            let result = if script.contains(".iCIMS_Steps_Current") {
+                json!({"screen":"step","at":1,"of":2,"name":"Application"})
+            } else if script.contains("icims_formFrame") {
+                json!(false)
+            } else if script.contains("passwords.filter") {
+                json!({"empty":0})
+            } else if script.contains(".Field_Required") {
+                json!([])
+            } else if script.contains("querySelector('h1')") {
+                json!("Example")
+            } else {
+                panic!("unexpected page action: {script}")
+            };
+            json!({"result":{"value":result}})
+        }
+        "Input.dispatchMouseEvent" => panic!("a step button could submit"),
+        _ => json!({}),
+    })
+    .await;
+    let (system, report) = generic::fill_with(&page, &sample_answers(), &ScriptedDecider(Mutex::new(vec![])))
+        .await
+        .unwrap();
+    assert_eq!(system, System::Icims);
+    assert!(
+        matches!(report.end, End::Stopped(ref why) if why.contains("could send")),
+        "{report:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinking() {
+    use maverick_core::answers::Answer;
+    use maverick_core::apply::{self, Enter, Field, Problem};
+    use maverick_core::model::ModelAnswer;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("the original question disappeared")
+        }
+    }
+    let changed = Arc::new(AtomicBool::new(false));
+    let redraw = changed.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |_, _| {
+        let label = if redraw.load(Ordering::SeqCst) {
+            "Date of birth"
+        } else {
+            "Years of experience"
+        };
+        json!({"result":{"value":{"fields":[{"id":"f1","widget":"text","htmlId":"q1","label":label}]}}})
+    })
+    .await;
+    let form = maverick_core::greenhouse::form(&json!({"title":"Example","questions":[{
+        "label":"Years of experience", "required":true, "fields":[{"name":"q1","type":"input_text"}]
+    }]}))
+    .unwrap();
+    let answers = Answers {
+        facts: vec!["Two years of experience.".into()],
+        ..sample_answers()
+    };
+    let result = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| {
+        assert!(!changed.swap(true, Ordering::SeqCst));
+        std::future::ready(Ok(vec![ModelAnswer {
+            answer: Some("2".into()),
+            written: false,
+            basis: "Two years".into(),
+        }]))
+    })
+    .await;
+    assert!(matches!(result, Err(FillError::Changed(why)) if why.contains("changed")));
 }

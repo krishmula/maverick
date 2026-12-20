@@ -259,6 +259,12 @@ pub fn job(reply: &Value) -> Result<Job, FillError> {
     }
 
     let reply = Reply::deserialize(reply).map_err(|error| FillError::UnexpectedForm(error.to_string()))?;
+    if matches!(reply.status, 429 | 500..=599) {
+        return Err(FillError::Busy(format!(
+            "Workday returned {}. Try this posting again later.",
+            reply.status
+        )));
+    }
     // Live sites answered 404 for some postings they took down and 403 for others.
     if matches!(reply.status, 403 | 404) || reply.posted == Some(false) {
         return Err(FillError::Closed);
@@ -1013,6 +1019,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
     let mut steps: Vec<String> = Vec::new();
     // The page Workday refused once, which Maverick then fills once more.
     let mut refilled: Option<String> = None;
+    let mut retained = Vec::new();
     whole.end = loop {
         let at = place(page).await?;
         if at.step.eq_ignore_ascii_case("Review") {
@@ -1034,7 +1041,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         steps.push(at.step.clone());
         // An answer can bring up questions the page did not show before. Each look at the page
         // fills the fields that no earlier look saw, and the fields that lost their answer.
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut retained);
         let mut entered: Vec<(String, Outcome)> = Vec::new();
         for look in 1..=MOST_LOOKS {
             let before = done.len();
@@ -1116,6 +1123,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             .evaluate(FIELD_IDS)
             .await
             .map_err(during("reading the page's fields"))?;
+        let before_next = crate::generic::scan_page(page).await?;
         page.click(&marked("pageFooterNextButton"))
             .await
             .map_err(during(format!("pressing \"{NEXT}\" on \"{}\"", at.step)))?;
@@ -1133,8 +1141,28 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             Moved::On => {}
             // Workday can draw a page anew after the last answer and drop it. On live forms a
             // ticked box on "Self Identify" was gone by the press, and the next fill kept it.
-            Moved::Refused(_) if refilled.as_ref() != Some(&at.step) => refilled = Some(at.step),
             Moved::Refused(errors) => {
+                if refilled.as_ref() != Some(&at.step) {
+                    let repaired = crate::generic::repair(page, answers, &before_next, &mut whole).await?;
+                    let empty = empty_fields(page).await?;
+                    let current = crate::generic::scan_page(page).await?;
+                    let lost = before_next.fields.iter().filter(|field| {
+                        field.held
+                            && current
+                                .fields
+                                .iter()
+                                .any(|now| now.id == field.id && now.label == field.label && !now.held)
+                    });
+                    let mut retry = empty;
+                    for field in lost {
+                        retry.extend([field.html_id.clone(), field.name.clone(), field.label.clone()]);
+                    }
+                    retained = done.iter().filter(|name| !retry.contains(name)).cloned().collect();
+                    if repaired || retained.len() < done.len() {
+                        refilled = Some(at.step);
+                        continue;
+                    }
+                }
                 break End::Stopped(format!(
                     "Workday did not take \"{}\": {} Fix this in the tab, then click Fill form again.",
                     at.step,
@@ -1282,20 +1310,7 @@ async fn fill_one(
     add_entries(page, "Work-Experience-section", answers.work.len()).await?;
     add_entries(page, "Education-section", answers.education.len()).await?;
     let seen = page.evaluate(READ).await.map_err(during("reading the page's fields"))?;
-    // Any page can ask about military service or the like, so the model reads the user's
-    // disclosures on every page. Its instructions keep them to the questions that ask.
     let disclose = !answers.disclosures.is_empty();
-    let disclosing;
-    let answers = match disclose {
-        true => {
-            disclosing = Answers {
-                facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-                ..answers.clone()
-            };
-            &disclosing
-        }
-        false => answers,
-    };
     let read = match fields(&seen, disclose) {
         Ok(mut fields) => {
             crate::answers::name_follow_ups(fields.iter_mut().map(|field| &mut field.question.title).collect());
@@ -1717,7 +1732,7 @@ async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>,
         }
         field.question.kind = match read {
             Ok(options) if !options.is_empty() => Kind::Choice { options },
-            Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NotNeeded) => {
+            Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NoSuchRow(_) | Problem::NotNeeded) => {
                 Kind::Unsupported("list that did not open".into())
             }
             Err(Problem::Page(error)) if error.ends_the_work() => {
@@ -2535,10 +2550,9 @@ mod tests {
             job(&json!({ "status": 200, "posted": false, "title": "Backend Engineer" })),
             Err(FillError::Closed)
         );
-        assert!(matches!(
-            job(&json!({ "status": 500 })),
-            Err(FillError::UnexpectedForm(_))
-        ));
+        for status in [429, 500, 503] {
+            assert!(matches!(job(&json!({"status":status})), Err(FillError::Busy(_))));
+        }
         assert!(matches!(job(&json!("nonsense")), Err(FillError::UnexpectedForm(_))));
     }
 

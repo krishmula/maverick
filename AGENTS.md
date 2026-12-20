@@ -14,8 +14,11 @@ Time set aside on the calendar to work on something, which Mav proposes and the 
 _Avoid_: event (for a block Mav adds)
 
 **Jobs tab**:
-The view where the user approves, queues or skips postings, sees who to reach at each posting's company, and sees the applications sent. Approving a posting applies to it right away.
+The view where the user approves, queues or skips postings, sees who to reach at each posting's company, and sees the applications sent. Approving a posting starts filling its application right away.
 _Avoid_: approvals, decision board, jobs list
+
+**General Filler**:
+Maverick's application filler. It uses what it knows about a platform when it recognizes one and can also work through unfamiliar forms.
 
 **Queue**:
 Postings the user set aside in the Jobs tab to apply to together, plus those Maverick is applying to or waits on the user for. Run queue applies to the set-aside ones at once.
@@ -50,5 +53,5 @@ The tab where the user connects Google, TickTick, the models and Chrome, keeps t
 _Avoid_: Connections tab
 
 **Auto-apply**:
-The switch in Settings that lets Maverick send LinkedIn drafts to the best two people at each approved posting, and send hiring-post drafts, without the user's review. Maverick never approves a posting itself.
+The switch in Settings that lets Maverick submit completed job applications for postings the user approves within the selected platforms and companies. It never authorizes LinkedIn outreach.
 _Avoid_: auto-reach

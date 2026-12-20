@@ -48,11 +48,10 @@ pub struct Answers {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     /// Facts about the user, one per entry. A model answers from these what the rules do not cover.
-    /// With no facts, no model is asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<String>,
     /// The user's resume as text, one line per entry. A model drafts answers to essay questions
-    /// from it. With no background, essay questions are left for the user.
+    /// from it and the saved facts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<String>,
     /// What the user chooses to tell an employer about gender, ethnicity, veteran status and
@@ -290,6 +289,9 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unanswered {
     NoRule,
+    /// The model could not ground an answer after recovery.
+    Unresolved(String),
+    NotRehearsed,
     /// More than one rule covers the question, and they give different answers.
     RulesDisagree,
     NotYesOrNo(String),
@@ -305,8 +307,9 @@ pub enum Unanswered {
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The model reads the facts for every question the standard answers leave, so both had nothing.
-            Self::NoRule => f.write_str("neither your standard answers nor the facts about you cover this"),
+            Self::NotRehearsed => f.write_str("the rehearsal skips essay writing"),
+            Self::Unresolved(why) => write!(f, "after retrying, {why}"),
+            Self::NoRule => f.write_str("no saved answer matched this field"),
             Self::RulesDisagree => f.write_str("two of your standard answers cover this and they differ"),
             Self::NotYesOrNo(answer) => write!(f, "this needs yes or no, and your standard answer is {answer:?}"),
             Self::NotADate(answer) => write!(f, "this needs a date, and your standard answer is {answer:?}"),
@@ -423,6 +426,11 @@ impl Answers {
         let stated = match self.rule_answer(own_words(&question.title))? {
             Some(stated) => stated,
             None => match (&question.kind, question.role) {
+                // A list that follows a question can hold that question's answer. On live forms
+                // "Please specify" came after "How did you hear about us?" and listed the sites.
+                (Kind::Choice { .. }, _) => {
+                    return self.answer_to_the_question_before(question).ok_or(Unanswered::NoRule);
+                }
                 // A form asks for today's date where the applicant signs a statement.
                 (Kind::Date, _)
                     if normalized(own_words(&question.title))
@@ -444,6 +452,14 @@ impl Answers {
             },
         };
         question.kind.answer_from(stated)
+    }
+
+    /// The standard answer to the question that `question` follows, when it is one of the
+    /// options of `question`.
+    fn answer_to_the_question_before(&self, question: &Question) -> Option<Answer> {
+        let before = question.title.split_once(FOLLOWS)?.1.strip_suffix(')')?;
+        let stated = self.rule_answer(before).ok()??;
+        question.kind.answer_from(stated).ok()
     }
 
     /// The name, or the part of it, that a question asks for. `None` for a question about
@@ -1190,6 +1206,20 @@ mod tests {
             kind,
             role: None,
         })
+    }
+
+    #[test]
+    fn a_list_that_follows_a_question_takes_that_questions_answer_when_it_lists_it() {
+        let follows = "Please specify (This follows the question: How did you hear about us?)";
+        let sites = Kind::Choice {
+            options: options(&["Facebook", "LinkedIn", "Other"]),
+        };
+        assert_eq!(ask(follows, sites), Ok(Answer::Choice("LinkedIn".into())));
+        let others = Kind::Choice {
+            options: options(&["Career fair", "Employee referral"]),
+        };
+        assert_eq!(ask(follows, others), Err(Unanswered::NoRule));
+        assert_eq!(ask(follows, Kind::Text), Err(Unanswered::NoRule));
     }
 
     fn options(labels: &[&str]) -> Vec<String> {

@@ -479,7 +479,7 @@ impl Store {
         Ok(resumes)
     }
 
-    fn stored_resumes(&self) -> Result<Vec<Resume>, StoreError> {
+    pub fn stored_resumes(&self) -> Result<Vec<Resume>, StoreError> {
         let mut select = self.db.prepare(
             "SELECT id, name, path, variants, is_default FROM resumes ORDER BY is_default DESC, name COLLATE NOCASE",
         )?;

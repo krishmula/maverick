@@ -1466,7 +1466,7 @@ impl Board {
         let Some(entry) = rows.all().find(|entry| entry.link == link) else {
             return;
         };
-        let (role, address) = (entry.role(), entry.address.clone());
+        let (role, address, company) = (entry.role(), entry.address.clone(), entry.company.clone());
         let fillable = System::of(&address).is_some();
         if decision == Some(Decision::Approved) && !fillable {
             let platform = Platform::of(&address).name();
@@ -1476,7 +1476,7 @@ impl Board {
             self.browser.update(cx, |browser, cx| browser.log(entry, cx));
         }
         self.browser.update(cx, |browser, cx| match decision {
-            Some(Decision::Approved) if fillable => browser.enqueue(role, address, cx),
+            Some(Decision::Approved) if fillable => browser.enqueue(role, address, &company, cx),
             _ => browser.withdraw(&address, cx),
         });
     }
@@ -2208,7 +2208,7 @@ impl Board {
                     format!("Run queue · {queued}"),
                     ui::quiet_face(format!("run queue {queued}"), palette),
                 )
-                .tip("Apply to every posting in the queue. Maverick submits each form it can complete.")
+                .tip("Fill every application in the queue. Auto-apply controls automatic submission.")
                 .on_click(cx.listener(|this, _, window, cx| this.run_queue(window, cx)))
                 .into_any_element(),
             );
@@ -2295,12 +2295,12 @@ impl Board {
             _ if failure.is_some() && fillable => "approve to try again.",
             _ if failure.is_some() => "apply on the site, then mark it submitted.",
             (None | Some(Decision::Approved), None) if !fillable => "maverick can't fill this site.",
-            (None, _) => "approve applies now.",
+            (None, _) => "approve starts filling now.",
             (Some(Decision::Queued), _) => "waits for run queue.",
             (Some(Decision::Skipped), _) => "skipped.",
             (Some(Decision::Approved), None) => "approve again to apply.",
             (_, Some(Step::Queued)) => "waits for a free slot.",
-            (_, Some(Step::Opening | Step::Filling)) => "filling. maverick submits it if it can.",
+            (_, Some(Step::Opening | Step::Filling)) => "filling the application.",
             (_, Some(Step::Submitting)) => "submitting.",
             (_, Some(Step::NeedsYou(_) | Step::Ready)) => "your turn, then f hands it back.",
             (_, Some(Step::Applied)) => "applied.",
@@ -2936,7 +2936,7 @@ fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
             "Nothing was left for you, so Maverick pressed Submit.".to_owned(),
         ),
         Step::NeedsYou(why) => (Some(Signal::Yours), why.clone()),
-        // The report says why Maverick would not submit this form itself, such as a draft to read.
+        // The report says why Maverick would not submit this form itself, such as an unavailable model.
         Step::Ready => (Some(Signal::Yours), crate::queue::ready(run.report.as_ref())),
         Step::Applied => (Some(Signal::Done), "Submitted and recorded.".to_owned()),
         Step::Failed(_, why) => (Some(Signal::Failed), why.clone()),
