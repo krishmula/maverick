@@ -429,7 +429,11 @@ impl Answers {
                 // A list that follows a question can hold that question's answer. On live forms
                 // "Please specify" came after "How did you hear about us?" and listed the sites.
                 (Kind::Choice { .. }, _) => {
-                    return self.answer_to_the_question_before(question).ok_or(Unanswered::NoRule);
+                    if let Some(answer) = self.answer_to_the_question_before(question) {
+                        return Ok(answer);
+                    }
+                    self.school_asked(own_words(&question.title))
+                        .ok_or(Unanswered::NoRule)?
                 }
                 // A form asks for today's date where the applicant signs a statement.
                 (Kind::Date, _)
@@ -445,7 +449,9 @@ impl Answers {
                         named = name;
                         &named
                     }
-                    None => return Err(Unanswered::NoRule),
+                    None => self
+                        .school_asked(own_words(&question.title))
+                        .ok_or(Unanswered::NoRule)?,
                 },
                 (Kind::Location, _) => self.location.as_deref().ok_or(Unanswered::NoRule)?,
                 _ => return Err(Unanswered::NoRule),
@@ -460,6 +466,33 @@ impl Answers {
         let before = question.title.split_once(FOLLOWS)?.1.strip_suffix(')')?;
         let stated = self.rule_answer(before).ok()??;
         question.kind.answer_from(stated).ok()
+    }
+
+    /// The user's newest school name when a form asks which university or college they graduated
+    /// from or attended, without an explicit `Role::School`.
+    fn school_asked(&self, title: &str) -> Option<&str> {
+        let school = self.education.first().map(|entry| entry.school.trim())?;
+        if school.is_empty() {
+            return None;
+        }
+        let lower = normalized(title);
+        let names_institution =
+            lower.contains("university") || lower.contains("college") || lower.contains("alma mater");
+        let asks_other = [
+            "degree", "major", "gpa", "year", "date", "month", "status", "location", "city", "country",
+        ]
+        .iter()
+        .any(|word| lower.contains(word));
+        let asks_which = lower.contains("graduate")
+            || lower.contains("attend")
+            || lower.contains("which university")
+            || lower.contains("what university")
+            || lower.contains("which college")
+            || lower.contains("what college")
+            || lower.contains("university name")
+            || lower.contains("college name")
+            || lower.contains("alma mater");
+        (names_institution && asks_which && !asks_other).then_some(school)
     }
 
     /// The name, or the part of it, that a question asks for. `None` for a question about
@@ -1004,6 +1037,22 @@ mod tests {
         assert_eq!(
             ask(Kind::Search, Role::School(0, SchoolPart::Field)),
             text("Computer Science")
+        );
+        assert_eq!(
+            answers.answer(&Question {
+                title: "Which university did you graduate from?".into(),
+                kind: Kind::Text,
+                role: None,
+            }),
+            text("Example University")
+        );
+        assert_eq!(
+            answers.answer(&Question {
+                title: "What year did you graduate from university?".into(),
+                kind: Kind::Text,
+                role: None,
+            }),
+            Err(Unanswered::NoRule)
         );
         assert_eq!(ask(Kind::Date, Role::School(0, SchoolPart::To)), day(2023, 1));
         assert_eq!(
