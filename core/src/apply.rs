@@ -342,6 +342,14 @@ impl System {
             const button = {};
             const form = button?.form;
             window.__maverickBlocked = false;
+            const visibleErrors = () => [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
+                .filter((el) => {{
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+                }})
+                .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
+                .filter((t) => t && t.length < 240);
+            window.__maverickErrorsBefore = new Set(visibleErrors());
             if (!form || button.type !== 'submit' || form.noValidate || button.formNoValidate) return;
             button.addEventListener("click", click => {{
                 let invalid = false, sent = false;
@@ -372,15 +380,28 @@ impl System {
 
                 const text = document.body?.innerText ?? "";
                 if (/(security|verification) code/i.test(text)) return "code";
-                const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
-                const asked = [...document.querySelectorAll(challenges)].some((frame) => {{
+                const solved = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
+                    .some((el) => (el.value ?? "").trim().length > 0);
+                const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
+                const asked = !solved && [...document.querySelectorAll(challenges)].some((frame) => {{
+                    const src = frame.getAttribute("src") ?? "";
+                    if (src.includes("size=invisible") || frame.closest(".grecaptcha-badge")) return false;
                     const box = frame.getBoundingClientRect();
-                    return box.width > 100 && box.height > 100 && getComputedStyle(frame).visibility !== "hidden";
+                    return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
                 }});
                 if (asked) return "challenge";
                 if (window.__maverickBlocked) return "refused: The browser rejected a field.";
                 const refused = {eightfold} ? {refused} : [];
                 if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
+                const before = window.__maverickErrorsBefore ?? new Set();
+                const formErrors = [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
+                    .filter((el) => {{
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+                    }})
+                    .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
+                    .filter((t) => t && t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
+                if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
                 return "waiting";
             }})()"#,
             confirmation = self.confirmation(),

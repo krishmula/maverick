@@ -236,7 +236,12 @@ pub struct Job {
 /// Only what `job` reads comes back.
 const JOB_REQUEST: &str = r#"(async (path) => {
     const reply = await fetch(path, { headers: { accept: "application/json" } });
-    if (!reply.ok) return { status: reply.status };
+    if (!reply.ok) {
+        return {
+            status: reply.status,
+            retry_after: reply.headers.get("retry-after"),
+        };
+    }
     const { jobPostingInfo: info } = await reply.json();
     return {
         status: reply.status,
@@ -246,6 +251,55 @@ const JOB_REQUEST: &str = r#"(async (path) => {
         description: info?.jobDescription,
     };
 })"#;
+
+const JOB_RETRY_DELAYS_SECS: [u64; 3] = [2, 5, 10];
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+/// Checks whether the currently loaded Workday posting page explicitly reports that the job is gone.
+const POSTING_CLOSED_ON_PAGE: &str = r#"(() => {
+    const hasApply = document.querySelector('[data-automation-id="adventureButton"], [data-automation-id="applyManually"]') !== null;
+    if (hasApply) return false;
+    const text = (document.body?.innerText ?? "").replace(/\s+/g, " ");
+    return /doesn.?t exist|no longer available|job posting is no longer|position has been filled|page you are looking for/i.test(text);
+})()"#;
+
+/// Reads a job title and description directly from a loaded Workday posting page when `/wday/cxs/`
+/// returns 429 or 403. Returns null when the page itself is not a loaded posting.
+const JOB_FROM_PAGE: &str = r#"(() => {
+    const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
+    const hasApply = document.querySelector('[data-automation-id="adventureButton"], [data-automation-id="applyManually"]') !== null;
+    const descEl = document.querySelector('[data-automation-id="jobPostingDescription"]');
+    if (!hasApply && !descEl) return null;
+    const title = clean(
+        document.querySelector('[data-automation-id="jobPostingHeader"], h1, h2')?.textContent
+    );
+    if (!title) return null;
+    const description = clean(
+        descEl?.innerText ?? document.querySelector('main, [role="main"]')?.innerText ?? ""
+    ).slice(0, 6000);
+    return { title, description };
+})()"#;
+
+fn job_from_dom(seen: &Value) -> Option<Job> {
+    let title = seen["title"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let description = seen["description"].as_str().unwrap_or_default().trim().to_owned();
+    Some(Job {
+        job: title.to_owned(),
+        description,
+    })
+}
+
+fn retry_delay(attempt: usize, retry_after: Option<&str>) -> Option<Duration> {
+    let default_secs = *JOB_RETRY_DELAYS_SECS.get(attempt)?;
+    let secs = retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(1, MAX_RETRY_AFTER_SECS))
+        .unwrap_or(default_secs);
+    Some(Duration::from_secs(secs))
+}
 
 /// Reads the job out of what `JOB_REQUEST` returned.
 pub fn job(reply: &Value) -> Result<Job, FillError> {
@@ -265,8 +319,13 @@ pub fn job(reply: &Value) -> Result<Job, FillError> {
             reply.status
         )));
     }
-    // Live sites answered 404 for some postings they took down and 403 for others.
-    if matches!(reply.status, 403 | 404) || reply.posted == Some(false) {
+    if reply.status == 403 {
+        return Err(FillError::Busy(
+            "Workday returned 403 when asked for the job. Check whether the posting is closed or blocking access."
+                .into(),
+        ));
+    }
+    if reply.status == 404 || reply.posted == Some(false) {
         return Err(FillError::Closed);
     }
     let title = reply.title.ok_or_else(|| {
@@ -290,11 +349,32 @@ pub async fn read_job(page: &Page) -> Result<Job, FillError> {
 }
 
 async fn job_at(page: &Page, at: &Address<'_>) -> Result<Job, FillError> {
-    let reply = page
-        .evaluate(&format!("{JOB_REQUEST}({})", quoted(&at.job_data())))
-        .await
-        .map_err(during("asking Workday for the job"))?;
-    job(&reply)
+    let script = format!("{JOB_REQUEST}({})", quoted(&at.job_data()));
+    let mut attempt = 0;
+    loop {
+        let reply = page
+            .evaluate(&script)
+            .await
+            .map_err(during("asking Workday for the job"))?;
+        let status = reply["status"].as_u64();
+        if matches!(status, Some(429 | 500..=599))
+            && let Some(delay) = retry_delay(attempt, reply["retry_after"].as_str())
+        {
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if status == Some(403) && page.evaluate(POSTING_CLOSED_ON_PAGE).await.unwrap_or_default() == true {
+            return Err(FillError::Closed);
+        }
+        if matches!(status, Some(403 | 429))
+            && let Ok(seen) = page.evaluate(JOB_FROM_PAGE).await
+            && let Some(fallback) = job_from_dom(&seen)
+        {
+            return Ok(fallback);
+        }
+        return job(&reply);
+    }
 }
 
 async fn address_of(page: &Page) -> Result<String, FillError> {
@@ -2545,7 +2625,7 @@ mod tests {
     #[test]
     fn a_posting_workday_no_longer_lists_is_closed() {
         assert_eq!(job(&json!({ "status": 404 })), Err(FillError::Closed));
-        assert_eq!(job(&json!({ "status": 403 })), Err(FillError::Closed));
+        assert!(matches!(job(&json!({ "status": 403 })), Err(FillError::Busy(_))));
         assert_eq!(
             job(&json!({ "status": 200, "posted": false, "title": "Backend Engineer" })),
             Err(FillError::Closed)
@@ -2554,6 +2634,31 @@ mod tests {
             assert!(matches!(job(&json!({"status":status})), Err(FillError::Busy(_))));
         }
         assert!(matches!(job(&json!("nonsense")), Err(FillError::UnexpectedForm(_))));
+    }
+
+    #[test]
+    fn retry_delay_backs_off_and_respects_retry_after() {
+        assert_eq!(retry_delay(0, None), Some(Duration::from_secs(2)));
+        assert_eq!(retry_delay(1, None), Some(Duration::from_secs(5)));
+        assert_eq!(retry_delay(2, None), Some(Duration::from_secs(10)));
+        assert_eq!(retry_delay(3, None), None);
+        assert_eq!(retry_delay(0, Some("7")), Some(Duration::from_secs(7)));
+        assert_eq!(retry_delay(0, Some("120")), Some(Duration::from_secs(30)));
+        assert_eq!(retry_delay(0, Some("0")), Some(Duration::from_secs(1)));
+        assert_eq!(retry_delay(0, Some("not-a-number")), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn job_from_dom_reads_loaded_posting_and_ignores_empty_pages() {
+        assert_eq!(job_from_dom(&json!(null)), None);
+        assert_eq!(job_from_dom(&json!({ "title": "  ", "description": "x" })), None);
+        assert_eq!(
+            job_from_dom(&json!({ "title": "Software Engineer I", "description": "Build systems." })),
+            Some(Job {
+                job: "Software Engineer I".into(),
+                description: "Build systems.".into(),
+            })
+        );
     }
 
     fn seen_field(id: &str, title: &str, control: &str) -> Value {

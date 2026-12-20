@@ -345,12 +345,27 @@ impl Page {
             r#"(() => {{
                     const element = {};
                     if (!element) return "missing";
-                    element.scrollIntoView({{ block: "center", behavior: "instant" }});
-                    const box = element.getBoundingClientRect();
-                    const x = box.left + box.width / 2;
-                    const y = box.top + box.height / 2;
-                    const top = element.getRootNode().elementFromPoint(x, y);
-                    if (!top || !element.contains(top)) return "covered";
+                    const root = element.getRootNode();
+                    const probe = () => {{
+                        const box = element.getBoundingClientRect();
+                        if (box.width <= 0 || box.height <= 0) return null;
+                        const pts = [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75]];
+                        for (const [fx, fy] of pts) {{
+                            const x = box.left + box.width * fx;
+                            const y = box.top + box.height * fy;
+                            if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
+                            const top = root.elementFromPoint(x, y);
+                            if (top && element.contains(top)) return {{ x, y }};
+                        }}
+                        return null;
+                    }};
+                    let hit = null;
+                    for (const block of ["center", "start", "end"]) {{
+                        element.scrollIntoView({{ block, behavior: "instant" }});
+                        hit = probe();
+                        if (hit) break;
+                    }}
+                    if (!hit) return "covered";
                     // Mouse events go to the tab's own page, so a point inside a frame moves by the frame's place.
                     let left = 0, above = 0;
                     for (let view = element.ownerDocument.defaultView; view.frameElement; view = view.parent) {{
@@ -358,16 +373,57 @@ impl Page {
                         left += frame.left + view.frameElement.clientLeft;
                         above += frame.top + view.frameElement.clientTop;
                     }}
-                    return {{ x: x + left, y: y + above }};
+                    return {{ x: hit.x + left, y: hit.y + above }};
+                }})()"#,
+            element.script
+        );
+        let dismiss_overlay = format!(
+            r#"(() => {{
+                    const element = {};
+                    if (!element) return false;
+                    element.scrollIntoView({{ block: "center", behavior: "instant" }});
+                    const box = element.getBoundingClientRect();
+                    const top = element.getRootNode().elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+                    if (!top || element.contains(top)) return false;
+                    if (top.closest('[role="listbox"], [role="menu"]')) {{
+                        if (document.activeElement && !document.activeElement.contains(element)) {{
+                            document.activeElement.blur?.();
+                        }}
+                        document.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Escape", bubbles: true }}));
+                        return true;
+                    }}
+                    const cookieHost = top.closest(
+                        '#onetrust-banner-sdk, #onetrust-consent-sdk, [id*="cookie" i], [class*="cookie" i], [aria-label*="cookie" i], [role="dialog"]'
+                    );
+                    if (cookieHost && !cookieHost.closest("form") && !cookieHost.contains(element)) {{
+                        const text = (cookieHost.innerText ?? "").slice(0, 600);
+                        if (/cookie/i.test(text)) {{
+                            const btn = [...cookieHost.querySelectorAll('button, [role="button"]')].find((b) => {{
+                                const label = ((b.innerText ?? "") + " " + (b.getAttribute("aria-label") ?? "")).trim();
+                                return /^(close|dismiss|reject( all)?|accept( all)?|got it|ok|save|×|x)$/i.test(label)
+                                    || /close|dismiss|reject all|accept all/i.test(label);
+                            }});
+                            if (btn) {{
+                                btn.click();
+                                return true;
+                            }}
+                        }}
+                    }}
+                    return false;
                 }})()"#,
             element.script
         );
         // A page that draws itself anew can lay something over an element for a moment. On a
         // live Workday form a list button was covered right after the field before it was typed.
         let mut target = self.evaluate(&find).await?;
+        let mut tried_dismiss = false;
         for _ in 0..COVER_RETRIES {
             if target != "covered" {
                 break;
+            }
+            if !tried_dismiss {
+                tried_dismiss = true;
+                let _ = self.evaluate(&dismiss_overlay).await;
             }
             tokio::time::sleep(COVER_GAP).await;
             target = self.evaluate(&find).await?;

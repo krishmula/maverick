@@ -2023,7 +2023,8 @@ async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<
             el = locator.as_script(),
         ),
     );
-    if page.evaluate(&format!("!!({})", input.as_script())).await? == true {
+    let typed = page.evaluate(&format!("!!({})", input.as_script())).await? == true;
+    if typed {
         // Greenhouse filters "United States +1" out for the longer country name.
         let query = if wanted.eq_ignore_ascii_case("United States of America") {
             "United States"
@@ -2032,7 +2033,18 @@ async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<
         };
         let _ = page.fill(&input, query).await;
     }
-    match pick_from_list(page, locator, wanted, LIST_WAIT).await? {
+    let first = pick_from_list(page, locator, wanted, LIST_WAIT).await?;
+    let picked = match first {
+        Picked::Entered(shown) => Picked::Entered(shown),
+        Picked::NoMatch(_) | Picked::NoList if typed => {
+            // Typing an answer whose wording differs from the list (e.g. "Man" vs "Male")
+            // can filter all options out. Clear the filter and inspect the full list once.
+            let _ = page.fill(&input, "").await;
+            pick_from_list(page, locator, wanted, LIST_WAIT).await?
+        }
+        other => other,
+    };
+    match picked {
         Picked::Entered(shown) => Ok(shown),
         Picked::NoMatch(_) | Picked::NoList => {
             let _ = page.press(Key::Escape).await;
@@ -2116,22 +2128,61 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
         "u.s.",
         "u.s.a.",
     ];
-    let wanted = normalize(wanted);
+    let canonical = |text: &str| {
+        normalize(text)
+            .replace("don't", "do not")
+            .replace("dont", "do not")
+            .replace("i'm", "i am")
+            .replace("im ", "i am ")
+    };
+    let wanted = canonical(wanted);
     if wanted.is_empty() {
         return None;
     }
-    let options: Vec<String> = options.iter().map(|option| normalize(option)).collect();
+    let options: Vec<String> = options.iter().map(|option| canonical(option)).collect();
     let find = |matches: &dyn Fn(&str) -> bool| options.iter().position(|option| matches(option));
+    let find_unique = |matches: &dyn Fn(&str) -> bool| {
+        let mut hits = options.iter().enumerate().filter(|(_, option)| matches(option));
+        let first = hits.next()?.0;
+        hits.next().is_none().then_some(first)
+    };
     let ends_word = |rest: &str| !rest.starts_with(char::is_alphanumeric);
     let opens_with = |text: &str, start: &str| text.strip_prefix(start).is_some_and(ends_word);
+    let is_straight = |text: &str| {
+        matches!(
+            text,
+            "straight" | "heterosexual" | "straight heterosexual" | "heterosexual straight"
+        ) || opens_with(text, "straight")
+            || opens_with(text, "heterosexual")
+    };
     find(&|option| option == wanted)
         .or_else(|| {
             US.contains(&wanted.as_str())
                 .then(|| find(&|option| US.contains(&option) || option == "united states +1"))?
         })
+        .or_else(|| match wanted.as_str() {
+            "man" => find(&|option| option == "male"),
+            "male" => find(&|option| option == "man"),
+            "woman" => find(&|option| option == "female"),
+            "female" => find(&|option| option == "woman"),
+            _ => None,
+        })
+        .or_else(|| is_straight(&wanted).then(|| find(&|option| is_straight(option)))?)
+        .or_else(|| {
+            (wanted.contains("not a") && wanted.contains("veteran")).then(|| {
+                find(&|option| option.contains("not a") && option.contains("veteran"))
+                    .or_else(|| find(&|option| option == "no" || opens_with(option, "no i am not")))
+            })?
+        })
+        .or_else(|| {
+            (wanted.contains("do not have a disability") || wanted.contains("no disability")).then(|| {
+                find(&|option| option.contains("do not have a disability"))
+                    .or_else(|| find(&|option| option == "no" || opens_with(option, "no i do not")))
+            })?
+        })
         .or_else(|| find(&|option| opens_with(&normalize(&as_searched(option)), &wanted)))
         .or_else(|| {
-            find(&|option| {
+            find_unique(&|option| {
                 option.match_indices(&wanted).any(|(at, _)| {
                     !option[..at].ends_with(char::is_alphanumeric) && ends_word(&option[at + wanted.len()..])
                 })
@@ -2198,6 +2249,11 @@ fn shows_script(control: &Locator, label: &str) -> String {
             }}
             const value = norm(input?.value);
             if (value && (value.includes(label) || (value.length > 3 && label.startsWith(value)))) return true;
+            const selectBox = control.closest(".select__control, .select__value-container");
+            if (selectBox) {{
+                const chips = [...selectBox.querySelectorAll(".select__single-value, .select__multi-value, .select__multi-value__label")];
+                if (chips.some((chip) => norm(chip.textContent).includes(label))) return true;
+            }}
             const questions = 'input:not([type="hidden"]):not([aria-hidden="true"]):not([tabindex="-1"]), select, textarea';
             let box = control;
             for (let depth = 0; depth < 5 && box; depth += 1, box = box.parentElement) {{
@@ -3095,8 +3151,12 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     // Some applications ask for a new password beside the resume. A sign-in page takes no resume.
     const signIn = (hasPassword && !fields.some((field) => field.widget === "file")) || signInHeading;
     const closed = fields.length === 0 && /\b(job (is )?(no longer|closed|filled|expired)|position has been filled|no longer accepting applications|posting (is )?(closed|expired|unavailable)|this job has expired)\b/i.test(bodyText);
-    const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
-    const captcha = [...document.querySelectorAll(challenges)].some((frame) => {
+    const solvedCaptcha = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
+        .some((el) => (el.value ?? "").trim().length > 0);
+    const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
+    const captcha = !solvedCaptcha && [...document.querySelectorAll(challenges)].some((frame) => {
+        const src = frame.getAttribute("src") ?? "";
+        if (src.includes("size=invisible") || frame.closest(".grecaptcha-badge")) return false;
         const box = frame.getBoundingClientRect();
         return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
     });
@@ -3253,7 +3313,59 @@ mod tests {
             Some("United States")
         );
         assert_eq!(pick("Male", &["Female", "Male"]).as_deref(), Some("Male"));
+        assert_eq!(pick("Man", &["Woman", "Male"]).as_deref(), Some("Male"));
+        assert_eq!(pick("Male", &["Woman", "Man"]).as_deref(), Some("Man"));
         assert_eq!(pick("Male", &["Female", "Other"]), None);
+        assert_eq!(pick("Man", &["Woman", "Other"]), None);
+        assert_eq!(
+            pick(
+                "No, I am not a veteran",
+                &["I am a protected veteran", "I am not a protected veteran"]
+            )
+            .as_deref(),
+            Some("I am not a protected veteran")
+        );
+        assert_eq!(
+            pick("I am not a veteran", &["Yes", "No", "Prefer not to say"]).as_deref(),
+            Some("No")
+        );
+        assert_eq!(
+            pick(
+                "No, I do not have a disability",
+                &["Yes, I have a disability", "No, I don't have a disability"]
+            )
+            .as_deref(),
+            Some("No, I don't have a disability")
+        );
+        assert_eq!(
+            pick(
+                "No, I do not have a disability and have not had one in the past",
+                &["Yes", "No", "I don't wish to answer"]
+            )
+            .as_deref(),
+            Some("No")
+        );
+        assert_eq!(pick("Asian", &["East Asian", "South Asian", "Southeast Asian"]), None);
+        assert_eq!(
+            pick("South Asian", &["East Asian", "South Asian", "Southeast Asian"]).as_deref(),
+            Some("South Asian")
+        );
+        assert_eq!(
+            pick(
+                "Straight / heterosexual",
+                &["Bisexual", "Gay or Lesbian", "Heterosexual"]
+            )
+            .as_deref(),
+            Some("Heterosexual")
+        );
+        assert_eq!(
+            pick(
+                "Straight / heterosexual",
+                &["Bisexual", "Straight (not gay or lesbian)"]
+            )
+            .as_deref(),
+            Some("Straight (not gay or lesbian)")
+        );
         assert_eq!(pick("No", &["I do not know", "None"]), None);
         assert_eq!(
             pick("Bachelor", &["Master's Degree", "Bachelor's Degree"]).as_deref(),
