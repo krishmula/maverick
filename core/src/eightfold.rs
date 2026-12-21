@@ -142,7 +142,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     }
 
     let eightfold = Eightfold {
-        agrees_to_terms: answers.standing.agrees_to_terms,
+        privacy: answers.standing.privacy,
         controls: Mutex::new(HashMap::new()),
         notes: Mutex::new(Vec::new()),
     };
@@ -547,7 +547,7 @@ fn is_yes_or_no(options: &[String]) -> bool {
 }
 
 struct Eightfold {
-    agrees_to_terms: bool,
+    privacy: bool,
     /// The control of each question the fill has read, by its id in the page.
     controls: Mutex<HashMap<String, String>>,
     /// What the user should know about the fill, such as an agreement Maverick accepted.
@@ -623,7 +623,7 @@ impl Eightfold {
         );
         for _ in 0..AGREEMENT_TRIES {
             let asks = page.evaluate(&format!("!!({})", button.as_script())).await? == true;
-            if !asks || !self.agrees_to_terms {
+            if !asks || !self.privacy {
                 break;
             }
             match page.click(&button).await {
@@ -669,7 +669,7 @@ impl Eightfold {
                 return Ok(name);
             }
             if asks {
-                if !self.agrees_to_terms {
+                if !self.privacy {
                     page.click(&Locator::css("#cancelUploadResume")).await?;
                     return Err(Problem::Mismatch(
                         "the site asks you to accept its privacy agreement before it takes a resume, and your \

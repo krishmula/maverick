@@ -10,7 +10,7 @@ use gpui_kit::{
     PathPromptOptions, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px,
 };
-use maverick_core::answers::{Address, Answers, LegalName, Pay, Rule, School, Work};
+use maverick_core::answers::{Address, Answers, LegalName, Pay, Rule, School, Standing, Work};
 
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
@@ -239,8 +239,7 @@ pub struct AnswersEditor {
     answers: Answers,
     draft_resume: PathBuf,
     draft_transcript: Option<PathBuf>,
-    draft_agrees_to_terms: bool,
-    draft_pay: Option<Pay>,
+    draft_standing: Standing,
     dirty: bool,
     populating: bool,
     name: Entity<InputState>,
@@ -349,8 +348,7 @@ impl AnswersEditor {
             answers: Answers::default(),
             draft_resume: PathBuf::new(),
             draft_transcript: None,
-            draft_agrees_to_terms: false,
-            draft_pay: None,
+            draft_standing: Standing::default(),
             dirty: false,
             populating: false,
             name,
@@ -419,8 +417,7 @@ impl AnswersEditor {
         self.populating = true;
         self.draft_resume = self.answers.resume.clone();
         self.draft_transcript = self.answers.transcript.clone();
-        self.draft_agrees_to_terms = self.answers.standing.agrees_to_terms;
-        self.draft_pay = self.answers.standing.pay;
+        self.draft_standing = self.answers.standing;
         let name = self.answers.name.clone();
         let legal_first = self
             .answers
@@ -591,8 +588,7 @@ impl AnswersEditor {
             })
         };
 
-        candidate.standing.agrees_to_terms = self.draft_agrees_to_terms;
-        candidate.standing.pay = self.draft_pay;
+        candidate.standing = self.draft_standing;
         candidate.standing.pay_without_a_range = pay_without_a_range;
         candidate.work = self.work_rows.iter().filter_map(|row| row.to_work(cx)).collect();
         candidate.education = self.school_rows.iter().filter_map(|row| row.to_school(cx)).collect();
@@ -987,24 +983,56 @@ impl AnswersEditor {
     }
 
     fn standing_section(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        let agrees = self.draft_agrees_to_terms;
-        let midpoint = matches!(self.draft_pay, Some(Pay::PostedMidpoint));
+        let midpoint = matches!(self.draft_standing.pay, Some(Pay::PostedMidpoint));
 
         v_flex()
             .gap(px(8.))
             .child(section_heading(
                 "standing choices",
-                Some("Answers you give once for every application form."),
+                Some("These choices apply to every application. Certifications and signatures stay in Needs You."),
                 true,
                 palette,
             ))
             .child(toggle_row(
-                "answers-agrees-to-terms",
-                "Agree to terms, privacy notices, and accuracy statements",
-                agrees,
+                "answers-privacy",
+                "Accept privacy notices and personal data processing",
+                self.draft_standing.privacy,
                 palette,
                 cx.listener(|this, _, _, cx| {
-                    this.draft_agrees_to_terms = !this.draft_agrees_to_terms;
+                    this.draft_standing.privacy = !this.draft_standing.privacy;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
+                "answers-interview_recording",
+                "Allow interview recording",
+                self.draft_standing.interview_recording,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.interview_recording = !this.draft_standing.interview_recording;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
+                "answers-confidentiality",
+                "Accept confidentiality and non-disclosure agreements",
+                self.draft_standing.confidentiality,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.confidentiality = !this.draft_standing.confidentiality;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
+                "answers-arbitration",
+                "Accept arbitration agreements",
+                self.draft_standing.arbitration,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.arbitration = !this.draft_standing.arbitration;
                     this.dirty = true;
                     cx.notify();
                 }),
@@ -1015,7 +1043,7 @@ impl AnswersEditor {
                 midpoint,
                 palette,
                 cx.listener(|this, _, _, cx| {
-                    this.draft_pay = match this.draft_pay {
+                    this.draft_standing.pay = match this.draft_standing.pay {
                         Some(Pay::PostedMidpoint) => None,
                         None => Some(Pay::PostedMidpoint),
                     };
@@ -1513,7 +1541,10 @@ mod tests {
                 "answers-region",
                 "answers-postal-code",
                 "answers-country",
-                "answers-agrees-to-terms",
+                "answers-privacy",
+                "answers-interview_recording",
+                "answers-confidentiality",
+                "answers-arbitration",
                 "answers-pay-midpoint",
                 "answers-pay-fallback",
                 "answers-add-work",
@@ -1588,7 +1619,8 @@ mod tests {
             window.input("United States of America", cx);
 
             // Standing choices
-            window.click("answers-agrees-to-terms", cx);
+            window.click("answers-privacy", cx);
+            window.click("answers-arbitration", cx);
             window.click("answers-pay-midpoint", cx);
             window.click("answers-pay-fallback", cx);
             window.input("$185,000", cx);
@@ -1693,10 +1725,13 @@ mod tests {
             disclosures: vec!["Prefer not to disclose.".into()],
             target: vec!["Senior Engineer, Backend".into(), "ML Infra".into()],
             standing: Standing {
-                agrees_to_terms: true,
+                privacy: true,
+                arbitration: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),
+                ..Default::default()
             },
+            handed_back: false,
             voice: Default::default(),
         };
 

@@ -32,14 +32,6 @@ takes null. For a required conditional detail such as the name of a referring em
 when the facts establish that the condition does not apply.";
 
 const NO_TERMS: &str = "Always answer null for agreements, acknowledgments and certifications.";
-const AGREES_TO_TERMS: &str = "The applicant agrees to every form's terms. Where a question only asks the \
-applicant to agree to or acknowledge terms and conditions, a privacy notice, the handling of the \
-application's data, or a statement that the application is true and complete, give the answer that agrees, \
-and write 'standing yes to terms' as the basis. \
-This does not cover a statement about the applicant's own circumstances, such as having no agreement \
-with a former employer or no relative at the company, and it does not cover an offer to join a \
-talent community or a mailing list: only the facts settle those.";
-
 const NO_PAY: &str = "Always answer null for pay or salary expectations.";
 const PAY_IS_POSTED_MIDPOINT: &str = "For a question about expected pay or salary, find the pay range the job \
 description states for this job and answer its midpoint: half of the sum of its two ends, as a plain \
@@ -51,11 +43,6 @@ which one applies to this applicant,";
 
 /// The instructions for factual questions, with what the user decided once for every form.
 fn instructions(standing: Standing) -> String {
-    let terms = if standing.agrees_to_terms {
-        AGREES_TO_TERMS
-    } else {
-        NO_TERMS
-    };
     let pay = match (standing.pay, standing.pay_without_a_range) {
         (Some(Pay::PostedMidpoint), Some(yearly)) => format!(
             "{PAY_IS_POSTED_MIDPOINT} {NO_RANGE} a required question takes {yearly} US dollars per year, with \
@@ -65,7 +52,7 @@ fn instructions(standing: Standing) -> String {
         (Some(Pay::PostedMidpoint), None) => format!("{PAY_IS_POSTED_MIDPOINT} {NO_RANGE} the answer is null."),
         (None, _) => NO_PAY.to_owned(),
     };
-    format!("{INSTRUCTIONS} {REQUIRED} {terms} {pay}")
+    format!("{INSTRUCTIONS} {REQUIRED} {NO_TERMS} {pay}")
 }
 
 /// What the model said about one question.
@@ -386,9 +373,10 @@ mod tests {
             agrees_to_terms: true,
             pay: Some(Pay::PostedMidpoint),
             pay_without_a_range: None,
+            ..Default::default()
         });
-        assert!(set.contains(AGREES_TO_TERMS) && set.contains(PAY_IS_POSTED_MIDPOINT));
-        assert!(!set.contains(NO_TERMS) && !set.contains(NO_PAY));
+        assert!(set.contains(NO_TERMS) && set.contains(PAY_IS_POSTED_MIDPOINT));
+        assert!(!set.contains(NO_PAY));
         assert!(set.ends_with("the answer is null."));
         let with_fallback = instructions(Standing {
             pay_without_a_range: Some(90_000),
@@ -396,6 +384,7 @@ mod tests {
                 agrees_to_terms: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: None,
+                ..Default::default()
             }
         });
         assert!(with_fallback.contains("a required question takes 90000 US dollars per year"));

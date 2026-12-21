@@ -316,7 +316,7 @@ impl Browser {
         self.fill = Fill::Running { title: title.clone() };
         self.subject = Some(subject);
         let address_of_tab = match &target {
-            Target::Tab(tab) => tab.tab.url.clone(),
+            Target::Tab(tab) | Target::HandedBack(tab) => tab.tab.url.clone(),
             Target::Posting { address, .. } => address.clone(),
         };
         self.filled_tab = None;
@@ -580,7 +580,7 @@ impl Browser {
             active: false,
         };
         let ask_if_closed = self.asks_if_closed;
-        self.run_fill(address, title, target, ask_if_closed, false, cx);
+        self.run_fill(address, title, target, ask_if_closed, cx);
     }
 
     /// Hands a form that waits on the user back to Maverick, once the user did what it needed.
@@ -618,7 +618,7 @@ impl Browser {
                 run.step = Step::Filling;
             }
             cx.notify();
-            self.run_fill(address.to_owned(), title, Target::Tab(tab), false, true, cx);
+            self.run_fill(address.to_owned(), title, Target::HandedBack(tab), false, cx);
             return;
         }
         if let Some(run) = self.queue.get_mut(address) {
@@ -664,10 +664,10 @@ impl Browser {
         title: String,
         target: Target,
         ask_if_closed: bool,
-        handed_back: bool,
         cx: &mut Context<Self>,
     ) {
         let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        let handed_back = matches!(target, Target::HandedBack(_));
         let may_submit = Arc::new(AtomicBool::new(
             handed_back || self.queue.get(&address).is_some_and(|run| run.auto_company.is_some()),
         ));
@@ -891,6 +891,8 @@ fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
 enum Target {
     /// A tab the user already has open.
     Tab(Tab),
+    /// Let Maverick finish after the user completed the missing answers.
+    HandedBack(Tab),
     /// A posting's address, to open in a new tab. `active` brings the tab forward.
     Posting { address: String, active: bool },
 }
@@ -1164,8 +1166,9 @@ async fn fill_form(
     // Read on every run, so an edit to the file counts at once.
     let answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
+    let handed_back = matches!(target, Target::HandedBack(_));
     let (mut tab, form, source) = match target {
-        Target::Tab(tab) => {
+        Target::Tab(tab) | Target::HandedBack(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
                 window_id: tab.tab.window_id,
@@ -1218,6 +1221,7 @@ async fn fill_form(
     let page = Page::attach(bridge.clone(), &tab)
         .await
         .map_err(|error| error.to_string())?;
+    answers.handed_back = handed_back;
     answers.facts.extend(applied_before(&answers_file).await);
     let filled = match form {
         Some(form) => match page.navigate(&form).await {

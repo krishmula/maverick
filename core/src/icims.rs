@@ -159,10 +159,12 @@ pub(crate) async fn fill_steps(
                         break 'screens stopped("iCIMS asked for the email again");
                     }
                     let sign_in = sign_in(sign_ins).await?;
-                    if consent > 0 && !answers.standing.agrees_to_terms {
+                    if consent > 0 && !answers.standing.privacy {
                         break 'screens stopped("iCIMS asks you to accept its privacy notice before you sign in");
                     }
-                    enter_email(page, &sign_in.account).await?;
+                    if !enter_email(page, &sign_in.account, answers).await? {
+                        break 'screens stopped("Check the agreements on the iCIMS sign-in page");
+                    }
                     if consent > 0 && tried.email == 1 {
                         notes.push(
                             "Maverick accepted the site's privacy notice, as your standing answers allow.".into(),
@@ -570,16 +572,49 @@ async fn settled(page: &Page, passing: Option<&Screen>) -> Result<Screen, FillEr
 }
 
 /// Types the email on the site's own sign-in step, ticks its privacy boxes and goes on.
-async fn enter_email(page: &Page, email: &str) -> Result<(), FillError> {
+async fn enter_email(page: &Page, email: &str, answers: &Answers) -> Result<bool, FillError> {
     let field = in_doc("the email field", "doc.querySelector('#email')");
     page.fill(&field, email).await.map_err(during("typing the email"))?;
-    let ticked = format!(
-        "(() => {{ const doc = {DOC}; [...doc.querySelectorAll('input[type=\"checkbox\"]')]
-            .filter((box) => box.getClientRects().length > 0 && !box.checked).forEach((box) => box.click()); return true; }})()"
+    // Check the labels again at click time. A privacy opt-in cannot authorize
+    // every checkbox an employer happens to put beside the email field.
+    let boxes = format!(
+        r#"const doc = {DOC};
+        const boxes = [...doc.querySelectorAll('input[type="checkbox"]')]
+            .filter(box => box.getClientRects().length > 0 && !box.checked);
+        const labels = boxes.map(box => [...box.labels].map(label => label.innerText).join(' ').trim());"#
     );
-    page.evaluate(&ticked)
+    let labels = page
+        .evaluate(&format!("(() => {{ {boxes} return labels; }})()"))
         .await
-        .map_err(during("accepting the privacy notice"))?;
+        .map_err(during("reading sign-in agreements"))?;
+    let Some(list) = labels.as_array() else {
+        return Ok(false);
+    };
+    if !list.iter().all(|label| {
+        let question = Question {
+            title: label.as_str().unwrap_or_default().to_owned(),
+            kind: Kind::YesNo,
+            role: None,
+        };
+        matches!(
+            question.decision(answers.standing),
+            Some(crate::answers::Decision::Consent(true))
+        )
+    }) {
+        return Ok(false);
+    }
+    let ticked = format!(
+        "(() => {{ {boxes} if (JSON.stringify(labels) !== JSON.stringify({labels})) return false;
+        boxes.forEach(box => box.click()); return boxes.every(box => box.checked); }})()"
+    );
+    if page
+        .evaluate(&ticked)
+        .await
+        .map_err(during("accepting the privacy notice"))?
+        != true
+    {
+        return Ok(false);
+    }
     let button = in_doc(
         "the email step's button",
         "doc.querySelector('#enterEmailSubmitButton')",
@@ -594,7 +629,8 @@ async fn enter_email(page: &Page, email: &str) -> Result<(), FillError> {
         Ok(false) => page.click(&button).await.map_err(during("sending the email again")),
         // The tab is between two documents: the email went out.
         Ok(true) | Err(_) => Ok(()),
-    }
+    }?;
+    Ok(true)
 }
 
 /// Types the password into every password field on iCIMS's sign-in screen and presses its button.

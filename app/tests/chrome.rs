@@ -1678,7 +1678,7 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
             "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
         ],
         "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
-        "standing": { "agrees_to_terms": true },
+        "standing": { "privacy": true },
     }))
     .unwrap();
 
@@ -2009,7 +2009,7 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
             "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
         ],
         "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
-        "standing": { "agrees_to_terms": true },
+        "standing": { "privacy": true },
     }))
     .unwrap();
 
@@ -2980,4 +2980,47 @@ async fn amazon_review_uses_only_the_final_panel_after_a_completed_step() {
         Sent::Confirmed
     );
     assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(r#"<title>Application</title><form>
+        <label for="auth">Do you currently have unrestricted work authorization in the United States?</label>
+        <select id="auth" required><option value="">Select</option><option>Yes</option><option>No</option></select>
+        <label for="office">Are you able to work in one of our offices?</label>
+        <select id="office" required><option value="">Select</option><option>Yes, and I already live in the location listed on the job.</option><option>No</option></select>
+        <label><input type="checkbox" required id="privacy">I accept the privacy policy</label>
+        <label><input type="checkbox" required id="arb">I agree to binding arbitration</label>
+        <button type="submit" onclick="presses++; return false">Submit application</button></form>
+        <script>window.presses=0</script>"#).await;
+    page.navigate(&url).await.unwrap();
+    let mut answers = Answers::default();
+    answers.standing.privacy = true;
+    let (system, mut report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(report.outcomes.iter().filter(|o| o.is_open()).count(), 3);
+    assert!(matches!(
+        system
+            .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
+            .await
+            .unwrap(),
+        Sent::Unconfirmed(_)
+    ));
+    assert_eq!(
+        page.evaluate("[auth.value,office.value,privacy.checked,arb.checked,presses]")
+            .await
+            .unwrap(),
+        json!(["", "", true, false, 0])
+    );
 }

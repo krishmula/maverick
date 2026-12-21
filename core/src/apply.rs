@@ -640,6 +640,13 @@ impl Report {
         if failed > 0 {
             return Some(format!("{} could not be entered.", fields(failed, "answer", "answers")));
         }
+        if self
+            .outcomes
+            .iter()
+            .any(|o| o.required && matches!(o.result, FieldResult::Left(Unanswered::NeedsUser)))
+        {
+            return Some("A required question needs your decision.".into());
+        }
         // A form of several pages checked its own required fields on the way to its last page.
         let open = match self.end {
             End::Review => 0,
@@ -744,8 +751,19 @@ where
     let mut order: Vec<_> = (0..fields.len()).collect();
     order.sort_by_key(|&i| fields[i].question.role != Some(Role::Resume));
     for i in order {
+        // Never overwrite a decision already present on the form. Only a
+        // deliberate handback establishes that the user reviewed it.
+        if fields[i].held && fields[i].question.decision(answers.standing).is_some() {
+            results[i] = FieldResult::Left(if answers.handed_back {
+                Unanswered::Held
+            } else {
+                Unanswered::NeedsUser
+            });
+            continue;
+        }
         results[i] = match &planned[i] {
             Ok(answer) => entered(system, page, &fields[i], answer, Source::StandardAnswer).await?,
+            Err(Unanswered::NeedsUser) => FieldResult::Left(Unanswered::NeedsUser),
             Err(_) if fields[i].held => FieldResult::Left(Unanswered::Held),
             Err(why) => FieldResult::Left(why.clone()),
         };
@@ -937,7 +955,7 @@ fn model_question(
     control: Option<&generic::ScannedField>,
     retry: Option<&str>,
 ) -> Option<Question> {
-    if !can_try(field, result) {
+    if !can_try(field, result) || field.question.decision(Default::default()).is_some() {
         return None;
     }
     let mut question = field.question.clone();
@@ -969,6 +987,9 @@ fn model_question(
                 .title
                 .push_str(&format!(" [validation: {}]", control.validation));
         }
+    }
+    if question.decision(Default::default()).is_some() {
+        return None;
     }
     if let Some(role) = question.role {
         let label = match role {
@@ -1157,7 +1178,10 @@ fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], es
             let supported = !matches!(kind, Kind::File | Kind::Unsupported(_));
             // An answer the form holds came from the user, so no model replaces it.
             let for_a_model = fields[index].question.role.is_none_or(Role::takes_a_model_answer);
-            let open = planned[index].is_err() && !fields[index].held && for_a_model;
+            let open = fields[index].question.decision(Default::default()).is_none()
+                && planned[index].is_err()
+                && !fields[index].held
+                && for_a_model;
             open && supported && is_written(&fields[index].question, false) == essays
         })
         .collect()

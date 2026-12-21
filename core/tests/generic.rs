@@ -828,3 +828,95 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
     .await;
     assert!(matches!(result, Err(FillError::Changed(why)) if why.contains("changed")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_claims_and_consent_never_reach_submit() {
+    use maverick_core::answers::{Answer, Kind, Question, Unanswered};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem, Sent};
+    use std::sync::atomic::AtomicBool;
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("a protected question was filled")
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|command, _| {
+        assert!(!command.starts_with("Input."), "unexpected input {command}");
+        json!({"result":{"value":{"fields":[]}}})
+    })
+    .await;
+    let mut answers = sample_answers();
+    answers
+        .facts
+        .push("Willing to relocate. Authorized to work with sponsorship.".into());
+    answers.standing.agrees_to_terms = true;
+    for (title, kind) in [
+        (
+            "Do you currently have unrestricted work authorization in the United States?",
+            Kind::YesNo,
+        ),
+        (
+            "Are you able to work in one of our offices?",
+            Kind::Choice {
+                options: vec![
+                    "Yes, and I already live in the location listed on the job.".into(),
+                    "No".into(),
+                ],
+            },
+        ),
+        ("Is your visa valid through June 2027?", Kind::YesNo),
+        ("Will you graduate before June 2027?", Kind::YesNo),
+        ("I agree to binding arbitration", Kind::YesNo),
+        ("I accept the confidentiality agreement", Kind::YesNo),
+        ("I certify I completed this without AI", Kind::YesNo),
+        ("Electronic signature", Kind::Text),
+    ] {
+        let form = Form {
+            job: "Engineer".into(),
+            description: String::new(),
+            fields: vec![Field {
+                path: "q".into(),
+                required: true,
+                held: false,
+                question: Question {
+                    title: title.into(),
+                    kind,
+                    role: None,
+                },
+            }],
+        };
+        for handed_back in [false, true] {
+            let mut existing = form.clone();
+            existing.fields[0].held = true;
+            let mut reviewed = answers.clone();
+            reviewed.handed_back = handed_back;
+            let report = apply::fill_form_with(&page, &reviewed, existing, &NoWrites, |_, _, _| async {
+                panic!("held decision reached the model")
+            })
+            .await
+            .unwrap();
+            assert_eq!(report.held_for_the_user().is_none(), handed_back, "{title}");
+        }
+        let mut report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| async {
+            panic!("protected question reached the model")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            report.outcomes[0].result,
+            FieldResult::Left(Unanswered::NeedsUser),
+            "{title}"
+        );
+        for end in [End::Page, End::Review] {
+            report.end = end;
+            let sent = System::Generic
+                .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
+                .await
+                .unwrap();
+            assert!(
+                matches!(sent,Sent::Unconfirmed(reason) if reason.contains("decision")),
+                "{title}"
+            );
+        }
+    }
+}

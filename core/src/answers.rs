@@ -66,6 +66,9 @@ pub struct Answers {
     /// The answers the user gave once for every form.
     #[serde(default, skip_serializing_if = "Standing::is_default")]
     pub standing: Standing,
+    /// Only for a run started by Let Maverick finish. Never saved or loaded.
+    #[serde(skip)]
+    pub handed_back: bool,
     /// How the user writes, loaded from `voice.json` beside the answers file when present.
     #[serde(skip)]
     pub voice: Voice,
@@ -83,10 +86,17 @@ pub struct LegalName {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Standing {
-    /// True when the user agrees to every form's terms, privacy notice and statement that the
-    /// application is true. False leaves those questions for the user.
-    #[serde(default)]
+    /// Read old files without granting any new permission.
+    #[serde(default, skip_serializing)]
     pub agrees_to_terms: bool,
+    #[serde(default)]
+    pub privacy: bool,
+    #[serde(default)]
+    pub interview_recording: bool,
+    #[serde(default)]
+    pub confidentiality: bool,
+    #[serde(default)]
+    pub arbitration: bool,
     /// How a question about expected pay is answered. With none, it is left for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
@@ -288,6 +298,7 @@ pub enum Answer {
 /// Why a question got no answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unanswered {
+    NeedsUser,
     NoRule,
     /// The model could not ground an answer after recovery.
     Unresolved(String),
@@ -307,6 +318,7 @@ pub enum Unanswered {
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NeedsUser => f.write_str("this question needs your decision"),
             Self::NotRehearsed => f.write_str("the rehearsal skips essay writing"),
             Self::Unresolved(why) => write!(f, "after retrying, {why}"),
             Self::NoRule => f.write_str("no saved answer matched this field"),
@@ -350,6 +362,194 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Decision {
+    Personal,
+    ExactRule,
+    Consent(bool),
+}
+
+impl Question {
+    /// Options can make a stronger assertion than the question itself.
+    pub(crate) fn decision(&self, standing: Standing) -> Option<Decision> {
+        let title = normalized(own_words(&self.title));
+        let mut text = title.clone();
+        if let Kind::Choice { options } | Kind::Choices { options } = &self.kind {
+            text.push(' ');
+            text.push_str(&normalized(&options.join(" ")));
+        }
+        let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        if has(&[
+            "signature",
+            "sign here",
+            "type your name",
+            "i certify",
+            "i confirm that",
+            "i affirm",
+            "i declare",
+            "i have read",
+            "i have not used",
+            "no ai",
+            "artificial intelligence was not",
+            "i hereby certify",
+            "i attest",
+            "i hereby attest",
+            "do you certify",
+            "do you attest",
+            "true and correct",
+            "true and complete",
+            "accurate and complete",
+            "complete and accurate",
+            "without ai",
+            "without the use of ai",
+            "did not use ai",
+            "human only",
+            "human-only",
+            "i am human",
+            "i am a human",
+            "i am not a robot",
+            "my own work",
+            "under penalty of perjury",
+        ]) {
+            return Some(Decision::Personal);
+        }
+        let cutoff = has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
+            && (has(&[
+                "before ",
+                "after ",
+                " by ",
+                "between ",
+                "until ",
+                "through ",
+                "within ",
+                "at least ",
+                "expire",
+                "valid for",
+            ]) || text
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|n| n.len() == 4 && n.starts_with("20")));
+        if cutoff
+            || has(&[
+                "unrestricted",
+                "without restriction",
+                "without any restriction",
+                "permanent work authorization",
+                "indefinitely",
+                "without sponsorship",
+                "without visa sponsorship",
+                "live in ",
+                "living in ",
+                "reside in ",
+                "residing in ",
+                "currently based",
+                "currently located in",
+                "within commuting",
+                "commuting distance",
+                "local to ",
+                "already based",
+                "already located",
+            ])
+        {
+            return Some(Decision::ExactRule);
+        }
+        let categories = [
+            (
+                has(&[
+                    "privacy",
+                    "data processing",
+                    "processing of my personal",
+                    "personal data",
+                    "personal information",
+                    "data policy",
+                ]),
+                standing.privacy,
+            ),
+            (
+                has(&["recording", "recorded", "record my", "record the"]) && has(&["interview"]),
+                standing.interview_recording,
+            ),
+            (
+                has(&[
+                    "confidentiality",
+                    "confidential information",
+                    "non-disclosure",
+                    "nondisclosure",
+                    "non disclosure",
+                ]) || text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "nda"),
+                standing.confidentiality,
+            ),
+            (has(&["arbitrat"]), standing.arbitration),
+        ];
+        if categories.iter().any(|(asked, _)| *asked) {
+            let affirmative = matches!(
+                title.trim_end_matches(['*', ' ', '.']),
+                "agreement to arbitrate"
+                    | "applicant arbitration agreement acknowledgement"
+                    | "candidate confidentiality acknowledgment"
+                    | "interview work product and confidential information acknowledgment"
+                    | "privacy policy"
+                    | "privacy notice"
+                    | "interview recording consent"
+            ) || [
+                "i agree",
+                "i consent",
+                "i accept",
+                "i acknowledge",
+                "do you agree",
+                "do you consent",
+                "do you accept",
+                "do you allow",
+                "allow recording",
+                "agree to",
+                "consent to",
+                "acknowledge the",
+            ]
+            .iter()
+            .any(|phrase| title.starts_with(phrase));
+            let allowed = affirmative
+                && categories.iter().all(|(asked, on)| !asked || *on)
+                && !has(&[
+                    "do not",
+                    "never ",
+                    "not to ",
+                    "and confirm",
+                    "and certify",
+                    "and attest",
+                    "and affirm",
+                    "and declare",
+                    "not be recorded",
+                    "don't",
+                    "decline to",
+                    "opt out",
+                    "opt-out",
+                    "disagree",
+                    "not agree",
+                    "not consent",
+                    "marketing",
+                    "mailing list",
+                    "talent community",
+                    "terms and conditions",
+                    "background check",
+                    "previous employer",
+                    "currently bound",
+                    "subject to",
+                    "have you signed",
+                ]);
+            return Some(Decision::Consent(allowed));
+        }
+        has(&[
+            "i agree",
+            "i acknowledge",
+            "i consent",
+            "do you agree",
+            "do you consent",
+            "terms and conditions",
+            "i accept",
+        ])
+        .then_some(Decision::Personal)
+    }
+}
+
 impl Answers {
     pub fn load(file: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(file).map_err(|error| format!("could not read {}: {error}", file.display()))?;
@@ -382,6 +582,37 @@ impl Answers {
     }
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
+        if let Some(decision) = question.decision(self.standing) {
+            let value = match decision {
+                Decision::ExactRule => {
+                    let title = normalized(own_words(&question.title));
+                    self.rule_answer(&title).ok().flatten().filter(|_| {
+                        self.rules.iter().any(|rule| {
+                            rule.any.iter().any(|phrase| normalized(phrase) == title)
+                                && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
+                        })
+                    })
+                }
+                Decision::Consent(true) => match &question.kind {
+                    Kind::YesNo => Some("yes"),
+                    Kind::Choice { options } | Kind::Choices { options } => options
+                        .iter()
+                        .find(|label| {
+                            matches!(
+                                normalized(label).as_str(),
+                                "yes" | "i agree" | "i consent" | "i accept" | "i acknowledge"
+                            )
+                        })
+                        .map(String::as_str),
+                    _ => None,
+                },
+                _ => None,
+            };
+            return value
+                .and_then(|v| question.kind.answer_from(v).ok())
+                .ok_or(Unanswered::NeedsUser);
+        }
+
         match (&question.kind, question.role) {
             (Kind::File, Some(Role::Resume)) => return Ok(Answer::File(self.resume.clone())),
             (Kind::File, _) => {
@@ -1227,6 +1458,85 @@ mod tests {
         assert_eq!(answers().answer(&other), Err(Unanswered::NoRule));
     }
 
+    #[test]
+    fn broad_rules_cannot_assert_eligibility_or_residence() {
+        let mut a = answers();
+        let title = "Do you currently have unrestricted work authorization in the United States?";
+        let q = Question {
+            title: title.into(),
+            kind: Kind::YesNo,
+            role: None,
+        };
+        a.rules.push(Rule {
+            any: vec!["work authorization".into()],
+            not: vec![],
+            answer: "yes".into(),
+        });
+        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+        a.rules.last_mut().unwrap().any = vec![title.into()];
+        assert_eq!(a.answer(&q), Ok(Answer::YesNo(true)));
+        a.rules.push(Rule {
+            any: vec!["relocate".into()],
+            not: vec![],
+            answer: "yes".into(),
+        });
+        for title in [
+            "Are you willing to relocate?",
+            "Will you now or in the future require visa sponsorship?",
+        ] {
+            assert_eq!(
+                a.answer(&Question {
+                    title: title.into(),
+                    ..q.clone()
+                }),
+                Ok(Answer::YesNo(true))
+            );
+        }
+    }
+
+    #[test]
+    fn consent_is_separate_and_never_covers_personal_statements() {
+        let mut a = answers();
+        a.standing.agrees_to_terms = true;
+        let q = |title: &str| Question {
+            title: title.into(),
+            kind: Kind::YesNo,
+            role: None,
+        };
+        let categories = [
+            "I accept the privacy policy",
+            "I consent to interview recording",
+            "I agree to the NDA",
+            "I agree to arbitration",
+        ];
+        for (i, title) in categories.iter().enumerate() {
+            assert_eq!(a.answer(&q(title)), Err(Unanswered::NeedsUser));
+            match i {
+                0 => a.standing.privacy = true,
+                1 => a.standing.interview_recording = true,
+                2 => a.standing.confidentiality = true,
+                _ => a.standing.arbitration = true,
+            }
+            assert_eq!(a.answer(&q(title)), Ok(Answer::YesNo(true)));
+        }
+        for title in [
+            "Agreement to Arbitrate",
+            "Candidate Confidentiality Acknowledgment",
+            "Applicant Arbitration Agreement Acknowledgement",
+        ] {
+            assert_eq!(a.answer(&q(title)), Ok(Answer::YesNo(true)));
+        }
+        for title in [
+            "I certify that I accept the privacy policy",
+            "Electronic signature",
+            "I attest this is my own work",
+            "Are you bound by an NDA?",
+            "I do not consent to interview recording",
+        ] {
+            assert_eq!(a.answer(&q(title)), Err(Unanswered::NeedsUser), "{title}");
+        }
+    }
+
     fn answers() -> Answers {
         serde_json::from_str(
             r#"{
@@ -1476,7 +1786,7 @@ mod tests {
         // The `not` phrase keeps the sponsorship rule away from this one.
         assert_eq!(
             ask("Can you work in the US without sponsorship?", Kind::YesNo),
-            Err(Unanswered::NoRule)
+            Err(Unanswered::NeedsUser)
         );
     }
 
@@ -1505,7 +1815,7 @@ mod tests {
         );
         assert_eq!(
             ask("Signature", Kind::Unsupported("Signature".into())),
-            Err(Unanswered::Unsupported("Signature".into()))
+            Err(Unanswered::NeedsUser)
         );
     }
 
