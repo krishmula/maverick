@@ -39,13 +39,7 @@ pub async fn link(
     .await
 }
 
-/// What `read` finds in the newest mail that arrived after `since` and holds it.
-async fn newest(
-    email: &str,
-    query: &str,
-    since: Timestamp,
-    read: impl Fn(&Value) -> Option<String>,
-) -> Result<Option<String>, String> {
+async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>, String> {
     let file = google::accounts_path().ok_or("this system has no application data directory")?;
     let connected = google::accounts(&file)?
         .iter()
@@ -54,7 +48,139 @@ async fn newest(
         return Ok(None);
     }
     let client = Client::stored().await?.ok_or("Google is not set up")?;
-    let token = google::access_token(&client, email).await?;
+    google::access_token(&client, email).await.map(Some)
+}
+
+/// Application codes must be unique across the entire fresh result set.
+/// Never reuse the newest sign-in code or guess between simultaneous applications.
+pub(crate) async fn application_code(
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    since: Timestamp,
+) -> Result<Option<String>, String> {
+    let Some(token) = read_token(email).await? else {
+        return Ok(None);
+    };
+    let query = crate::http::form_encoded(&format!("from:greenhouse.io after:{} code", since.as_second()));
+    let search = format!("{MESSAGES}?maxResults=10&q={query}");
+    loop {
+        let found = google::call(&token, "GET", &search, None).await?;
+        if found.get("nextPageToken").is_some() {
+            return Ok(None);
+        }
+        let mut messages = Vec::new();
+        for id in found["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str())
+        {
+            messages.push(google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?);
+        }
+        if let Some(result) = application_match(&messages, email, board, job, title, since) {
+            return Ok(result);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// No match yet keeps polling. An ambiguous match stops immediately.
+fn application_match(
+    messages: &[Value],
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    since: Timestamp,
+) -> Option<Option<String>> {
+    let mut matches = messages
+        .iter()
+        .filter_map(|m| after(m, since, |m| application_message(m, email, board, job, title)));
+    let first = matches.next()?;
+    Some(first.filter(|_| matches.next().is_none()))
+}
+
+// A relevant message without one clear code also makes the result ambiguous.
+fn application_message(message: &Value, email: &str, board: &str, job: &str, title: &str) -> Option<Option<String>> {
+    let headers = message["payload"]["headers"].as_array()?;
+    let header = |key: &str| {
+        let mut values = headers
+            .iter()
+            .filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(key)));
+        let value = values.next()?["value"].as_str()?.trim().to_lowercase();
+        values.next().is_none().then_some(value)
+    };
+    let mailbox = |value: String| {
+        let address = value
+            .strip_suffix('>')
+            .and_then(|s| s.rsplit_once('<'))
+            .map_or(value.as_str(), |(_, a)| a);
+        address.to_owned()
+    };
+    let sender = mailbox(header("From")?);
+    if !matches!(
+        sender.split_once('@')?.1,
+        "greenhouse.io" | "us.greenhouse.io" | "eu.greenhouse.io"
+    ) || !mailbox(header("To")?).eq_ignore_ascii_case(email)
+    {
+        return None;
+    }
+    let subject = header("Subject")?;
+    let content = crate::apply::plain_text(&body(&message["payload"]));
+    let text = format!(
+        "{subject} {}",
+        if content.trim().is_empty() {
+            message["snippet"].as_str()?
+        } else {
+            &content
+        }
+    )
+    .to_lowercase();
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let normalized = format!(" {} ", words(&text));
+    let mentions = |s: &str| normalized.contains(&format!(" {} ", words(&s.to_lowercase())));
+    if !mentions(board)
+        || !(mentions(job) || (title.len() >= 5 && mentions(&format!("for {title} at {board}"))))
+        || !mentions("application")
+        || !(mentions("verification code") || mentions("security code"))
+        || ["sign in", "login", "password", "log in"].iter().any(|s| mentions(s))
+    {
+        return None;
+    }
+    if text.split("/jobs/").skip(1).any(|suffix| {
+        let linked = suffix.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+        !linked.is_empty() && linked != job
+    }) {
+        return Some(None);
+    }
+    let mut codes = normalized
+        .split_whitespace()
+        .filter(|w| w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit()) && *w != job);
+    let first = codes.next();
+    Some(
+        first
+            .filter(|first| codes.all(|other| other == *first))
+            .map(str::to_owned),
+    )
+}
+
+/// What `read` finds in the newest mail that arrived after `since` and holds it.
+async fn newest(
+    email: &str,
+    query: &str,
+    since: Timestamp,
+    read: impl Fn(&Value) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(token) = read_token(email).await? else {
+        return Ok(None);
+    };
     let search = format!(
         "{MESSAGES}?maxResults=5&q={}",
         crate::http::form_encoded(&format!("{query} newer_than:1h"))
@@ -242,7 +368,7 @@ fn wrap_base64(encoded: &str) -> String {
 }
 
 /// What `read` finds in a message that arrived at or after `since`.
-fn after(message: &Value, since: Timestamp, read: impl Fn(&Value) -> Option<String>) -> Option<String> {
+fn after<T>(message: &Value, since: Timestamp, read: impl Fn(&Value) -> Option<T>) -> Option<T> {
     let arrived: i64 = message["internalDate"].as_str()?.parse().ok()?;
     (arrived >= since.as_millisecond()).then(|| read(message)).flatten()
 }
@@ -290,6 +416,53 @@ fn code_in(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn application_verification_is_bound_to_time_employer_job_and_recipient() {
+        let since = Timestamp::from_second(100).unwrap();
+        let message = json!({"internalDate":"100001","payload":{"headers":[
+            {"name":"From","value":"Hiring <no-reply@greenhouse.io>"},
+            {"name":"To","value":"ada@example.org"},
+            {"name":"Subject","value":"Application verification code"}
+        ]},"snippet":"For Software Engineer at ExampleCo 123456"});
+        let read = |m: &Value| {
+            after(m, since, |m| {
+                application_message(m, "ada@example.org", "exampleco", "7777777", "Software Engineer")
+            })
+        };
+        assert_eq!(read(&message), Some(Some("123456".into())));
+        let mut stale = message.clone();
+        stale["internalDate"] = json!("99999");
+        assert_eq!(read(&stale), None);
+        let select = |messages: &[Value]| {
+            application_match(
+                messages,
+                "ada@example.org",
+                "exampleco",
+                "7777777",
+                "Software Engineer",
+                since,
+            )
+        };
+        assert_eq!(select(&[stale, message.clone()]), Some(Some("123456".into())));
+        assert_eq!(select(&[message.clone(), message.clone()]), Some(None));
+        for bad in [
+            "For Software Engineer at ExampleCo /jobs/4444444 123456",
+            "For Software Engineer at WrongCo 123456",
+            "For Software Engineer II at ExampleCo 123456",
+            "ExampleCo Product Designer 123456",
+            "For Software Engineer at ExampleCo 123456 654321",
+        ] {
+            let mut m = message.clone();
+            m["snippet"] = json!(bad);
+            assert_eq!(read(&m).flatten(), None);
+        }
+        for (index, value) in [(0, "fake@notgreenhouse.io"), (1, "other@example.org")] {
+            let mut m = message.clone();
+            m["payload"]["headers"][index]["value"] = json!(value);
+            assert_eq!(read(&m), None);
+        }
+    }
 
     #[test]
     fn links_are_read_from_text_and_from_html() {

@@ -198,6 +198,90 @@ fn posting(address: &str) -> Option<Posting<'_>> {
     })
 }
 
+/// Only the original hosted board may receive an application code. Avoid
+/// keyboard focus races by checking the document and setting the field together.
+pub(crate) async fn verify_application(
+    page: &Page,
+    before: &crate::generic::Snapshot,
+    email: &str,
+    since: jiff::Timestamp,
+    approved: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let Some(Posting {
+        on: Board::Hosted { board, .. },
+        id,
+        on_form: true,
+    }) = posting(&before.url)
+    else {
+        return false;
+    };
+    if email.is_empty() || before.document_id.is_empty() {
+        return false;
+    }
+    let target = format!(
+        r#"(() => {{
+        if (location.href !== {} || String(performance.timeOrigin) !== {}) return null;
+        const shown = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+        const inputs=[...document.querySelectorAll('input:not([disabled]):not([readonly])')].filter(el =>
+          shown(el) && ['text','tel','number'].includes(el.type) &&
+          (el.autocomplete==='one-time-code' || /(?:security|verification)[ _-]*code/i.test(
+          [el.id, el.name, el.placeholder, el.getAttribute('aria-label'), ...[...el.labels].map(l=>l.innerText)].join(' '))));
+        if(inputs.length!==1 || !/(security|verification) code/i.test(document.body.innerText)) return null;
+        return inputs[0];
+    }})()"#,
+        quoted(&before.url),
+        quoted(&before.document_id)
+    );
+    let allowed = || approved.load(std::sync::atomic::Ordering::SeqCst);
+    if !allowed() || page.evaluate(&format!("({target})?.value === ''")).await.ok() != Some(Value::Bool(true)) {
+        return false;
+    }
+    let Ok(Ok(Some(code))) = tokio::time::timeout(
+        Duration::from_secs(40),
+        crate::mail::application_code(email, board, id, &before.heading, since),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !allowed() {
+        return false;
+    }
+    let enter = format!(
+        r#"(() => {{
+        const input={target};
+        if(!input || input.value) return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,{code});
+        input.dispatchEvent(new Event('input',{{bubbles:true}}));
+        input.dispatchEvent(new Event('change',{{bubbles:true}}));
+        return true;
+    }})()"#,
+        code = quoted(&code)
+    );
+    if page.evaluate(&enter).await.ok() != Some(Value::Bool(true)) {
+        return false;
+    }
+    // Some forms verify on entry. Never press the application Submit button again.
+    let verify = Locator::script(
+        "Verify code",
+        format!(
+            r#"(() => {{
+        const input={target};
+        if(!input || !input.value) return null;
+        const scope=input.closest('[role="dialog"],dialog,form');
+        if(!scope) return null;
+        const buttons=[...scope.querySelectorAll('button')].filter(b=>!b.disabled && b.getClientRects().length &&
+            /^verify( code| email)?$/i.test(b.innerText.trim()) && b.type!=='submit');
+        return buttons.length===1 ? buttons[0] : null;
+    }})()"#
+        ),
+    );
+    if page.evaluate(&format!("!!({})", verify.as_script())).await.ok() == Some(Value::Bool(true)) {
+        let _ = page.click_if(&verify, allowed).await;
+    }
+    true
+}
+
 /// True for the address Greenhouse sends the browser to when a posting is no longer listed:
 /// the board's front page, marked as an error.
 fn says_closed(address: &str) -> bool {
@@ -659,13 +743,11 @@ fn option(name: impl Into<String>, path: &str, wanted: &str) -> Locator {
     Locator::script(name, among(&list(path), ".select__option", wanted))
 }
 
+const SELECTED: &str = ".select__single-value, .select__multi-value__label, .select__multi-value, [class*='-singleValue'], [class*='-multiValue']";
+
 /// The option a list field shows as chosen, if it passes `wanted`. A list that takes many shows each one.
 fn chosen(path: &str, wanted: &str) -> String {
-    among(
-        &list(path),
-        ".select__single-value, .select__multi-value__label",
-        wanted,
-    )
+    among(&list(path), SELECTED, wanted)
 }
 
 /// The first element under `root` that matches `selector` and whose text passes `wanted`.
@@ -681,9 +763,10 @@ fn among(root: &str, selector: &str, wanted: &str) -> String {
 async fn shown_choices(page: &Page, path: &str) -> Result<String, Problem> {
     let shown = page
         .evaluate(&format!(
-            "[...({})?.querySelectorAll('.select__single-value, .select__multi-value__label') ?? []]\
+            "[...({})?.querySelectorAll({}) ?? []]\
              .map((element) => element.textContent.trim()).join(', ')",
-            list(path)
+            list(path),
+            quoted(SELECTED)
         ))
         .await?;
     Ok(shown.as_str().unwrap_or_default().to_owned())

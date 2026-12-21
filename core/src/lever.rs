@@ -30,6 +30,30 @@ pub fn posting_address(address: &str) -> Option<String> {
     posting(address).map(|posting| format!("https://{}/{}/{}", posting.host, posting.company, posting.id))
 }
 
+/// A custom receipt is evidence only for the employer that owns the redirect.
+pub(crate) fn zoox_receipt(from: &str, to: &str, heading: &str) -> bool {
+    if !posting(from).is_some_and(|p| p.on_form && p.company == "zoox")
+        || !heading
+            .trim()
+            .trim_end_matches(['!', '.'])
+            .eq_ignore_ascii_case("Application Received")
+    {
+        return false;
+    }
+    let Some(id) = to.strip_prefix("https://zoox.com/confirmation?LeverAppId=") else {
+        return false;
+    };
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        && id.bytes().any(|c| c != b'0' && c != b'-')
+}
+
 /// True for an address this module can fill.
 pub fn is_posting(address: &str) -> bool {
     posting(address).is_some()
@@ -701,6 +725,22 @@ async fn tick_option(page: &Page, name: &str, wanted: &str) -> Result<(), Proble
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_needs_the_origin_the_id_and_the_receipt() {
+        let from = "https://jobs.lever.co/zoox/8a3408a8-6909-4b66-92c1-98a5c80ba0a9/apply";
+        let to = "https://zoox.com/confirmation?LeverAppId=ad581592-270f-42b2-84f6-6842945e06ab";
+        let title = "Application Received!";
+        assert!(zoox_receipt(from, to, title));
+        assert!(!zoox_receipt(from, to, "Thank you"));
+        assert!(!zoox_receipt(&from.replace("zoox", "other"), to, title));
+        assert!(!zoox_receipt(from, &to.replace("zoox.com", "other.com"), title));
+        assert!(!zoox_receipt(
+            from,
+            "https://zoox.com/confirmation?LeverAppId=123",
+            title
+        ));
+    }
 
     #[test]
     fn a_place_offered_with_a_state_code_is_the_place_with_the_state_written_out() {

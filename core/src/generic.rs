@@ -2010,7 +2010,7 @@ async fn enter_checkbox_group(page: &Page, meta: &ScannedField, choices: &[Strin
     Ok(picked.join(", "))
 }
 
-async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<String, Problem> {
+pub async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<String, Problem> {
     click_or_js(page, locator).await?;
     // If the combobox itself (or an inner input) accepts text, type to filter long lists.
     let input = Locator::script(
@@ -2040,6 +2040,16 @@ async fn enter_combobox(page: &Page, locator: &Locator, wanted: &str) -> Result<
             // Typing an answer whose wording differs from the list (e.g. "Man" vs "Male")
             // can filter all options out. Clear the filter and inspect the full list once.
             let _ = page.fill(&input, "").await;
+            if page
+                .evaluate(&format!(
+                    "({})?.getAttribute('aria-expanded') === 'false'",
+                    input.as_script()
+                ))
+                .await?
+                == true
+            {
+                page.press(Key::ArrowDown).await?;
+            }
             pick_from_list(page, locator, wanted, LIST_WAIT).await?
         }
         other => other,
@@ -2155,6 +2165,34 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
         ) || opens_with(text, "straight")
             || opens_with(text, "heterosexual")
     };
+    // A negative protected-veteran answer does not imply no military service.
+    // Never let ambiguous matches fall through to a partial text match.
+    let no_service = matches!(
+        wanted.as_str(),
+        "no military service" | "i am not a veteran" | "no, i am not a veteran"
+    );
+    let not_protected = matches!(
+        wanted.as_str(),
+        "i am not a protected veteran" | "not a protected veteran" | "no, i am not a protected veteran"
+    );
+    if no_service || not_protected {
+        if options.iter().any(|option| option == &wanted) {
+            return find_unique(&|option| option == wanted);
+        }
+        return find_unique(&|option| {
+            matches!(
+                option.trim_end_matches('.'),
+                "i am not a protected veteran"
+                    | "i am not a protected veteran as defined above"
+                    | "i am not a protected veteran as listed above"
+                    | "not a protected veteran"
+                    | "no, i am not a protected veteran"
+                    | "no"
+                    | "i do not identify as a protected veteran"
+                    | "i am not a protected veteran as defined by vevraa"
+            ) || (no_service && matches!(option, "no military service" | "i am not a veteran"))
+        });
+    }
     find(&|option| option == wanted)
         .or_else(|| {
             US.contains(&wanted.as_str())
@@ -2168,12 +2206,6 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
             _ => None,
         })
         .or_else(|| is_straight(&wanted).then(|| find(&|option| is_straight(option)))?)
-        .or_else(|| {
-            (wanted.contains("not a") && wanted.contains("veteran")).then(|| {
-                find(&|option| option.contains("not a") && option.contains("veteran"))
-                    .or_else(|| find(&|option| option == "no" || opens_with(option, "no i am not")))
-            })?
-        })
         .or_else(|| {
             (wanted.contains("do not have a disability") || wanted.contains("no disability")).then(|| {
                 find(&|option| option.contains("do not have a disability"))
@@ -2235,8 +2267,16 @@ fn offered_options_script(control: &Locator) -> String {
 fn shows_script(control: &Locator, label: &str) -> String {
     format!(
         r##"(() => {{
-            const control = {control};
+            let control = {control};
             if (!control) return false;
+            // React can replace the input when the selected chip is rendered.
+            if (!control.isConnected) {{
+                if (!control.id || control.ownerDocument !== document) return false;
+                const replacements = document.querySelectorAll("#" + CSS.escape(control.id));
+                if (replacements.length !== 1 || replacements[0].tagName !== control.tagName ||
+                    replacements[0].getAttribute("name") !== control.getAttribute("name")) return false;
+                control = replacements[0];
+            }}
             const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
             const label = norm({label});
             const input = control.matches("input") ? control : control.querySelector("input");
@@ -2247,13 +2287,15 @@ fn shows_script(control: &Locator, label: &str) -> String {
                     return !!picked.querySelector(".iti__us") && norm(picked.textContent) === "+1";
                 }}
             }}
+            const selectBox = control.closest(".select__control, .select__container, .select__value-container");
+            if (selectBox) {{
+                // The input is only a filter. Require a selected value outside the menu.
+                const chips = [...selectBox.querySelectorAll('.select__single-value, .select__multi-value, .select__multi-value__label, [class*="-singleValue"], [class*="-multiValue"], [aria-label^="Remove "]')];
+                return chips.some(chip => chip.getClientRects().length && !chip.closest('[role="listbox"],[role="option"]') &&
+                    (norm(chip.textContent) === label || norm(chip.getAttribute("aria-label")) === "remove " + label));
+            }}
             const value = norm(input?.value);
             if (value && (value.includes(label) || (value.length > 3 && label.startsWith(value)))) return true;
-            const selectBox = control.closest(".select__control, .select__value-container");
-            if (selectBox) {{
-                const chips = [...selectBox.querySelectorAll(".select__single-value, .select__multi-value, .select__multi-value__label")];
-                if (chips.some((chip) => norm(chip.textContent).includes(label))) return true;
-            }}
             const questions = 'input:not([type="hidden"]):not([aria-hidden="true"]):not([tabindex="-1"]), select, textarea';
             let box = control;
             for (let depth = 0; depth < 5 && box; depth += 1, box = box.parentElement) {{
@@ -3311,6 +3353,25 @@ mod tests {
         assert_eq!(
             pick("United States of America", &["United", "United States"]).as_deref(),
             Some("United States")
+        );
+        assert_eq!(
+            pick(
+                "I am not a protected veteran",
+                &["I am a protected veteran", "I do not identify as a protected veteran"]
+            )
+            .as_deref(),
+            Some("I do not identify as a protected veteran")
+        );
+        assert_eq!(
+            pick(
+                "I am not a protected veteran",
+                &["No military service", "I am a veteran"]
+            ),
+            None
+        );
+        assert_eq!(
+            pick("No military service", &["No", "I am not a protected veteran"]),
+            None
         );
         assert_eq!(pick("Male", &["Female", "Male"]).as_deref(), Some("Male"));
         assert_eq!(pick("Man", &["Woman", "Male"]).as_deref(), Some("Male"));

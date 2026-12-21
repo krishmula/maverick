@@ -251,7 +251,7 @@ impl System {
 
     /// Check the queue's live approval again after waiting for the button.
     pub async fn submit_if_approved(self, page: &Page, may_submit: &AtomicBool) -> Result<Sent, FillError> {
-        self.submit_once(page, may_submit, &mut false).await
+        self.submit_once(page, may_submit, &mut false, None).await
     }
 
     /// Only an explicit rejection can lead to a second press. The same form must still
@@ -287,7 +287,9 @@ impl System {
             before = generic::scan_page(page).await?;
         }
         let mut rejected = false;
-        let sent = self.submit_once(page, may_submit, &mut rejected).await?;
+        let sent = self
+            .submit_once(page, may_submit, &mut rejected, Some((&before, &answers.email)))
+            .await?;
         if rejected
             && may_submit.load(Ordering::SeqCst)
             && generic::repair(page, answers, &before, report).await?
@@ -300,7 +302,13 @@ impl System {
         Ok(sent)
     }
 
-    async fn submit_once(self, page: &Page, may_submit: &AtomicBool, rejected: &mut bool) -> Result<Sent, FillError> {
+    async fn submit_once(
+        self,
+        page: &Page,
+        may_submit: &AtomicBool,
+        rejected: &mut bool,
+        context: Option<(&generic::Snapshot, &str)>,
+    ) -> Result<Sent, FillError> {
         if self == Self::Icims {
             return icims::submit(page, may_submit, rejected).await;
         }
@@ -342,6 +350,8 @@ impl System {
             const button = {};
             const form = button?.form;
             window.__maverickBlocked = false;
+            window.__maverickPressStart = performance.now();
+            window.__maverickInvalidBefore = new Set(document.querySelectorAll('[aria-invalid="true"]'));
             const visibleErrors = () => [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
                 .filter((el) => {{
                     const rect = el.getBoundingClientRect();
@@ -367,6 +377,12 @@ impl System {
             button.as_script()
         ))
         .await?;
+        let lever_origin = if self == Self::Lever {
+            page.evaluate("location.href").await?
+        } else {
+            serde_json::Value::Null
+        };
+        let since = jiff::Timestamp::now();
         if !page
             .click_if(&button, || may_submit.load(Ordering::SeqCst))
             .await
@@ -390,6 +406,11 @@ impl System {
                     return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
                 }});
                 if (asked) return "challenge";
+                if ({lever} && location.hostname==="zoox.com") {{
+                    const h=document.querySelector("h1");
+                    if(h?.getClientRects().length && getComputedStyle(h).visibility==="visible")
+                        return {{url:location.href,heading:h.innerText}};
+                }}
                 if (window.__maverickBlocked) return "refused: The browser rejected a field.";
                 const refused = {eightfold} ? {refused} : [];
                 if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
@@ -402,33 +423,68 @@ impl System {
                     .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
                     .filter((t) => t && t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
                 if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
+                if ({ashby} && window.__maverickInvalidBefore) {{
+                    const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(el =>
+                        !window.__maverickInvalidBefore.has(el) && el.getClientRects().length &&
+                        getComputedStyle(el).visibility==="visible");
+                    if (invalid.length) return "invalid";
+                }}
                 return "waiting";
             }})()"#,
+            lever = self == Self::Lever,
+            ashby = self == Self::Ashby,
             confirmation = self.confirmation(),
             eightfold = self == Self::Eightfold,
             refused = eightfold::REFUSED,
         );
         let name = self.name();
         let deadline = Instant::now() + CONFIRM_WAIT;
-        let mut last = String::from("waiting");
+
+        let mut entered_code = false;
         while Instant::now() < deadline {
             tokio::time::sleep(CONFIRM_GAP).await;
-            match page.evaluate(&look).await {
-                Ok(state) => last = state.as_str().unwrap_or("waiting").to_owned(),
+            let state = match page.evaluate(&look).await {
+                Ok(state) => state,
                 Err(error) if error.ends_the_work() => return Err(during("waiting for the confirmation")(error)),
                 // The page is between two documents right after a submission.
                 Err(_) => continue,
+            };
+            if let (Some(from), Some(url), Some(heading)) =
+                (lever_origin.as_str(), state["url"].as_str(), state["heading"].as_str())
+                && lever::zoox_receipt(from, url, heading)
+            {
+                return Ok(Sent::Confirmed);
             }
+            let last = state.as_str().unwrap_or("waiting");
             if let Some(errors) = last.strip_prefix("refused: ") {
-                *rejected = true;
+                *rejected = !entered_code;
                 return Ok(Sent::Unconfirmed(format!(
                     "Maverick pressed Submit, and {name} did not take the form: {errors} Fix it in the tab, then \
                      submit it yourself."
                 )));
             }
-            match last.as_str() {
+            match last {
+                "invalid" => {
+                    return Ok(Sent::Unconfirmed(
+                        "Ashby marked a field invalid after Submit. Check the form and your email before trying again."
+                            .into(),
+                    ));
+                }
                 "confirmed" => return Ok(Sent::Confirmed),
+                "challenge" => {
+                    return Ok(Sent::Unconfirmed(format!(
+                        "Maverick pressed Submit, and {name} shows a check that you are human. Solve it in the tab."
+                    )));
+                }
+                "code" if entered_code => continue,
                 "code" => {
+                    if self == Self::Greenhouse
+                        && let Some((before, email)) = context
+                        && greenhouse::verify_application(page, before, email, since, may_submit).await
+                    {
+                        entered_code = true;
+                        continue;
+                    }
                     return Ok(Sent::Unconfirmed(format!(
                         "Maverick pressed Submit, and {name} asks for a code it sent to your email. Enter it in the tab."
                     )));
@@ -442,16 +498,27 @@ impl System {
             .ok()
             .and_then(|text| text.as_str().map(str::to_owned))
             .unwrap_or_default();
-        Ok(Sent::Unconfirmed(match last.as_str() {
-            "challenge" => {
-                format!("Maverick pressed Submit, and {name} shows a check that you are human. Solve it in the tab.")
-            }
-            _ => format!(
-                "Maverick pressed Submit, and {name} did not confirm within {} seconds. The page says {headline:?}. \
-                 Look at the tab before you do anything else: the application may have gone through.",
-                CONFIRM_WAIT.as_secs()
-            ),
-        }))
+        // Only diagnostic information. An HTTP error or an unchanged form
+        // cannot establish that the employer did not receive an application.
+        let details = if self == Self::Ashby {
+            page.evaluate(r#"(() => {
+                const start=window.__maverickPressStart;
+                if(start===undefined) return "The document changed.";
+                const status=performance.getEntriesByType("resource").filter(e=>e.startTime>=start &&
+                    ["fetch","xmlhttprequest"].includes(e.initiatorType) && new URL(e.name).hostname.endsWith(".ashbyhq.com"))
+                    .map(e=>e.responseStatus || "unknown").slice(-5);
+                const button=[...document.querySelectorAll("button")].find(b=>/^submit( application)?$/i.test(b.innerText.trim()));
+                return "Ashby request statuses: "+(status.join(", ") || "none observed")+
+                    ". Submit button: "+(!button?"absent":button.disabled?"disabled":"enabled")+". ";
+            })()"#).await.ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok(Sent::Unconfirmed(format!(
+            "Maverick pressed Submit, and {name} did not confirm within {} seconds. The page says {headline:?}. \
+                 {details}Check the tab and your email before trying again. The application may have gone through.",
+            CONFIRM_WAIT.as_secs()
+        )))
     }
 
     /// Fills a configured system directly, without delegating back to `generic`.

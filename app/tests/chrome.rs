@@ -2398,6 +2398,11 @@ const SUBMIT_FORM: &str = r#"<!doctype html><title>Apply</title>
     button.addEventListener("click", () => {
       window.presses += 1;
       setTimeout(() => {
+        if (location.search === "?invalid") {
+          document.getElementById("name").setAttribute("aria-invalid","true");
+          document.body.insertAdjacentHTML("beforeend",'<div role="alert"></div>');
+          return;
+        }
         document.getElementById("form").outerHTML = location.search === "?code"
           ? '<p>Enter the security code we sent to your email.</p>'
           : '<div class="ashby-application-form-success-container">Thanks for applying.</div>';
@@ -2425,6 +2430,10 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     page.navigate(&form).await.unwrap();
     assert!(System::Ashby.shows_submit(&page).await.unwrap());
     assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+
+    page.navigate(&format!("{form}?invalid")).await.unwrap();
+    assert!(matches!(System::Ashby.submit(&page).await.unwrap(),Sent::Unconfirmed(why) if why.contains("invalid")));
+    assert_eq!(presses(&page).await, 1);
 
     // A code sent by email is the user's to enter, and Maverick does not press again.
     page.navigate(&format!("{form}?code")).await.unwrap();
@@ -3023,4 +3032,57 @@ async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
             .unwrap(),
         json!(["", "", true, false, 0])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn veteran_selection_survives_a_replaced_input_but_filter_text_is_not_a_selection() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(
+        r#"<title>Apply</title><form><label for="vet">Military service</label>
+    <div class="select__control"><input id="vet" role="combobox" aria-controls="choices" required>
+    <div id="choices" role="listbox" hidden><div role="option">No military service</div></div></div>
+    <button type="button">Submit application</button></form>
+    <script>
+    const input=document.getElementById('vet'), menu=document.getElementById('choices');
+    if(location.search==='?protected')menu.firstElementChild.textContent="I do not identify as a protected veteran";
+    input.onclick=()=>menu.hidden=false;
+    input.onkeydown=e=>{if(e.key==='Escape')menu.hidden=true};
+    menu.onclick=()=>{
+        menu.hidden=true;
+        if(location.search==='?filter')return;
+        input.outerHTML='<span class="select__multi-value">'+menu.firstElementChild.textContent+'</span><input id="vet" role="combobox">';
+    };
+    </script>"#,
+    )
+    .await;
+    for query in ["", "?filter", "?protected"] {
+        page.navigate(&format!("{url}{query}")).await.unwrap();
+        page.evaluate("window.originalVet = document.getElementById('vet'); true")
+            .await
+            .unwrap();
+        let original = Locator::script("Military service", "window.originalVet");
+        let wanted = if query == "?protected" {
+            "I am not a protected veteran"
+        } else {
+            "No military service"
+        };
+        let result = generic::enter_combobox(&page, &original, wanted).await;
+        if query == "?protected" {
+            assert!(matches!(result,Ok(label) if label=="I do not identify as a protected veteran"));
+        } else if query.is_empty() {
+            assert!(matches!(result,Ok(label) if label=="No military service"));
+        } else {
+            assert!(matches!(result,Err(maverick_core::apply::Problem::Shows(why)) if why.contains("no sign")));
+        }
+    }
 }
