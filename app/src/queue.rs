@@ -7,9 +7,6 @@ use maverick_core::jobs::{ActivityKind, Failure};
 /// How many forms fill at once unless the user picks another number.
 pub const DEFAULT_PARALLEL: usize = 3;
 pub const MOST_PARALLEL: usize = 8;
-/// The most tabs the queue keeps open at once, filling or waiting on the user. Past it, no
-/// new form opens until the user submits or closes one, so a long queue cannot swamp Chrome.
-pub const MOST_OPEN_TABS: usize = 8;
 
 /// Where one queued application is.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,14 +125,21 @@ impl Run {
 pub struct Queue {
     runs: Vec<Run>,
     parallel: usize,
+    /// The most tabs open at once, as `Limits::open_tabs` says.
+    open_tabs: usize,
 }
 
 impl Queue {
-    pub fn new(parallel: usize) -> Self {
+    pub fn new(parallel: usize, open_tabs: usize) -> Self {
         Self {
             runs: Vec::new(),
             parallel: parallel.clamp(1, MOST_PARALLEL),
+            open_tabs,
         }
+    }
+
+    pub fn set_open_tabs(&mut self, open_tabs: usize) {
+        self.open_tabs = open_tabs;
     }
 
     pub fn parallel(&self) -> usize {
@@ -188,7 +192,7 @@ impl Queue {
         let open = self.running() + self.waiting_on_you();
         self.parallel
             .saturating_sub(self.running())
-            .min(MOST_OPEN_TABS.saturating_sub(open))
+            .min(self.open_tabs.saturating_sub(open))
     }
 
     /// How many more postings could start right away, past those already in line.
@@ -197,7 +201,7 @@ impl Queue {
         self.free().saturating_sub(in_line)
     }
 
-    /// Moves waiting runs to `Opening` while slots are free and fewer than `MOST_OPEN_TABS`
+    /// Moves waiting runs to `Opening` while slots are free and fewer than `open_tabs`
     /// tabs are open, and returns their addresses.
     pub fn start_next(&mut self) -> Vec<String> {
         let mut free = self.free();
@@ -253,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_company_page_that_led_to_greenhouse_is_submitted_as_greenhouse() {
-        let mut queue = Queue::new(1);
+        let mut queue = Queue::new(1, 8);
         let address = "https://careers.example.com/jobs/42";
         queue.add("Engineer at Example Co".into(), address.into());
         assert_eq!(queue.get(address).unwrap().system(), Some(System::Generic));
@@ -278,7 +282,7 @@ mod tests {
 
     #[test]
     fn the_queue_starts_no_more_runs_than_the_parallel_limit() {
-        let mut queue = Queue::new(2);
+        let mut queue = Queue::new(2, 8);
         for id in ["a", "b", "c", "d"] {
             queue.add(format!("Job {id}"), id.into());
         }
@@ -308,21 +312,27 @@ mod tests {
 
     #[test]
     fn no_new_form_opens_while_too_many_tabs_wait_on_the_user() {
-        let mut queue = Queue::new(3);
-        for id in 0..MOST_OPEN_TABS + 2 {
+        let most = 8;
+        let mut queue = Queue::new(3, most);
+        for id in 0..most + 2 {
             queue.add(format!("Job {id}"), id.to_string());
         }
-        for _ in 0..MOST_OPEN_TABS {
+        for _ in 0..most {
             for address in queue.start_next() {
                 queue.get_mut(&address).unwrap().step = Step::Ready;
             }
         }
-        assert_eq!(queue.waiting_on_you(), MOST_OPEN_TABS);
+        assert_eq!(queue.waiting_on_you(), most);
         assert!(queue.start_next().is_empty());
         assert_eq!(queue.room(), 0);
 
         queue.get_mut("0").unwrap().step = Step::Applied;
-        assert_eq!(queue.start_next(), [MOST_OPEN_TABS.to_string()]);
+        assert_eq!(queue.start_next(), [most.to_string()]);
+        assert!(queue.start_next().is_empty());
+
+        // The user makes room for one more tab.
+        queue.set_open_tabs(most + 1);
+        assert_eq!(queue.start_next(), [(most + 1).to_string()]);
     }
 
     #[test]

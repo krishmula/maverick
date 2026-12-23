@@ -11,6 +11,7 @@ use maverick_core::answers::Answers;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
 use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
+use maverick_core::limits::Limits;
 use maverick_core::page::Page;
 use maverick_core::platform::{address_of, application_key};
 use maverick_core::store::Store;
@@ -112,7 +113,8 @@ impl Browser {
                 }
             }
         });
-        let queue = Queue::new(saved_parallel(database.as_deref()));
+        let limits = database.as_deref().map(Limits::load).unwrap_or_default();
+        let queue = Queue::new(saved_parallel(database.as_deref()), limits.open_tabs);
         let activity = database
             .as_deref()
             .and_then(|database| Store::open(database).ok()?.activity(ACTIVITY_SHOWN).ok())
@@ -541,6 +543,13 @@ impl Browser {
     }
 
     /// How many forms fill at once. The number is kept next to the database.
+    /// Sets how many tabs may be open at once, and starts what now fits.
+    pub fn set_open_tabs(&mut self, open_tabs: usize, cx: &mut Context<Self>) {
+        self.queue.set_open_tabs(open_tabs);
+        self.pump(cx);
+        cx.notify();
+    }
+
     pub fn set_parallel(&mut self, parallel: usize, cx: &mut Context<Self>) {
         self.queue.set_parallel(parallel);
         if let Some(file) = parallel_file(self.database.as_deref())

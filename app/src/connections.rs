@@ -17,6 +17,7 @@ use maverick_core::calendar::{self, Calendar};
 use maverick_core::credentials::Password;
 use maverick_core::email::{self, EnrichmentProvider, ProviderStatus};
 use maverick_core::google::{self, Account, Client, MOST_ACCOUNTS};
+use maverick_core::limits::Limits;
 use maverick_core::platform::Platform;
 use maverick_core::stats::{DayStats, QuietSource};
 use maverick_core::store::Store;
@@ -155,6 +156,8 @@ pub struct Connections {
     settings: Settings,
     /// Which platforms and companies auto-apply covers.
     scope: Scope,
+    /// Which postings Maverick takes in, and how many tabs may wait.
+    limits: Limits,
     /// The companies with postings scored 75 or more waiting, and how many each.
     scope_companies: Vec<(String, usize)>,
     /// What happened today, or why it could not be read. `None` until read.
@@ -186,6 +189,43 @@ pub struct Connections {
     /// Whether the selected profile's detail pane is open beside Connections.
     detail_open: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A value with a button on each side that moves it down or up.
+fn stepper(
+    id: &'static str,
+    name: &str,
+    value: String,
+    palette: &Palette,
+    cx: &mut Context<Connections>,
+    step: fn(&mut Connections, bool, &mut Context<Connections>),
+) -> Div {
+    let said = format!("{name} {value}");
+    h_flex()
+        .gap(px(8.))
+        .child(
+            ui::button(
+                SharedString::from(format!("{id}-down")),
+                format!("Lower {name}"),
+                ui::quiet_face("-", palette),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| step(this, false, cx))),
+        )
+        .child(
+            ui::caps(value)
+                .id(id)
+                .test_support()
+                .role(gpui_kit::Role::Label)
+                .aria_label(said),
+        )
+        .child(
+            ui::button(
+                SharedString::from(format!("{id}-up")),
+                format!("Raise {name}"),
+                ui::quiet_face("+", palette),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| step(this, true, cx))),
+        )
 }
 
 impl Connections {
@@ -259,6 +299,7 @@ impl Connections {
             ticktick: TickTick::Reading,
             settings: Settings::current(),
             scope: Scope::default(),
+            limits: Limits::default(),
             scope_companies: Vec::new(),
             stats: None,
             quiet: Vec::new(),
@@ -478,6 +519,7 @@ impl Connections {
             return;
         };
         self.scope = Scope::load(&database);
+        self.limits = Limits::load(&database);
         let scope = self.scope.clone();
         let read = self.background.spawn(async move {
             let store = Store::open(&database).map_err(|error| error.to_string())?;
@@ -499,6 +541,68 @@ impl Connections {
         .detach();
     }
 
+    /// Changes the limits and saves them. The next check for jobs reads them again.
+    fn change_limits(&mut self, change: impl FnOnce(&mut Limits), cx: &mut Context<Self>) {
+        let Some(database) = self.browser.read(cx).database() else {
+            return;
+        };
+        change(&mut self.limits);
+        if let Err(error) = self.limits.save(&database) {
+            self.problem = Some(format!("Could not save the limits: {error}"));
+        }
+        let open_tabs = self.limits.open_tabs;
+        self.browser
+            .update(cx, |browser, cx| browser.set_open_tabs(open_tabs, cx));
+        cx.notify();
+    }
+
+    /// The limits on what Maverick takes in and on open tabs, each with a way to change it.
+    fn limits(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let said = |text: &'static str| ui::serif(text).text_color(palette.muted).max_w(px(620.));
+        let days = match self.limits.listing_days {
+            1 => "1 day".to_owned(),
+            days => format!("{days} days"),
+        };
+        v_flex()
+            .gap(px(10.))
+            .child(ui::caps("open tabs").text_color(palette.muted))
+            .child(stepper(
+                "limit-open-tabs",
+                "most open tabs",
+                self.limits.open_tabs.to_string(),
+                palette,
+                cx,
+                |this, up, cx| this.change_limits(|limits| limits.step_open_tabs(up), cx),
+            ))
+            .child(said(
+                "Maverick opens no new form while this many are open, those waiting for you included.",
+            ))
+            .child(ui::caps("listing age").text_color(palette.muted))
+            .child(stepper(
+                "limit-listing-days",
+                "oldest listing",
+                days,
+                palette,
+                cx,
+                |this, up, cx| this.change_limits(|limits| limits.step_listing_days(up), cx),
+            ))
+            .child(said(
+                "How far back Maverick looks for listings. Older ones it then finds count as new, so Auto-apply applies to them.",
+            ))
+            .child(ui::caps("years of experience").text_color(palette.muted))
+            .child(stepper(
+                "limit-skip-years",
+                "skip jobs that require",
+                format!("{}+ years", self.limits.skip_years),
+                palette,
+                cx,
+                |this, up, cx| this.change_limits(|limits| limits.step_skip_years(up), cx),
+            ))
+            .child(said(
+                "Maverick skips jobs that require this many years or more. It applies to jobs scored from now on.",
+            ))
+    }
+
     /// Changes the auto-apply scope and saves it.
     fn change_scope(&mut self, change: impl FnOnce(&mut Scope), cx: &mut Context<Self>) {
         let Some(database) = self.browser.read(cx).database() else {
@@ -517,6 +621,14 @@ impl Connections {
 
     /// The platforms and companies auto-apply covers, each a chip to switch on or off.
     fn auto_apply_scope(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let lowest_score = stepper(
+            "auto-apply-score",
+            "lowest score",
+            self.scope.min_score.to_string(),
+            palette,
+            cx,
+            |this, up, cx| this.change_scope(|scope| scope.step_min_score(up), cx),
+        );
         let platforms = Platform::ALL.into_iter().map(|platform| {
             let on = self.scope.platforms.contains(&platform);
             let face = if on {
@@ -574,29 +686,7 @@ impl Connections {
         v_flex()
             .gap(px(10.))
             .child(ui::caps("lowest score").text_color(palette.muted))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        ui::button("auto-apply-score-down", "Lower the lowest score", ui::quiet_face("-", palette))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.change_scope(|scope| scope.step_min_score(false), cx)
-                            })),
-                    )
-                    .child(
-                        ui::caps(self.scope.min_score.to_string())
-                            .id("auto-apply-score")
-                            .test_support()
-                            .role(gpui_kit::Role::Label)
-                            .aria_label(format!("lowest score {}", self.scope.min_score)),
-                    )
-                    .child(
-                        ui::button("auto-apply-score-up", "Raise the lowest score", ui::quiet_face("+", palette))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.change_scope(|scope| scope.step_min_score(true), cx)
-                            })),
-                    ),
-            )
+            .child(lowest_score)
             .child(
                 ui::serif("Maverick approves postings at this score or higher by itself, unless scoring found something that blocks you. The rest wait for you in the Jobs tab.")
                     .text_color(palette.muted)
@@ -1781,6 +1871,7 @@ impl Connections {
             )
             .child(ui::serif(explained).text_color(palette.muted).max_w(px(620.)))
             .child(self.auto_apply_scope(palette, cx))
+            .child(self.limits(palette, cx))
     }
 
     fn chrome(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2283,6 +2374,22 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.find("auto-apply-score").label(), Some("lowest score 80"));
             assert_eq!(maverick_core::auto::Scope::load(&database).min_score, 80);
+            for (limit, before, after) in [
+                ("limit-open-tabs", "most open tabs 8", "most open tabs 10"),
+                ("limit-listing-days", "oldest listing 3 days", "oldest listing 5 days"),
+                (
+                    "limit-skip-years",
+                    "skip jobs that require 5+ years",
+                    "skip jobs that require 6+ years",
+                ),
+            ] {
+                assert_eq!(window.find(limit).label(), Some(before));
+                window.click(format!("{limit}-up"), cx);
+                window.render_frame(cx);
+                assert_eq!(window.find(limit).label(), Some(after));
+            }
+            let limits = maverick_core::limits::Limits::load(&database);
+            assert_eq!((limits.open_tabs, limits.listing_days, limits.skip_years), (10, 5, 6));
             window.click("auto-apply-platform-Oracle Cloud", cx);
             window.click("auto-apply-platform-Workday", cx);
             window.render_frame(cx);

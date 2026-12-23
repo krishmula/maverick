@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use crate::answers::Answers;
 use crate::description::{self, Fetched, Source};
 use crate::jobs::{Application, Posting, Sponsorship, Stage, posting_address};
+use crate::limits::Limits;
 use crate::providers::{self, Job};
 use crate::rules::{SeenJobs, prefilter};
 use crate::store::{Store, StoreError, stored};
@@ -28,6 +29,8 @@ use crate::voice::Voice;
 pub const APPLY_SCORE: u8 = 75;
 /// A score under this skips the posting.
 pub const REVIEW_SCORE: u8 = 60;
+/// Required years at or above this are flagged on a posting that is not skipped for them.
+const NOTED_YEARS: u8 = 4;
 /// The most descriptions one run reads. The rest stay found for the next run.
 pub const RUN_CAP: usize = 30;
 /// How many postings are read and judged at the same time.
@@ -49,6 +52,8 @@ pub struct Profile {
     pub target: Vec<String>,
     /// How the user writes messages. Empty until `with_voice` reads it.
     pub voice: Voice,
+    /// Which postings to take in. The defaults until `load` reads the user's.
+    pub limits: Limits,
 }
 
 impl From<&Answers> for Profile {
@@ -59,6 +64,7 @@ impl From<&Answers> for Profile {
             facts: answers.facts.clone(),
             target: answers.target.clone(),
             voice: answers.voice.clone(),
+            limits: Limits::default(),
         }
     }
 }
@@ -68,6 +74,7 @@ impl Profile {
     pub fn load(answers: &Path) -> Result<Self, String> {
         let mut profile = Self::from(&Answers::load(answers)?);
         profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
+        profile.limits = Limits::load(answers);
         Ok(profile)
     }
 
@@ -78,6 +85,7 @@ impl Profile {
         };
         let mut profile = Self::from(&loaded);
         profile.voice = Voice::load(&answers.with_file_name("voice.json"))?;
+        profile.limits = Limits::load(answers);
         Ok(Some(profile))
     }
 
@@ -325,18 +333,18 @@ pub enum Decision {
 }
 
 /// Turns the model's reading into a decision, with the blocking and advisory flags behind it.
-pub fn decide(reading: &Reading) -> (Decision, Vec<String>, Vec<String>) {
+pub fn decide(reading: &Reading, limits: Limits) -> (Decision, Vec<String>, Vec<String>) {
     let mut blocking = Vec::new();
     let mut advisory = reading.advisory.clone();
     if reading.sponsorship == Sponsorship::NoSponsorship {
         blocking.push("no sponsorship".to_owned());
     }
-    if reading.min_years == Some(4) {
-        advisory.insert(0, "4 years required".to_owned());
+    if let Some(years) = reading.min_years.filter(|&years| years >= NOTED_YEARS) {
+        advisory.insert(0, format!("{years} years required"));
     }
     let hard_skip = if reading.citizenship_required {
         Some("US citizenship or clearance required".to_owned())
-    } else if let Some(years) = reading.min_years.filter(|&years| years >= 5) {
+    } else if let Some(years) = reading.min_years.filter(|&years| years >= limits.skip_years) {
         Some(format!("{years}+ years required"))
     } else if reading.primarily_frontend {
         Some("primarily frontend".to_owned())
@@ -356,8 +364,8 @@ pub fn decide(reading: &Reading) -> (Decision, Vec<String>, Vec<String>) {
 }
 
 /// The posting with the decision written into it, in the tracker's wording.
-pub fn decided(posting: &Posting, reading: &Reading, address: Option<String>) -> Posting {
-    let (decision, blocking, advisory) = decide(reading);
+pub fn decided(posting: &Posting, reading: &Reading, address: Option<String>, limits: Limits) -> Posting {
+    let (decision, blocking, advisory) = decide(reading, limits);
     let verdict = format!("{}, {}: {}", reading.score, reading.variant, reading.reason);
     let (stage, notes) = match decision {
         Decision::Skip(reason) => (Stage::Skipped, format!("Skipped - {reason}")),
@@ -434,7 +442,7 @@ pub async fn judge_with_breakdown(
             let address = posting.address.clone().or_else(|| description.address.clone());
             let breakdown = reading.breakdown();
             let breakdown = (!breakdown.is_empty()).then_some(breakdown);
-            (decided(&posting, &reading, address), breakdown)
+            (decided(&posting, &reading, address, profile.limits), breakdown)
         }
         Err(error) => (not_scored(posting, &error), None),
     }
@@ -765,10 +773,10 @@ mod tests {
 
     #[test]
     fn scores_split_at_the_thresholds() {
-        assert_eq!(decide(&reading(75)).0, Decision::ApplyReady);
-        assert_eq!(decide(&reading(74)).0, Decision::Review);
-        assert_eq!(decide(&reading(60)).0, Decision::Review);
-        assert!(matches!(decide(&reading(59)).0, Decision::Skip(_)));
+        assert_eq!(decide(&reading(75), Limits::default()).0, Decision::ApplyReady);
+        assert_eq!(decide(&reading(74), Limits::default()).0, Decision::Review);
+        assert_eq!(decide(&reading(60), Limits::default()).0, Decision::Review);
+        assert!(matches!(decide(&reading(59), Limits::default()).0, Decision::Skip(_)));
     }
 
     #[test]
@@ -777,7 +785,7 @@ mod tests {
             sponsorship: Sponsorship::NoSponsorship,
             ..reading(90)
         };
-        let (decision, blocking, _) = decide(&reading);
+        let (decision, blocking, _) = decide(&reading, Limits::default());
         assert_eq!(decision, Decision::Review);
         assert_eq!(blocking, ["no sponsorship"]);
     }
@@ -815,7 +823,7 @@ mod tests {
             ),
         ];
         for (reading, reason) in cases {
-            assert_eq!(decide(&reading).0, Decision::Skip(reason.into()));
+            assert_eq!(decide(&reading, Limits::default()).0, Decision::Skip(reason.into()));
         }
     }
 
@@ -826,10 +834,27 @@ mod tests {
             advisory: vec!["relocation needed".into()],
             ..reading(80)
         };
-        let (decision, blocking, advisory) = decide(&reading);
+        let (decision, blocking, advisory) = decide(&reading, Limits::default());
         assert_eq!(decision, Decision::ApplyReady);
         assert!(blocking.is_empty());
         assert_eq!(advisory, ["4 years required", "relocation needed"]);
+
+        // The user sets how many years skip a posting.
+        let skip_at = |skip_years| Limits {
+            skip_years,
+            ..Limits::default()
+        };
+        assert_eq!(
+            decide(&reading, skip_at(4)).0,
+            Decision::Skip("4+ years required".into())
+        );
+        let six = Reading {
+            min_years: Some(6),
+            ..reading
+        };
+        let (decision, _, advisory) = decide(&six, skip_at(7));
+        assert_eq!(decision, Decision::ApplyReady);
+        assert_eq!(advisory[0], "6 years required");
     }
 
     #[test]
@@ -847,6 +872,7 @@ mod tests {
                 ..reading(82)
             },
             Some("https://jobs.example.com/1".into()),
+            Limits::default(),
         );
         assert_eq!(ready.stage, Stage::Review);
         assert_eq!(ready.score, Some(82));
@@ -870,6 +896,7 @@ mod tests {
                 ..reading(70)
             },
             None,
+            Limits::default(),
         );
         assert_eq!(
             blocked.flags.as_deref(),
@@ -877,7 +904,7 @@ mod tests {
         );
         assert!(blocked.notes.unwrap().starts_with("Review - 70, Backend/Infra:"));
 
-        let low = decided(&found, &reading(40), None);
+        let low = decided(&found, &reading(40), None, Limits::default());
         assert_eq!(low.stage, Stage::Skipped);
         assert_eq!(
             low.notes.as_deref(),
