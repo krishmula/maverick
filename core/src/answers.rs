@@ -406,6 +406,17 @@ pub(crate) fn application_terms(title: &str) -> bool {
 const DISABILITY_YES: &str = "yes, i have a disability, or have had one in the past";
 const DISABILITY_NO: &str = "no, i do not have a disability and have not had one in the past";
 
+const PLAIN_REFUSALS: [&str; 8] = [
+    "i do not agree",
+    "i do not consent",
+    "i do not accept",
+    "i do not acknowledge",
+    "i don't agree",
+    "i disagree",
+    "do not agree",
+    "disagree",
+];
+
 impl Question {
     /// True for a list of bare years under a title that asks for nothing but the graduation year.
     /// The saved education answers it, and no option states anything more.
@@ -603,9 +614,18 @@ impl Question {
             ]
             .iter()
             .any(|phrase| title.starts_with(phrase));
+            // The plain way to refuse stands beside the way to agree, and takes nothing back from it.
+            let asked = match &self.kind {
+                Kind::Choice { options } | Kind::Choices { options } => options
+                    .iter()
+                    .map(|label| normalized(label))
+                    .filter(|label| !PLAIN_REFUSALS.contains(&label.trim_end_matches('.')))
+                    .fold(title.clone(), |asked, label| asked + " " + &label),
+                _ => title.clone(),
+            };
             let allowed = affirmative
                 && categories.iter().all(|(asked, on)| !asked || *on)
-                && !has(&[
+                && ![
                     "do not",
                     "never ",
                     "not to ",
@@ -631,7 +651,9 @@ impl Question {
                     "currently bound",
                     "subject to",
                     "have you signed",
-                ]);
+                ]
+                .iter()
+                .any(|phrase| asked.contains(phrase));
             return Some(Decision::Consent(allowed));
         }
         has(&[
@@ -1723,6 +1745,20 @@ mod tests {
         ] {
             assert_eq!(a.answer(&q(title)), Ok(Answer::YesNo(true)));
         }
+        let acknowledgment = |options: &[&str]| Question {
+            title: "Candidate Confidentiality Acknowledgment".into(),
+            kind: Kind::Choice {
+                options: options.iter().map(|&label| label.to_owned()).collect(),
+            },
+            role: None,
+        };
+        let plain = acknowledgment(&["I agree", "I do not agree"]);
+        assert_eq!(a.answer(&plain), Ok(Answer::Choice("I agree".into())));
+        let more = acknowledgment(&["I agree", "I agree and do not want to be contacted"]);
+        assert_eq!(a.answer(&more), Err(Unanswered::NeedsUser));
+        a.standing.confidentiality = false;
+        assert_eq!(a.answer(&plain), Err(Unanswered::NeedsUser));
+        a.standing.confidentiality = true;
         for title in [
             "I certify that I accept the privacy policy",
             "Electronic signature",
