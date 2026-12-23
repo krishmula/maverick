@@ -1333,6 +1333,9 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
         let (waiting, open): (Vec<Field>, Vec<Field>) = open.into_iter().partition(|field| {
             matches!(&field.question.kind, Kind::Choice { options } if options.is_empty()) && !loads_rows(field)
         });
+        let (essays, open): (Vec<Field>, Vec<Field>) = open
+            .into_iter()
+            .partition(|field| is_optional_entry_essay(field, &seen));
         // A box for the resume's text beside the upload: the file is the resume.
         let (pasted, open): (Vec<Field>, Vec<Field>) = open
             .into_iter()
@@ -1368,6 +1371,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
         taken.extend(held.into_iter().map(|field| left(field, Unanswered::Held)));
         taken.extend(waiting.into_iter().map(|field| left(field, Unanswered::NoRule)));
         taken.extend(pasted.into_iter().map(|field| left(field, Unanswered::NotNeeded)));
+        taken.extend(essays.into_iter().map(|field| left(field, Unanswered::NoRule)));
         if alone {
             parsed(page).await?;
         }
@@ -1379,6 +1383,15 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
         note: None,
         end: End::Page,
     })
+}
+
+/// True for an optional essay about one job or one school, such as "Reason for leaving". Only the
+/// user knows the answer, and a model would make one up.
+fn is_optional_entry_essay(field: &Field, seen: &[Seen]) -> bool {
+    !field.required
+        && field.question.kind == Kind::LongText
+        && field.question.role.is_none()
+        && seen.iter().any(|seen| seen.id == field.path && !seen.entry.is_empty())
 }
 
 /// True for a box that takes the resume as text, such as "Or, copy and paste the text version
@@ -2001,6 +2014,23 @@ mod tests {
             ]
         );
         assert_eq!(read[4].question.title, "City (Work Experience (1))");
+    }
+
+    #[test]
+    fn only_an_optional_essay_inside_an_entry_is_left_to_the_user() {
+        let essay = |entry: &str, control: &str, title: &str, required: bool| {
+            let seen = vec![Seen {
+                required,
+                ..of_entry(entry, "-8_Fields.rcf7", control, title, "")
+            }];
+            is_optional_entry_essay(&fields(&seen, &with_two_jobs_and_a_school())[0], &seen)
+        };
+        let job = "Work Experience (2)";
+        assert!(essay(job, "textarea", "Reason for leaving", false));
+        assert!(essay("Education (1)", "textarea", "Explain any gap", false));
+        assert!(!essay(job, "textarea", "Reason for leaving", true));
+        assert!(!essay(job, "text", "Reason for leaving", false));
+        assert!(!essay("", "textarea", "Why do you want this job?", false));
     }
 
     #[test]
