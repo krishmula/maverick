@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use maverick_core::funnel;
 use maverick_core::jobs::Decision;
+use maverick_core::platform::address_of;
 use maverick_core::score::Profile;
 use maverick_core::store::Store;
+use maverick_core::{auto, funnel};
 use tokio::runtime::Handle;
 
 use crate::band::{self, Cell};
@@ -86,6 +87,19 @@ fn tell_quiet_sources(database: &Path) {
     }
 }
 
+/// How many new apply-ready postings the user has to approve, since Auto-apply does not cover them.
+fn left_for_the_user(pass: &funnel::Pass, database: &Path) -> usize {
+    let scope = auto::is_on(database).then(|| auto::Scope::load(database));
+    pass.apply_ready()
+        .filter(|posting| {
+            !scope.as_ref().is_some_and(|scope| {
+                posting.score.is_some_and(|score| score >= scope.min_score)
+                    && scope.covers(&address_of(posting), &posting.company)
+            })
+        })
+        .count()
+}
+
 impl Funnel {
     /// One pass, on the tokio runtime, if it is daytime in Pacific time. `None` outside those hours.
     pub async fn pass(&self) -> Option<Refreshed> {
@@ -105,7 +119,7 @@ impl Funnel {
                 }
                 let sheet = maverick_core::sheet::linked_session().await?;
                 let pass = funnel::run_once(&database, profile, sheet).await?;
-                if let Some(notice) = crate::notify::apply_ready(pass.apply_ready()) {
+                if let Some(notice) = crate::notify::apply_ready(left_for_the_user(&pass, &database)) {
                     crate::notify::post(notice);
                 }
                 tell_quiet_sources(&database);

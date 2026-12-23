@@ -12,9 +12,11 @@ mod figure;
 mod icon;
 mod main_view;
 mod mav;
+mod menu_bar;
 mod models;
 mod month;
 mod motion;
+mod notices;
 mod notify;
 mod outreach;
 mod pane_widths;
@@ -146,66 +148,81 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
 
     let background = runtime.handle().clone();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            notify::ask_permission();
-            let widths_file = maverick_core::data_dir().map(|dir| dir.join("pane-widths.json"));
-            cx.set_global(pane_widths::PaneWidths::load(widths_file));
-            ui::install(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // A click on the Dock icon brings back a window that was put away.
+    app.on_reopen(|cx| {
+        for window in cx.windows() {
+            window.update(cx, |_, window, _| window.activate_window()).ok();
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let clicks = notify::listen();
+        notify::ask_permission();
+        menu_bar::stay_awake();
+        let widths_file = maverick_core::data_dir().map(|dir| dir.join("pane-widths.json"));
+        cx.set_global(pane_widths::PaneWidths::load(widths_file));
+        ui::install(cx);
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
-            let answers_file = maverick_core::answers_path();
-            let database = maverick_core::database_path();
-            let browser = cx.new(|cx| {
-                Browser::new(
-                    bridge,
-                    background.clone(),
-                    extension_dir,
-                    answers_file.clone(),
-                    database.clone(),
-                    cx,
-                )
-            });
-            let lists = schedule::stored_lists(database.as_deref());
-            let funnel = database
-                .clone()
-                .zip(answers_file.clone())
-                .map(|(database, answers)| schedule::Funnel {
-                    database,
-                    answers,
-                    background: background.clone(),
-                });
-            let icon_file = maverick_core::data_dir().map(|dir| dir.join("icon"));
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
-                window_min_size: Some(size(px(760.), px(520.))),
-                // The bar is the title bar, with the traffic lights centered in it.
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Maverick".into()),
-                    traffic_light_position: Some(point(px(14.), px(13.))),
-                    ..TitleBar::title_bar_options()
-                }),
-                ..TitleBar::window_options()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = MainView::new(browser, lists, icon_file, !setup::done(), window, cx);
-                    view.start_background(funnel, window, cx);
-                    view
-                })
-            })
-            .expect("the main window opens");
-            cx.activate(true);
+        let answers_file = maverick_core::answers_path();
+        let database = maverick_core::database_path();
+        let browser = cx.new(|cx| {
+            Browser::new(
+                bridge,
+                background.clone(),
+                extension_dir,
+                answers_file.clone(),
+                database.clone(),
+                cx,
+            )
         });
+        let lists = schedule::stored_lists(database.as_deref());
+        let funnel = database
+            .clone()
+            .zip(answers_file.clone())
+            .map(|(database, answers)| schedule::Funnel {
+                database,
+                answers,
+                background: background.clone(),
+            });
+        let icon_file = maverick_core::data_dir().map(|dir| dir.join("icon"));
+        let menu_bar = menu_bar::MenuBar::install();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
+            window_min_size: Some(size(px(760.), px(520.))),
+            // The bar is the title bar, with the traffic lights centered in it.
+            titlebar: Some(TitlebarOptions {
+                title: Some("Maverick".into()),
+                traffic_light_position: Some(point(px(14.), px(13.))),
+                ..TitleBar::title_bar_options()
+            }),
+            ..TitleBar::window_options()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            // Closing the window only puts it away, so applications and notifications go on.
+            window.on_window_should_close(cx, |_, cx| {
+                menu_bar::put_window_away();
+                cx.hide();
+                false
+            });
+            cx.new(|cx| {
+                let mut view = MainView::new(browser, lists, icon_file, !setup::done(), window, cx);
+                view.follow_notifications(clicks, menu_bar, window, cx);
+                view.start_background(funnel, window, cx);
+                view
+            })
+        })
+        .expect("the main window opens");
+        cx.activate(true);
+    });
     drop(runtime);
     Ok(())
 }

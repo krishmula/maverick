@@ -222,8 +222,7 @@ impl Queue {
         started
     }
 
-    #[cfg(test)]
-    fn waiting_on_you(&self) -> usize {
+    pub fn waiting_on_you(&self) -> usize {
         self.runs
             .iter()
             .filter(|run| matches!(run.step, Step::Ready | Step::NeedsYou(_)))

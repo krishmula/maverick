@@ -12,6 +12,7 @@ use gpui_kit::{
     canvas, div, fill, img, point, px, size,
 };
 use maverick_core::bridge::BrowserState;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use gpui_kit::TestSupportExt as _;
 
@@ -23,7 +24,9 @@ use crate::connections::Connections;
 use crate::connections::OpenSetup;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
+use crate::menu_bar::MenuBar;
 use crate::motion;
+use crate::notices::{Notices, Opens};
 use crate::outreach::{OutreachView, PostsEvent};
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
 use crate::setup::{Finished, Setup};
@@ -31,6 +34,8 @@ use crate::ui::{self, Palette, Signal};
 
 /// How often the band redraws while the window is in front.
 const FRAME: Duration = Duration::from_millis(66);
+/// How often Maverick checks whether a reminder or a summary is due.
+const NOTICE_CHECK: Duration = Duration::from_secs(20);
 const BAR_HEIGHT: f32 = 40.0;
 const BAND_HEIGHT: f32 = 164.0;
 /// How many jobs the band tracks besides the target.
@@ -75,6 +80,9 @@ pub struct MainView {
     update: Option<maverick_core::update::Release>,
     pending_funnel: Option<Funnel>,
     background_started: bool,
+    notices: Notices,
+    menu_bar: Option<MenuBar>,
+    _listening: Vec<Task<()>>,
     _funnel: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _drift: Task<()>,
@@ -136,6 +144,7 @@ impl MainView {
                     this.band.mark_applied(&sent.address);
                 }
                 this.offer_follow_ups(cx);
+                this.tell(cx);
                 cx.notify();
             }),
             // The band follows the selected posting.
@@ -177,6 +186,9 @@ impl MainView {
             update: None,
             pending_funnel: None,
             background_started: false,
+            notices: Notices::default(),
+            menu_bar: None,
+            _listening: Vec::new(),
             _funnel: None,
             _subscriptions,
             _drift,
@@ -205,6 +217,84 @@ impl MainView {
             Showing::Activity => self.activity.update(cx, |activity, cx| activity.focus(window, cx)),
         }
         cx.notify();
+    }
+
+    /// Hears the clicks on notifications and on the menu bar item, and keeps both up to date.
+    pub fn follow_notifications(
+        &mut self,
+        mut clicks: UnboundedReceiver<Opens>,
+        menu_bar: Option<(MenuBar, UnboundedReceiver<()>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._listening.push(cx.spawn_in(window, async move |this, cx| {
+            while let Some(opens) = clicks.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.open(opens, window, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+        if let Some((menu_bar, mut presses)) = menu_bar {
+            self.menu_bar = Some(menu_bar);
+            self._listening.push(cx.spawn_in(window, async move |this, cx| {
+                while presses.recv().await.is_some() {
+                    if this
+                        .update_in(cx, |this, window, cx| this.open(Opens::Jobs, window, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
+        self._listening.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(NOTICE_CHECK).await;
+                if this.update(cx, |this, cx| this.tell(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Goes where a click on a notification leads. A form whose tab is open comes up in Chrome.
+    fn open(&mut self, opens: Opens, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = match &opens {
+            Opens::Form(_) | Opens::Jobs => Showing::Jobs,
+            Opens::Posts => Showing::Posts,
+            Opens::Settings => Showing::Settings,
+        };
+        self.show(showing, window, cx);
+        if let Opens::Form(address) = opens {
+            self.board
+                .update(cx, |board, cx| board.select_posting(&address, window, cx));
+            let in_chrome = self
+                .browser
+                .read(cx)
+                .queue()
+                .get(&address)
+                .is_some_and(|run| run.tab.is_some());
+            if in_chrome {
+                self.browser.update(cx, |browser, cx| browser.show_run(&address, cx));
+                return;
+            }
+        }
+        cx.activate(true);
+        window.activate_window();
+    }
+
+    /// Shows, replaces and clears the notifications the queue calls for now.
+    fn tell(&mut self, cx: &mut Context<Self>) {
+        let queue = self.browser.read(cx).queue();
+        for change in self.notices.follow(queue.runs(), Instant::now()) {
+            crate::notify::make(change);
+        }
+        if let Some(menu_bar) = &self.menu_bar {
+            menu_bar.show_waiting(queue.waiting_on_you());
+        }
     }
 
     /// Offers a follow-up task in Mav for each application that went through since the last offer.

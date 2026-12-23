@@ -1,69 +1,80 @@
-//! macOS notifications for work that finishes while the user is elsewhere. macOS shows them only
-//! while Maverick is not the frontmost app, and only when it runs from its app bundle.
+//! macOS notifications for work that finishes while the user is elsewhere: showing them, taking them
+//! away, and hearing the clicks. They need the app bundle.
 
-use block2::RcBlock;
-use objc2::runtime::Bool;
-use objc2_foundation::{NSBundle, NSError, NSString};
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AllocAnyThread as _, DefinedClass as _, define_class, msg_send};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
-    UNUserNotificationCenter,
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationDefaultActionIdentifier,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSound,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
-use crate::queue::Step;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// What one notification says.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Notice {
-    pub title: String,
-    pub body: String,
+use crate::notices::{Change, Notice, Opens};
+
+impl Opens {
+    /// The target as text, kept in the notification so a click still works after a restart.
+    fn written(&self) -> String {
+        match self {
+            Self::Form(address) => format!("form {address}"),
+            Self::Jobs => "jobs".to_owned(),
+            Self::Posts => "posts".to_owned(),
+            Self::Settings => "settings".to_owned(),
+        }
+    }
+
+    fn read(text: &str) -> Self {
+        match text {
+            "posts" => Self::Posts,
+            "settings" => Self::Settings,
+            text => text
+                .strip_prefix("form ")
+                .map_or(Self::Jobs, |address| Self::Form(address.to_owned())),
+        }
+    }
+
     /// Notifications that share a group stack together in Notification Center.
-    pub group: &'static str,
+    fn group(&self) -> &'static str {
+        match self {
+            Self::Form(_) => "fills",
+            Self::Jobs | Self::Settings => "jobs",
+            Self::Posts => "posts",
+        }
+    }
 }
 
-/// The notice for a fill that just ended, if its step is one the user acts on.
-pub fn fill_ended(title: &str, step: &Step) -> Option<Notice> {
-    let (heading, body) = match step {
-        Step::Ready => (
-            "Ready to submit",
-            "Every required field is answered. Review it and click Submit.".to_owned(),
-        ),
-        // A fill ends on `Submitting` only when Maverick submitted and the system confirmed it.
-        Step::Submitting => (
-            "Applied",
-            "Maverick submitted it and the application system confirmed.".to_owned(),
-        ),
-        Step::NeedsYou(why) => ("Needs you", why.clone()),
-        Step::Failed(_, why) => ("Fill failed", format!("Nothing was submitted. {why}")),
-        Step::Queued | Step::Opening | Step::Filling | Step::Applied => return None,
-    };
-    Some(Notice {
-        title: format!("{heading}: {title}"),
-        body,
-        group: "fills",
-    })
+/// A silent notice with news that does not wait on anyone.
+fn news(title: String, body: &str, opens: Opens) -> Notice {
+    Notice {
+        name: format!("{} {}", opens.written(), jiff::Timestamp::now().as_nanosecond()),
+        title,
+        body: body.to_owned(),
+        rings: false,
+        opens,
+    }
 }
 
-/// The notice for an hourly check that scored new apply-ready postings.
+/// The notice for an hourly check that scored new apply-ready postings the user has to approve.
 pub fn apply_ready(count: usize) -> Option<Notice> {
     let title = match count {
         0 => return None,
         1 => "1 new apply-ready posting".to_owned(),
         count => format!("{count} new apply-ready postings"),
     };
-    Some(Notice {
-        title,
-        body: "Approve them on the Jobs tab.".into(),
-        group: "jobs",
-    })
+    Some(news(title, "Approve them on the Jobs tab.", Opens::Jobs))
 }
 
 /// The notice for a source of postings that went quiet, such as an email that stopped coming.
 pub fn quiet_source(source: &str, since: &str) -> Notice {
-    Notice {
-        title: format!("No new postings from {source} since {since}"),
-        body: "Settings shows it under Stats. Check that the source still sends postings.".into(),
-        group: "jobs",
-    }
+    news(
+        format!("No new postings from {source} since {since}"),
+        "Settings shows it under Stats. Check that the source still sends postings.",
+        Opens::Settings,
+    )
 }
 
 /// The notice for a hiring-post sweep that drafted notes.
@@ -73,17 +84,92 @@ pub fn post_drafts(count: usize) -> Option<Notice> {
         1 => "1 new hiring-post draft".to_owned(),
         count => format!("{count} new hiring-post drafts"),
     };
-    Some(Notice {
+    Some(news(
         title,
-        body: "Read them on the Posts tab. Nothing was sent.".into(),
-        group: "posts",
-    })
+        "Read them on the Posts tab. Nothing was sent.",
+        Opens::Posts,
+    ))
 }
 
 /// True when the process runs from an app bundle. Outside one, the notification center
 /// raises an Objective-C exception, so `cargo run` and tests post nothing.
 fn bundled() -> bool {
     NSBundle::mainBundle().bundleIdentifier().is_some()
+}
+
+struct Clicks {
+    clicked: UnboundedSender<Opens>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `Listener` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "MaverickNotificationListener"]
+    #[ivars = Clicks]
+    struct Listener;
+
+    unsafe impl NSObjectProtocol for Listener {}
+
+    unsafe impl UNUserNotificationCenterDelegate for Listener {
+        /// While Maverick is in front, a notice goes to Notification Center with no banner.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _: &UNUserNotificationCenter,
+            _: &UNNotification,
+            answer: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            answer.call((UNNotificationPresentationOptions::List,));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn did_receive(
+            &self,
+            _: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            done: &DynBlock<dyn Fn()>,
+        ) {
+            // SAFETY: the constant is a valid string for the life of the process.
+            let clicked = *response.actionIdentifier() == *unsafe { UNNotificationDefaultActionIdentifier };
+            if clicked {
+                let target = response.notification().request().content().targetContentIdentifier();
+                let opens = target.map_or(Opens::Jobs, |target| Opens::read(&target.to_string()));
+                // The receiver goes away only with the window.
+                let _ = self.ivars().clicked.send(opens);
+            }
+            done.call(());
+        }
+    }
+);
+
+/// Starts listening for clicks, and takes away the notifications of the run before, whose forms
+/// this run knows nothing about. Call it once, before the app finishes launching, so that a click
+/// that started Maverick is heard too.
+pub fn listen() -> UnboundedReceiver<Opens> {
+    let (clicked, clicks) = unbounded_channel();
+    if bundled() {
+        let listener = Listener::alloc().set_ivars(Clicks { clicked });
+        // SAFETY: `init` is NSObject's own initializer.
+        let listener: Retained<Listener> = unsafe { msg_send![super(listener), init] };
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        center.setDelegate(Some(ProtocolObject::from_ref(&*listener)));
+        // The center holds its delegate weakly, and this one listens for as long as the app runs.
+        std::mem::forget(listener);
+        center.removeAllDeliveredNotifications();
+    }
+    clicks
+}
+
+/// Shows or takes away what `change` says. Safe to call from any thread.
+pub fn make(change: Change) {
+    match change {
+        Change::Show(notice) => post(notice),
+        Change::Clear(name) if bundled() => {
+            let names = NSArray::from_retained_slice(&[NSString::from_str(&name)]);
+            UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&names);
+        }
+        Change::Clear(_) => {}
+    }
 }
 
 /// Asks macOS once for permission to show notifications. Later calls return the first answer.
@@ -167,9 +253,12 @@ pub fn post(notice: Notice) {
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(&notice.title));
     content.setBody(&NSString::from_str(&notice.body));
-    content.setThreadIdentifier(&NSString::from_str(notice.group));
-    content.setSound(Some(&UNNotificationSound::defaultSound()));
-    let id = NSString::from_str(&format!("{}-{}", notice.group, jiff::Timestamp::now().as_nanosecond()));
+    content.setThreadIdentifier(&NSString::from_str(notice.opens.group()));
+    content.setTargetContentIdentifier(Some(&NSString::from_str(&notice.opens.written())));
+    if notice.rings {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
+    let id = NSString::from_str(&notice.name);
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
     let sent = RcBlock::new(|error: *mut NSError| {
         // SAFETY: the handler gets either null or a valid NSError.
@@ -189,41 +278,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fill_notifies_only_when_it_ends_on_something_for_the_user() {
-        let said = |step: Step| fill_ended("Engineer, Example Co", &step).map(|notice| (notice.title, notice.body));
-        assert_eq!(
-            said(Step::Ready),
-            Some((
-                "Ready to submit: Engineer, Example Co".into(),
-                "Every required field is answered. Review it and click Submit.".into()
-            ))
-        );
-        assert_eq!(
-            said(Step::NeedsYou("2 required fields need your answer.".into())),
-            Some((
-                "Needs you: Engineer, Example Co".into(),
-                "2 required fields need your answer.".into()
-            ))
-        );
-        assert_eq!(
-            said(Step::Failed(
-                maverick_core::jobs::Failure::Failed,
-                "the page did not load".into()
-            )),
-            Some((
-                "Fill failed: Engineer, Example Co".into(),
-                "Nothing was submitted. the page did not load".into()
-            ))
-        );
-        assert_eq!(
-            said(Step::Submitting),
-            Some((
-                "Applied: Engineer, Example Co".into(),
-                "Maverick submitted it and the application system confirmed.".into()
-            ))
-        );
-        for quiet in [Step::Queued, Step::Opening, Step::Filling, Step::Applied] {
-            assert_eq!(said(quiet), None);
+    fn a_click_finds_its_target_again_from_the_text_in_the_notification() {
+        for opens in [
+            Opens::Form("https://jobs.example.com/1?a=b c".into()),
+            Opens::Jobs,
+            Opens::Posts,
+            Opens::Settings,
+        ] {
+            assert_eq!(Opens::read(&opens.written()), opens);
         }
     }
 
