@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum Pane {
     ChatHistory,
     MavRail,
+    /// No view uses this. A saved file can still name it, and an unknown name would lose every width.
     Details,
     ProfileDetail,
 }

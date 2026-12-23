@@ -246,7 +246,7 @@ fn sign_in_needed() -> FillError {
     FillError::SignIn(
         "This Eightfold career site shows the application only to a signed-in account, and its sign-in goes \
          through Microsoft, LinkedIn, Google or Facebook, which Maverick leaves to you. Sign in in that tab, \
-         then click Fill form again."
+         then click Let Maverick finish."
             .into(),
     )
 }

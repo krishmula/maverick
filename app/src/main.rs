@@ -23,7 +23,6 @@ mod report;
 mod resumes;
 mod schedule;
 mod setup;
-mod tabs;
 mod ui;
 mod verdict;
 mod voice;
