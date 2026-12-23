@@ -696,7 +696,7 @@ impl Connections {
             .child(h_flex().w_full().gap(px(4.)).flex_wrap().children(platforms))
             .child(
                 ui::serif(
-                    "Maverick can submit on Ashby, Greenhouse, Lever, Workday, Eightfold and iCIMS. Other sites may need you to submit.",
+                    "Maverick can submit on Ashby, Greenhouse, Lever, Workday, Eightfold, iCIMS and Oracle Cloud. Other sites may need you to submit.",
                 )
                 .text_color(palette.muted)
                 .max_w(px(620.)),
