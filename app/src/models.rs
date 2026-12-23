@@ -540,6 +540,8 @@ mod tests {
                 Provider::OpenAi,
                 Status::Failed("OpenAI answered with status 401: bad key".into()),
             ),
+            (Provider::Gemini, Status::Missing("no key".into())),
+            (Provider::Mistral, Status::Missing("no key".into())),
             (Provider::OpenRouter, Status::Missing("no key".into())),
         ]);
         let mut choices = Choices::default();
@@ -576,6 +578,8 @@ mod tests {
             window.click("add-provider", cx);
             window.render_frame(cx);
             assert!(window.try_find("save-key-Anthropic").is_some());
+            assert!(window.try_find("save-key-Gemini").is_some());
+            assert!(window.try_find("save-key-Mistral").is_some());
         })
         .unwrap();
     }

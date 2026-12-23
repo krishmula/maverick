@@ -11,7 +11,7 @@ Maverick is built in Rust with [GPUI](https://www.gpui.rs) and connects to the C
 - **Jobs tab.** Discover, score, and auto-fill job applications in Chrome.
 - **Posts tab.** Find hiring posts on LinkedIn and draft outreach in your voice.
 - **Mav.** Plan your day with TickTick tasks and Google Calendar **Blocks**.
-- **Bring your own model.** Use local coding CLIs or your own API keys.
+- **Bring your own model.** Use local coding CLIs or your own API keys from Anthropic, OpenAI, Gemini, Mistral, or OpenRouter.
 
 ## Install
 

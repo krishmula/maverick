@@ -18,7 +18,6 @@ use crate::progress;
 use crate::queue::{Run, Step};
 use crate::report;
 use crate::resumes::Library;
-use crate::tabs::host_of;
 use crate::ui::{self, Palette, Signal};
 use crate::verdict::Verdict;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -2902,6 +2901,15 @@ fn choice_owned(id: String, name: String, word: String, chosen: bool, palette: &
     ui::button(SharedString::from(id), name, face)
 }
 
+/// The part of an address a person recognizes a site by.
+fn host_of(url: &str) -> &str {
+    let Some((_, rest)) = url.split_once("://") else {
+        return url;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if host.is_empty() { url } else { host }
+}
+
 /// The company, its filter buttons and the application system above the posting's title, which can be copied.
 fn posting_header(
     entry: &Entry,
@@ -4482,5 +4490,13 @@ mod tests {
             assert!(window.try_find(work_body_id.clone()).is_none());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn the_host_is_the_site_part_of_an_address() {
+        assert_eq!(host_of("https://jobs.example.com/4821?ref=x"), "jobs.example.com");
+        assert_eq!(host_of("chrome://extensions/"), "extensions");
+        assert_eq!(host_of("about:blank"), "about:blank");
+        assert_eq!(host_of("file:///Users/me/a.html"), "file:///Users/me/a.html");
     }
 }

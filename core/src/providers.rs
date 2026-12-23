@@ -20,6 +20,11 @@ const TIME_LIMIT: Duration = Duration::from_secs(120);
 /// The Keychain items that hold API keys, one per provider.
 pub const KEY_SERVICE: &str = "dev.maverick.api-key";
 const ANTHROPIC_VERSION: &str = "2026-10-21";
+const OPENAI_BASE: &str = "https://api.openai.com/v1";
+/// Gemini's endpoint that takes OpenAI's chat completions.
+const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+const MISTRAL_BASE: &str = "https://api.mistral.ai/v1";
+const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
 
 /// Where a model runs.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -30,16 +35,20 @@ pub enum Provider {
     OpenCode,
     Anthropic,
     OpenAi,
+    Gemini,
+    Mistral,
     OpenRouter,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 6] = [
+    pub const ALL: [Provider; 8] = [
         Provider::ClaudeCode,
         Provider::Codex,
         Provider::OpenCode,
         Provider::Anthropic,
         Provider::OpenAi,
+        Provider::Gemini,
+        Provider::Mistral,
         Provider::OpenRouter,
     ];
 
@@ -50,6 +59,8 @@ impl Provider {
             Provider::OpenCode => "OpenCode",
             Provider::Anthropic => "Anthropic",
             Provider::OpenAi => "OpenAI",
+            Provider::Gemini => "Gemini",
+            Provider::Mistral => "Mistral",
             Provider::OpenRouter => "OpenRouter",
         }
     }
@@ -71,6 +82,8 @@ impl Provider {
             Provider::Codex | Provider::OpenCode => "",
             Provider::Anthropic => "claude-opus-5-5",
             Provider::OpenAi => "gpt-5-mini",
+            Provider::Gemini => "gemini-helium",
+            Provider::Mistral => "mistral-large-latest",
             Provider::OpenRouter => "openrouter/auto",
         }
     }
@@ -85,6 +98,8 @@ impl Provider {
             }
             Provider::Anthropic => "Create a key at platform.claude.com, under API keys.",
             Provider::OpenAi => "Create a key at platform.openai.com, under API keys.",
+            Provider::Gemini => "Create a key at aistudio.google.com, under API keys.",
+            Provider::Mistral => "Create a key at console.mistral.ai, under API keys.",
             Provider::OpenRouter => "Create a key at openrouter.ai, under Keys.",
         }
     }
@@ -220,27 +235,16 @@ pub async fn run_with(choice: &Choice, instructions: &str, request: String, sche
         Provider::Codex => codex(model, instructions, request, schema).await,
         Provider::OpenCode => open_code(model, instructions, request, schema).await,
         Provider::Anthropic => anthropic(model, instructions, request, schema).await,
-        Provider::OpenAi => {
-            openai_compatible(
-                choice.provider,
-                "https://api.openai.com/v1",
-                model,
-                instructions,
-                request,
-                schema,
-            )
-            .await
+        Provider::OpenAi => openai_compatible(choice.provider, OPENAI_BASE, model, instructions, request, schema).await,
+        Provider::Gemini => {
+            let schema = gemini_schema(schema);
+            openai_compatible(choice.provider, GEMINI_BASE, model, instructions, request, &schema).await
+        }
+        Provider::Mistral => {
+            openai_compatible(choice.provider, MISTRAL_BASE, model, instructions, request, schema).await
         }
         Provider::OpenRouter => {
-            openai_compatible(
-                choice.provider,
-                "https://openrouter.ai/api/v1",
-                model,
-                instructions,
-                request,
-                schema,
-            )
-            .await
+            openai_compatible(choice.provider, OPENROUTER_BASE, model, instructions, request, schema).await
         }
     }
 }
@@ -602,18 +606,62 @@ async fn openai_compatible(
     chat_answer(provider, &reply)
 }
 
-/// The JSON answer in a chat completion from OpenAI or OpenRouter.
+/// `schema` with each enum that allows null written as `anyOf`. Gemini documents enums of strings
+/// and numbers only, and `anyOf` for a choice between two types.
+fn gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Array(items) => items.iter().map(gemini_schema).collect(),
+        Value::Object(fields) => {
+            let mut fields = fields.clone();
+            if let Some(Value::Array(mut options)) = fields.get("enum").cloned()
+                && options.contains(&Value::Null)
+            {
+                options.retain(|option| !option.is_null());
+                let mut kind = fields.remove("type").unwrap_or(json!(["string", "null"]));
+                if let Value::Array(kinds) = &mut kind {
+                    kinds.retain(|kind| kind != "null");
+                    if let [only] = &kinds[..] {
+                        kind = only.clone();
+                    }
+                }
+                fields.remove("enum");
+                fields.insert(
+                    "anyOf".to_owned(),
+                    json!([{ "type": kind, "enum": options }, { "type": "null" }]),
+                );
+                return Value::Object(fields);
+            }
+            fields
+                .into_iter()
+                .map(|(name, value)| (name, gemini_schema(&value)))
+                .collect()
+        }
+        other => other.clone(),
+    }
+}
+
+/// The JSON answer in a chat completion from OpenAI or a provider that copies its form.
 pub fn chat_answer(provider: Provider, reply: &Value) -> Result<Value, String> {
     let message = &reply["choices"][0]["message"];
     if let Some(refusal) = message["refusal"].as_str() {
         return Err(format!("the model declined to answer: {refusal}"));
     }
-    let text = message["content"]
-        .as_str()
-        .ok_or_else(|| format!("{}'s reply had no answer", provider.name()))?;
-    serde_json::from_str(text)
+    let text = match &message["content"] {
+        Value::String(text) => text.clone(),
+        // A Mistral model that reasons answers in chunks: its thinking, then the text.
+        Value::Array(chunks) => chunks
+            .iter()
+            .filter(|chunk| chunk["type"] == "text")
+            .filter_map(|chunk| chunk["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Err(format!("{}'s reply had no answer", provider.name()));
+    }
+    serde_json::from_str(&text)
         .ok()
-        .or_else(|| json_object_in(text))
+        .or_else(|| json_object_in(&text))
         .ok_or_else(|| format!("{}'s answer was not JSON", provider.name()))
 }
 
@@ -657,15 +705,18 @@ pub async fn check(provider: Provider, model: &str) -> Status {
             .map(|_| "key works".to_owned()),
             Err(error) => Err(error),
         },
-        Provider::OpenAi | Provider::OpenRouter => match key_for(provider).await {
+        Provider::OpenAi | Provider::Gemini | Provider::Mistral | Provider::OpenRouter => match key_for(provider).await
+        {
             Ok(key) => {
-                let url = if provider == Provider::OpenAi {
-                    "https://api.openai.com/v1/models"
-                } else {
-                    "https://openrouter.ai/api/v1/key"
+                let url = match provider {
+                    Provider::OpenAi => format!("{OPENAI_BASE}/models"),
+                    Provider::Gemini => format!("{GEMINI_BASE}/models"),
+                    Provider::Mistral => format!("{MISTRAL_BASE}/models"),
+                    // OpenRouter lists its models without a key, so it is asked about the key.
+                    _ => format!("{OPENROUTER_BASE}/key"),
                 };
                 let authorization = format!("Bearer {}", key.reveal());
-                http::get(provider.name(), url, &[("Authorization", &authorization)])
+                http::get(provider.name(), &url, &[("Authorization", &authorization)])
                     .await
                     .map(|_| "key works".to_owned())
             }
@@ -762,6 +813,47 @@ mod tests {
             chat_answer(Provider::OpenRouter, &refused)
                 .unwrap_err()
                 .contains("declined")
+        );
+    }
+
+    #[test]
+    fn the_text_is_read_after_a_mistral_models_thinking() {
+        let reply = json!({ "choices": [{ "message": { "content": [
+            { "type": "thinking", "thinking": [{ "type": "text", "text": "{\"ok\": false}?" }] },
+            { "type": "text", "text": "{\"ok\": " },
+            { "type": "text", "text": "true}" }
+        ]}}]});
+        assert_eq!(chat_answer(Provider::Mistral, &reply), Ok(json!({ "ok": true })));
+
+        let only_thinking =
+            json!({ "choices": [{ "message": { "content": [{ "type": "thinking", "thinking": [] }] } }] });
+        assert_eq!(
+            chat_answer(Provider::Mistral, &only_thinking),
+            Err("Mistral's reply had no answer".to_owned())
+        );
+    }
+
+    #[test]
+    fn gemini_gets_no_null_inside_an_enum() {
+        let schema = json!({ "type": "object", "properties": {
+            "priority": { "type": ["string", "null"], "enum": ["high", "low", null], "description": "how soon" },
+            "kind": { "type": "string", "enum": ["task"] },
+            "date": { "type": ["string", "null"] },
+            "people": { "type": "array", "items": { "type": ["string", "null"], "enum": ["1st", null] } }
+        }, "required": ["priority"], "additionalProperties": false });
+        assert_eq!(
+            gemini_schema(&schema),
+            json!({ "type": "object", "properties": {
+                "priority": {
+                    "anyOf": [{ "type": "string", "enum": ["high", "low"] }, { "type": "null" }],
+                    "description": "how soon"
+                },
+                "kind": { "type": "string", "enum": ["task"] },
+                "date": { "type": ["string", "null"] },
+                "people": { "type": "array", "items": {
+                    "anyOf": [{ "type": "string", "enum": ["1st"] }, { "type": "null" }]
+                } }
+            }, "required": ["priority"], "additionalProperties": false })
         );
     }
 

@@ -701,7 +701,7 @@ impl fmt::Display for FillError {
                 f,
                 "{system} shows the application only to a signed-in account, and Maverick has no {system} \
                  sign-in stored. To store one, run `security add-generic-password -s {service} -a <email> -w` \
-                 in Terminal and type the password at the prompt. Then click Fill form again. \
+                 in Terminal and type the password at the prompt. Then click Let Maverick finish. \
                  Or sign in to {system} in that tab yourself."
             ),
             Self::Changed(what_happened) | Self::Busy(what_happened) | Self::SignIn(what_happened) => {

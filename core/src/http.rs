@@ -58,15 +58,25 @@ pub async fn request(
         serde_json::from_str(&reply).map_err(|_| format!("{service} answered with status {status} and no JSON"))?
     };
     if !(200..300).contains(&status) {
-        let message = json["error"]["message"]
-            .as_str()
-            .or(json["error"].as_str())
-            .or(json["error_description"].as_str())
-            .or(json["errorMessage"].as_str())
-            .unwrap_or("no reason given");
+        let message = reason(&json).unwrap_or("no reason given");
         return Err(format!("{service} answered with status {status}: {message}"));
     }
     Ok(json)
+}
+
+/// Why a service refused a call, from the forms the services Maverick uses give it in.
+fn reason(reply: &Value) -> Option<&str> {
+    // Gemini's chat endpoint puts its error in a list.
+    let reply = reply.get(0).unwrap_or(reply);
+    reply["error"]["message"]
+        .as_str()
+        .or(reply["error"].as_str())
+        .or(reply["error_description"].as_str())
+        .or(reply["errorMessage"].as_str())
+        // Mistral gives a sentence, or a list of what is wrong with the request.
+        .or(reply["detail"].as_str())
+        .or(reply["detail"][0]["msg"].as_str())
+        .or(reply["message"].as_str())
 }
 
 /// Runs curl with its options on standard input, and returns the status and the body.
@@ -141,7 +151,33 @@ pub fn form_encoded(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_refusal_is_read_from_each_services_form() {
+        for (reply, said) in [
+            (json!({ "error": { "message": "bad key" } }), Some("bad key")),
+            (
+                json!([{ "error": { "code": 400, "message": "bad key" } }]),
+                Some("bad key"),
+            ),
+            (json!({ "detail": "Invalid API Key" }), Some("Invalid API Key")),
+            (
+                json!({ "detail": [{ "msg": "Field required" }] }),
+                Some("Field required"),
+            ),
+            (
+                json!({ "object": "error", "message": "Invalid model" }),
+                Some("Invalid model"),
+            ),
+            (json!({}), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(reason(&reply), said, "{reply}");
+        }
+    }
 
     #[test]
     fn config_values_and_form_fields_are_escaped() {

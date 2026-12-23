@@ -26,21 +26,6 @@ pub enum Latency {
     Failed(String),
 }
 
-/// The latest run of the form filler.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Fill {
-    Idle,
-    Running { title: String },
-    Done { title: String, report: Report },
-    Failed { title: String, reason: String },
-}
-
-/// What a fill run is about, so a view can tell whether the run belongs to the row it shows.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Subject {
-    Tab(ConnectionId, i32),
-}
-
 /// An application the user submitted in this run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
@@ -81,11 +66,7 @@ pub struct Browser {
     measured: Vec<ConnectionId>,
     measures: u64,
     extension_is_outdated: bool,
-    fill: Fill,
-    subject: Option<Subject>,
     queue: Queue,
-    /// The tab the last finished fill left its form in.
-    filled_tab: Option<Tab>,
     state: BrowserState,
     latency: Latency,
     failure: Option<String>,
@@ -152,10 +133,7 @@ impl Browser {
             measured: Vec::new(),
             measures: 0,
             extension_is_outdated: false,
-            fill: Fill::Idle,
-            subject: None,
             queue,
-            filled_tab: None,
             latency: Latency::Measuring,
             failure: None,
             asks_if_closed: true,
@@ -293,91 +271,6 @@ impl Browser {
             let entry = Activity::now(address, &run.title, kind, what);
             self.log(entry, cx);
         }
-    }
-
-    #[cfg(test)]
-    pub fn fill(&self) -> &Fill {
-        &self.fill
-    }
-
-    /// The latest fill run, when it is about `subject`.
-    pub fn fill_of(&self, subject: &Subject) -> Option<&Fill> {
-        (self.subject.as_ref() == Some(subject) && self.fill != Fill::Idle).then_some(&self.fill)
-    }
-
-    /// Fills the application form in a tab with the standard answers. It never submits the form.
-    pub fn fill_form(&mut self, tab: &Tab, cx: &mut Context<Self>) {
-        let subject = Subject::Tab(tab.connection, tab.tab.id);
-        self.start_fill(tab.tab.title.clone(), subject, Target::Tab(tab.clone()), cx);
-    }
-
-    fn start_fill(&mut self, title: String, subject: Subject, target: Target, cx: &mut Context<Self>) {
-        if matches!(self.fill, Fill::Running { .. }) {
-            return;
-        }
-        self.fill = Fill::Running { title: title.clone() };
-        self.subject = Some(subject);
-        let address_of_tab = match &target {
-            Target::Tab(tab) | Target::HandedBack(tab) => tab.tab.url.clone(),
-            Target::Posting { address, .. } => address.clone(),
-        };
-        self.filled_tab = None;
-        cx.notify();
-        let filled = self.background.spawn(fill_form(
-            self.bridge.clone(),
-            title.clone(),
-            target,
-            self.answers_file.clone(),
-            Arc::new(AtomicBool::new(false)),
-            false,
-            |_| {},
-        ));
-        cx.spawn(async move |this, cx| {
-            let (fill, filled) = match filled.await {
-                Ok(Ok(filled)) => (
-                    Fill::Done {
-                        title: title.clone(),
-                        report: filled.report.clone(),
-                    },
-                    Some(filled),
-                ),
-                Ok(Err(stopped)) => (
-                    Fill::Failed {
-                        title,
-                        reason: stopped.reason,
-                    },
-                    None,
-                ),
-                Err(error) => (
-                    Fill::Failed {
-                        title,
-                        reason: error.to_string(),
-                    },
-                    None,
-                ),
-            };
-            this.update(cx, |this, cx| {
-                if let Fill::Failed { title, reason } = &fill {
-                    let entry = Activity::now(&address_of_tab, title, ActivityKind::Failed, reason.clone());
-                    this.log(entry, cx);
-                }
-                this.fill = fill;
-                if let Some(filled) = filled {
-                    this.filled_tab = Some(filled.tab.clone());
-                    let (what, detail) = crate::report::logged(&filled.report);
-                    let entry =
-                        Activity::now(&filled.address, &filled.title, ActivityKind::Filled, what).with_detail(detail);
-                    this.log(entry, cx);
-                    match filled.sent {
-                        Some(Sent::Confirmed) => this.record_submitted(filled.title, filled.address, true, cx),
-                        _ => this.watch_for_submit(filled.system, filled.tab, filled.title, filled.address, cx),
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Waits for the user to submit the form in `tab`, then records the application.
@@ -683,7 +576,6 @@ impl Browser {
         self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
             self.bridge.clone(),
-            title.clone(),
             target,
             self.answers_file.clone(),
             may_submit,
@@ -791,14 +683,6 @@ impl Browser {
             .ok();
         })
         .detach();
-    }
-
-    pub fn dismiss_fill(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.fill, Fill::Running { .. }) {
-            self.fill = Fill::Idle;
-            self.subject = None;
-            cx.notify();
-        }
     }
 
     /// How many more postings Maverick could start on right away. None while Chrome is away.
@@ -917,8 +801,6 @@ fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
 
 /// Where the form to fill is.
 enum Target {
-    /// A tab the user already has open.
-    Tab(Tab),
     /// Let Maverick finish after the user completed the missing answers.
     HandedBack(Tab),
     /// A posting's address, to open in a new tab. `active` brings the tab forward.
@@ -932,9 +814,6 @@ struct Filled {
     sent: Option<Sent>,
     system: System,
     tab: Tab,
-    title: String,
-    /// The posting's address.
-    address: String,
 }
 
 /// How a watch on a tab for a submission ended.
@@ -1162,7 +1041,6 @@ async fn submit_in_tab(
 
 async fn fill_form(
     bridge: Arc<Bridge>,
-    title: String,
     target: Target,
     answers_file: Option<PathBuf>,
     may_submit: Arc<AtomicBool>,
@@ -1196,7 +1074,7 @@ async fn fill_form(
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let handed_back = matches!(target, Target::HandedBack(_));
     let (mut tab, form, source) = match target {
-        Target::Tab(tab) | Target::HandedBack(tab) => {
+        Target::HandedBack(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
                 window_id: tab.tab.window_id,
@@ -1357,8 +1235,6 @@ async fn fill_form(
         sent,
         system: resolved_system,
         tab,
-        title,
-        address,
     })
 }
 
