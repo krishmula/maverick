@@ -141,13 +141,14 @@ pub(crate) async fn fill_steps(
                 }
                 Screen::Stale => {
                     break 'screens stopped(
-                        "iCIMS refused the link to the application. Open the posting again and click Fill form.",
+                        "iCIMS refused the link to the application. Open the posting again in that tab, \
+                         then click Let Maverick finish.",
                     );
                 }
                 Screen::Verify => {
                     return Err(FillError::SignIn(
                         "iCIMS sent a link to your email to check the address. Open that link, then click \
-                         Fill form again."
+                         Let Maverick finish."
                             .into(),
                     ));
                 }
@@ -175,7 +176,7 @@ pub(crate) async fn fill_steps(
                     if std::mem::replace(&mut tried.password, true) {
                         return Err(FillError::SignIn(
                             "iCIMS refused your Workday password at sign-in. Sign in in that tab yourself, \
-                             then click Fill form again."
+                             then click Let Maverick finish."
                                 .into(),
                         ));
                     }
@@ -185,7 +186,7 @@ pub(crate) async fn fill_steps(
                 Screen::NewAccount => {
                     if std::mem::replace(&mut tried.account, true) {
                         return Err(FillError::SignIn(
-                            "iCIMS did not take the new account. Finish it in that tab, then click Fill form again."
+                            "iCIMS did not take the new account. Finish it in that tab, then click Let Maverick finish."
                                 .into(),
                         ));
                     }
@@ -206,7 +207,7 @@ pub(crate) async fn fill_steps(
                 Screen::Auth { says } => {
                     return Err(FillError::SignIn(format!(
                         "Maverick stopped at iCIMS's sign-in, which says {says:?}. Finish it in that tab, \
-                         then click Fill form again."
+                         then click Let Maverick finish."
                     )));
                 }
                 Screen::Step { at, of, name } => {
@@ -216,7 +217,7 @@ pub(crate) async fn fill_steps(
                     if holds_a_form_it_cannot_read(page).await? {
                         break 'screens stopped(&format!(
                             "\"{name}\" holds a form of the employer's own, which Maverick cannot fill yet. Fill \
-                             it in the tab and press its button, then click Fill form again"
+                             it in the tab and press its button, then click Let Maverick finish"
                         ));
                     }
                     match new_login(page, sign_ins).await? {
@@ -227,7 +228,8 @@ pub(crate) async fn fill_steps(
                         Login::Refused(rules) => {
                             break 'screens stopped(&format!(
                                 "\"{name}\" asks for a new password, and the site does not take your Workday \
-                                 password. Its rule: {rules:?}. Type a password in the tab, then click Fill form again"
+                                 password. Its rule: {rules:?}. Type a password in the tab, then \
+                                 click Let Maverick finish"
                             ));
                         }
                     }
@@ -245,7 +247,7 @@ pub(crate) async fn fill_steps(
                     if failed > 0 {
                         break 'screens stopped(&format!(
                             "Maverick could not enter {failed} of its answers on \"{name}\". Fix them in the tab, \
-                             then click Fill form again"
+                             then click Let Maverick finish"
                         ));
                     }
                     if open > 0 {
@@ -257,7 +259,7 @@ pub(crate) async fn fill_steps(
                     // This press can send the application, so it needs all that a submit needs.
                     let left_to_you = format!(
                         "This step could send the iCIMS application, so Maverick left the button of \
-                         \"{name}\" to you. Press it, then click Fill form again"
+                         \"{name}\" to you. Press it, then click Let Maverick finish"
                     );
                     if let Some(held) = whole.held_for_the_user() {
                         break 'screens stopped(&format!("{held} {left_to_you}"));
@@ -404,7 +406,7 @@ async fn sign_in(sign_ins: &impl SignIns) -> Result<SignIn, FillError> {
         .map_err(|problem| {
             FillError::SignIn(format!(
                 "Maverick could not read your Workday sign-in from the Keychain, which iCIMS uses too: \
-                 {problem}. Sign in to iCIMS in that tab yourself, then click Fill form again."
+                 {problem}. Sign in to iCIMS in that tab yourself, then click Let Maverick finish."
             ))
         })?
         .ok_or(FillError::SignInNeeded {

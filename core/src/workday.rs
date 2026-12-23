@@ -654,7 +654,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> 
         .map_err(|problem| {
             FillError::SignIn(format!(
                 "Maverick could not read your Workday sign-in from the Keychain: {problem}. \
-                 Sign in to Workday in that tab yourself, then click Fill form again."
+                 Sign in to Workday in that tab yourself, then click Let Maverick finish."
             ))
         })?
         .ok_or(FillError::SignInNeeded {
@@ -679,7 +679,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> 
 
 async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Result<Entry, FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
-    let yourself = "Sign in to Workday in that tab yourself, then click Fill form again.";
+    let yourself = "Sign in to Workday in that tab yourself, then click Let Maverick finish.";
 
     // Account creation can replace the application with a separate login page.
     let application = address_of(page).await?;
@@ -728,7 +728,7 @@ async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Res
         Pressed::Said(wall) => Err(FillError::SignIn(format!(
             "Workday refused the sign-in with {refused}, and then refused to create an account with {}. \
              Maverick tried each once and stopped. Check the email and the password in the Keychain item \
-             {SIGN_IN_SERVICE}, or sign in to Workday in that tab yourself. Then click Fill form again.",
+             {SIGN_IN_SERVICE}, or sign in to Workday in that tab yourself. Then click Let Maverick finish.",
             wall.said()
         ))),
     }
@@ -787,7 +787,7 @@ async fn verify_by_mail(
     sent_since: Option<Timestamp>,
 ) -> Result<(), FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
-    let yourself = "Open the email from Workday and verify, then click Fill form again.";
+    let yourself = "Open the email from Workday and verify, then click Let Maverick finish.";
     let current = address_of(page).await?;
     let since = match sent_since {
         Some(since) => since,
@@ -856,7 +856,7 @@ async fn verify_by_mail(
         Pressed::Nothing => Err(no_answer("Sign In")),
         Pressed::Said(wall) => Err(FillError::SignIn(format!(
             "Maverick opened the link in Workday's verification email, and Workday still did not sign you \
-             in. It shows: {}. Sign in to Workday in that tab yourself, then click Fill form again.",
+             in. It shows: {}. Sign in to Workday in that tab yourself, then click Let Maverick finish.",
             wall.said()
         ))),
     }
@@ -865,7 +865,7 @@ async fn verify_by_mail(
 fn no_answer(button: &str) -> FillError {
     FillError::SignIn(format!(
         "Maverick pressed {button} on Workday once, and Workday showed neither the application nor a message \
-         in {} seconds. Look at the tab before you click Fill form again.",
+         in {} seconds. Look at the tab before you click Let Maverick finish.",
         SIGN_IN_WAIT.as_secs()
     ))
 }
@@ -921,7 +921,7 @@ async fn bring_up(page: &Page, wanted: WallForm) -> Result<(), FillError> {
     }
     Err(FillError::SignIn(
         "Workday shows a sign-in page that Maverick does not know, so it pressed nothing. \
-         Sign in to Workday in that tab yourself, then click Fill form again."
+         Sign in to Workday in that tab yourself, then click Let Maverick finish."
             .into(),
     ))
 }
@@ -972,7 +972,7 @@ async fn type_in(page: &Page, id: &str, what: &str, text: &str) -> Result<(), Fi
     }
     Err(FillError::SignIn(format!(
         "Workday's sign-in form did not take {what} as typed, so Maverick pressed nothing. \
-         Sign in to Workday in that tab yourself, then click Fill form again."
+         Sign in to Workday in that tab yourself, then click Let Maverick finish."
     )))
 }
 
@@ -1001,7 +1001,7 @@ async fn consent(page: &Page, accept_terms: bool) -> Result<bool, FillError> {
         Err(Problem::Page(error)) => Err(during(doing)(error)),
         Err(problem) => Err(FillError::SignIn(format!(
             "Maverick could not tick the consent box of Workday's create-account form: {problem}. \
-             It created no account. Sign in to Workday in that tab yourself, then click Fill form again."
+             It created no account. Sign in to Workday in that tab yourself, then click Let Maverick finish."
         ))),
     }
 }
@@ -1087,7 +1087,7 @@ async fn ready_for_press(page: &Page, typed: &Typed<'_>, doing: &'static str) ->
     }
     Err(FillError::SignIn(
         "Workday drew its sign-in form anew while Maverick typed into it, so Maverick pressed nothing. \
-         Click Fill form again."
+         Click Let Maverick finish."
             .into(),
     ))
 }
@@ -1256,13 +1256,13 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         if failed > 0 {
             break End::Stopped(format!(
                 "Maverick stopped on \"{}\": it could not enter {failed} of its answers there. \
-                 Fix them in the tab, then click Fill form again.",
+                 Fix them in the tab, then click Let Maverick finish.",
                 at.step
             ));
         }
         if let Some(wrong) = wrong_country(page, country.as_deref(), &answers.phone).await? {
             break End::Stopped(format!(
-                "Maverick stopped on \"{}\": {wrong} Fix this in the tab, then click Fill form again.",
+                "Maverick stopped on \"{}\": {wrong} Fix this in the tab, then click Let Maverick finish.",
                 at.step
             ));
         }
@@ -1311,7 +1311,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
                     }
                 }
                 break End::Stopped(format!(
-                    "Workday did not take \"{}\": {} Fix this in the tab, then click Fill form again.",
+                    "Workday did not take \"{}\": {} Fix this in the tab, then click Let Maverick finish.",
                     at.step,
                     errors.join(" ")
                 ));
@@ -1319,7 +1319,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             Moved::Nowhere => {
                 break End::Stopped(format!(
                     "Maverick pressed \"{NEXT}\" on \"{}\", and the page did not change in {} seconds. \
-                     Look at the tab before you click Fill form again.",
+                     Look at the tab before you click Let Maverick finish.",
                     at.step,
                     PAGE_WAIT.as_secs()
                 ));

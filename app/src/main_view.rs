@@ -1,53 +1,44 @@
-//! The main window: a bar, the band, and either a list beside a detail pane or the steps to connect Chrome.
+//! The main window: a bar, the band, and the view the bar has open.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::list::{List, ListEvent, ListState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{IndexPath, Theme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     canvas, div, fill, img, point, px, size,
 };
-use maverick_core::apply::System;
-use maverick_core::bridge::{BrowserState, Tab};
+use maverick_core::bridge::BrowserState;
 
 use gpui_kit::TestSupportExt as _;
 
 use crate::activity::ActivityView;
 use crate::band::{Band, Mark};
 use crate::board::{Board, Entry};
-use crate::browser::{Browser, Fill, Latency, Subject};
+use crate::browser::{Browser, Latency};
 use crate::connections::Connections;
 use crate::connections::OpenSetup;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
 use crate::motion;
 use crate::outreach::{OutreachView, PostsEvent};
-use crate::pane_widths::Pane;
-use crate::report;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
 use crate::setup::{Finished, Setup};
-use crate::tabs::{TabList, host_of};
 use crate::ui::{self, Palette, Signal};
-use maverick_core::platform::Platform;
 
 /// How often the band redraws while the window is in front.
 const FRAME: Duration = Duration::from_millis(66);
 const BAR_HEIGHT: f32 = 40.0;
 const BAND_HEIGHT: f32 = 164.0;
-/// The widest the detail pane gets. A wider window gives the rest to the list.
-const PANE_WIDTH: f32 = 620.0;
 /// How many jobs the band tracks besides the target.
 const TRACKED: usize = 6;
 
 /// Which list the window shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Showing {
-    Tabs,
     /// The postings to approve or skip, the people to reach at each, and the applications sent.
     Jobs,
     /// What is due in TickTick.
@@ -67,7 +58,6 @@ pub struct MainView {
     showing: Showing,
     icon: AppIcon,
     icon_file: Option<PathBuf>,
-    tabs: Entity<ListState<TabList>>,
     board: Entity<Board>,
     mav: Entity<Mav>,
     outreach: Entity<OutreachView>,
@@ -102,7 +92,6 @@ impl MainView {
         let Lists { cells, board } = lists;
         // A first start opens the guide, so a new user sets up a model before anything needs one.
         let showing = if first_run { Showing::Setup } else { Showing::Jobs };
-        let tabs = cx.new(|cx| ListState::new(TabList::new(browser.clone()), window, cx).searchable(true));
         let background = browser.read(cx).background();
         let database = browser.read(cx).database();
         let answers = browser.read(cx).answers_file();
@@ -135,8 +124,7 @@ impl MainView {
                     }
                 },
             ),
-            cx.observe_in(&browser, window, |this, browser, window, cx| {
-                this.show_current_tabs(window, cx);
+            cx.observe(&browser, |this, browser, cx| {
                 // The Chrome square beats when what Chrome reports changes: its tabs or the round trip.
                 let browser_now = browser.read(cx);
                 let said = format!("{:?} {:?}", browser_now.state(), browser_now.latency());
@@ -148,17 +136,6 @@ impl MainView {
                     this.band.mark_applied(&sent.address);
                 }
                 this.offer_follow_ups(cx);
-                cx.notify();
-            }),
-            cx.subscribe_in(&tabs, window, |this, tabs, event: &ListEvent, window, cx| {
-                if let ListEvent::Confirm(ix) = event
-                    && let Some(tab) = tabs.read(cx).delegate().tab_at(*ix).cloned()
-                {
-                    this.browser.update(cx, |browser, cx| browser.activate(&tab, cx));
-                    // A click moves focus to the row. Typing should always search.
-                    tabs.update(cx, |tabs, cx| tabs.focus(window, cx));
-                }
-                // The detail pane follows the selection.
                 cx.notify();
             }),
             // The band follows the selected posting.
@@ -187,7 +164,6 @@ impl MainView {
             showing,
             icon,
             icon_file,
-            tabs,
             board,
             mav,
             outreach,
@@ -205,29 +181,13 @@ impl MainView {
             _subscriptions,
             _drift,
         };
-        view.show_current_tabs(window, cx);
         view.show(showing, window, cx);
         view
-    }
-
-    /// Copies the browser's tabs into the list and keeps a row selected, so Enter always has a target.
-    fn show_current_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tabs = match self.browser.read(cx).state() {
-            BrowserState::Connected { tabs } => tabs.clone(),
-            BrowserState::Disconnected => Vec::new(),
-        };
-        self.tabs.update(cx, |list, cx| {
-            list.delegate_mut().set_tabs(tabs);
-            let shown = list.delegate().len();
-            keep_a_row_selected(list, shown, window, cx);
-            cx.notify();
-        });
     }
 
     fn show(&mut self, showing: Showing, window: &mut Window, cx: &mut Context<Self>) {
         self.showing = showing;
         match showing {
-            Showing::Tabs => self.tabs.update(cx, |tabs, cx| tabs.focus(window, cx)),
             Showing::Jobs => self.board.update(cx, |board, cx| board.focus(window, cx)),
             Showing::Mav => self.mav.update(cx, |mav, cx| {
                 mav.load(cx);
@@ -300,10 +260,6 @@ impl MainView {
                 .into_any_element()
         };
         let sep = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette.line);
-        let tabs = match self.browser.read(cx).state() {
-            BrowserState::Connected { tabs } => Some(tabs.len()),
-            BrowserState::Disconnected => None,
-        };
         TitleBar::new()
             .h(px(BAR_HEIGHT))
             .pr(px(14.))
@@ -337,7 +293,6 @@ impl MainView {
                                     cx,
                                 )
                             })
-                            .child(tab("show-tabs", "Tabs".to_owned(), "tabs", tabs, Showing::Tabs, cx))
                             .child({
                                 let pressing = self.mav.read(cx).pressing();
                                 let name = pressing.map_or("Mav".to_owned(), |due| format!("Mav · {due}"));
@@ -618,9 +573,7 @@ impl MainView {
             title: entry.title.clone(),
         };
         let board = self.board.read(cx);
-        let target = (self.showing == Showing::Jobs)
-            .then(|| board.selected_entry(cx))
-            .flatten();
+        let target = board.selected_entry(cx);
         let tracked = board
             .best(TRACKED, target.map(|entry| entry.address.as_str()), cx)
             .into_iter()
@@ -633,231 +586,6 @@ impl MainView {
             .border_color(palette.line)
             .child(self.band.element(target.map(mark), tracked, cx))
     }
-
-    /// The detail pane: the selected tab, and its fill report once it has one.
-    fn pane(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        match self.tabs.read(cx).delegate().selected_tab().cloned() {
-            Some(tab) => self.tab_pane(&tab, palette, cx),
-            None => v_flex(),
-        }
-    }
-
-    fn tab_pane(&self, tab: &Tab, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        let fill = self
-            .browser
-            .read(cx)
-            .fill_of(&Subject::Tab(tab.connection, tab.tab.id))
-            .cloned();
-        let host = host_of(&tab.tab.url);
-        let platform = Platform::of(&tab.tab.url);
-        let tag = if System::configured(&tab.tab.url).is_some() {
-            format!("{host} / {}", platform.name())
-        } else {
-            host.to_owned()
-        };
-        let title = if tab.tab.title.is_empty() {
-            &tab.tab.url
-        } else {
-            &tab.tab.title
-        };
-        let shows = if tab.tab.active {
-            "in front in its window"
-        } else {
-            "behind another tab"
-        };
-        let facts = [("address", tab.tab.url.clone()), ("chrome", shows.to_owned())];
-        let note = match &fill {
-            Some(Fill::Running { .. }) => "filling. nothing gets submitted.",
-            Some(Fill::Done { .. }) => "you click submit.",
-            Some(_) => "nothing was submitted.",
-            None => "enter switches chrome to this tab.",
-        };
-        v_flex()
-            .size_full()
-            .child(header(&tag, title, None, palette))
-            .children(self.pane_body(fill.as_ref(), &facts, palette))
-            .child(self.footer(None, fill.as_ref(), note, palette, cx))
-    }
-
-    /// The middle of the detail pane: the fill report when there is one, the row's facts when not.
-    fn pane_body(&self, fill: Option<&Fill>, facts: &[(&str, String)], palette: &Palette) -> Vec<AnyElement> {
-        let scroll = |id: &'static str, content: Div| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px_4()
-                .py_3()
-                .child(content)
-                .into_any_element()
-        };
-        let said = |signal: Signal, title: &str, why: &str| {
-            h_flex()
-                .items_start()
-                .gap(px(9.))
-                .child(ui::square(palette.signal(signal)).mt(px(7.)))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(ui::serif(title.to_owned()).text_color(palette.ink))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .text_color(palette.muted)
-                                .child(SharedString::from(why.to_owned())),
-                        ),
-                )
-        };
-        match fill {
-            Some(Fill::Done { report, .. }) => vec![
-                div()
-                    .flex_none()
-                    .px_4()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(palette.line)
-                    .child(report::form_map(report, palette))
-                    .into_any_element(),
-                scroll("fill-report", report::sections(report, palette)),
-            ],
-            Some(Fill::Running { .. }) => vec![scroll(
-                "fill-report",
-                said(
-                    Signal::Yours,
-                    "Filling the form in Chrome",
-                    "Maverick answers what your standard answers and facts cover.",
-                ),
-            )],
-            Some(Fill::Failed { reason, .. }) => vec![scroll(
-                "fill-report",
-                said(Signal::Failed, "Maverick could not fill this form", reason),
-            )],
-            Some(Fill::Idle) | None => vec![scroll("facts", ui::facts(facts, palette))],
-        }
-    }
-
-    /// The foot of the detail pane: the user's move, a way to put a report away, and a reminder.
-    fn footer(
-        &self,
-        primary: Option<AnyElement>,
-        fill: Option<&Fill>,
-        note: &str,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let closable = matches!(fill, Some(Fill::Done { .. } | Fill::Failed { .. }));
-        h_flex()
-            .flex_none()
-            .gap_3()
-            .px_4()
-            .py(px(10.))
-            .min_h(px(46.))
-            .border_t_1()
-            .border_color(palette.line)
-            .children(primary)
-            .children(closable.then(|| {
-                ui::button("close-fill-report", "Close", ui::quiet_face("close", palette)).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.browser.update(cx, |browser, cx| browser.dismiss_fill(cx));
-                    },
-                ))
-            }))
-            .child(
-                ui::serif(note.to_owned())
-                    .ml_auto()
-                    .text_size(px(13.5))
-                    .text_color(palette.muted),
-            )
-    }
-
-    fn connect_guide(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let step = |text: &'static str| ui::serif(text).text_color(palette.ink);
-        let guide = v_flex()
-            .id("connect-guide")
-            .w_full()
-            .max_w(px(560.))
-            .mx_auto()
-            .p_8()
-            .gap_3()
-            .child(h_flex().child(ui::boxed("chrome not connected", palette.faint)))
-            .child(
-                div()
-                    .font_family(ui::SERIF)
-                    .text_size(px(26.))
-                    .line_height(px(30.))
-                    .text_color(palette.ink)
-                    .child("Connect Chrome"),
-            );
-        match self.browser.read(cx).extension_dir() {
-            Err(reason) => guide
-                .child(
-                    h_flex()
-                        .items_start()
-                        .gap(px(9.))
-                        .child(ui::square(palette.signal(Signal::Failed)).mt(px(7.)))
-                        .child(ui::serif(reason.to_owned()).flex_1().text_color(palette.ink)),
-                )
-                .into_any_element(),
-            Ok(folder) => {
-                let folder = folder.to_owned();
-                guide
-                    .child(step(
-                        "1. Open chrome://extensions in Chrome and turn on Developer mode.",
-                    ))
-                    .child(step("2. Show the extension folder, then drag it onto that page."))
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .p_2()
-                            .border_1()
-                            .border_color(palette.line)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .text_color(palette.muted)
-                                    .child(SharedString::from(folder.display().to_string())),
-                            )
-                            .child(
-                                ui::button(
-                                    "show-extension-folder",
-                                    "Show folder",
-                                    ui::primary_face("show folder", None, palette),
-                                )
-                                .on_click(move |_, _, cx| cx.reveal_path(&folder)),
-                            ),
-                    )
-                    .child(
-                        ui::serif(
-                            "This screen changes to your lists as soon as Chrome connects. \
-                             If the extension is already loaded, Chrome reconnects within 30 seconds.",
-                        )
-                        .text_size(px(13.5))
-                        .text_color(palette.muted),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
-}
-
-/// Keeps the selection on a row that exists, so Enter always has a target.
-fn keep_a_row_selected<D: gpui_kit::component::list::ListDelegate>(
-    list: &mut ListState<D>,
-    shown: usize,
-    window: &mut Window,
-    cx: &mut Context<ListState<D>>,
-) {
-    let selected = match list.selected_index() {
-        _ if shown == 0 => None,
-        Some(ix) if ix.row < shown => Some(ix),
-        _ => Some(IndexPath::default()),
-    };
-    list.set_selected_index(selected, window, cx);
 }
 
 /// The head of the detail pane: where the row is from, its name, and its score when it has one.
@@ -914,16 +642,8 @@ fn grid(color: gpui_kit::Hsla) -> impl IntoElement {
 }
 
 impl Render for MainView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let available = window.viewport_size().width - ui::DIVIDER_WIDTH;
-        let pane_max = (available * 0.68).clamp(px(280.), px(900.));
-        let pane_default = (available * 0.52).min(px(PANE_WIDTH));
-        let pane_width = Pane::Details
-            .width(cx)
-            .unwrap_or(pane_default)
-            .clamp(px(280.), pane_max);
-        let connected = matches!(self.browser.read(cx).state(), BrowserState::Connected { .. });
         v_flex()
             .relative()
             .size_full()
@@ -936,54 +656,21 @@ impl Render for MainView {
             .child(self.bar(&palette, cx))
             .children(self.notices(&palette, cx))
             // The band tracks jobs, so the Mav view leaves it out.
-            .children(matches!(self.showing, Showing::Jobs | Showing::Tabs).then(|| self.band(&palette, cx)))
-            .child(if self.showing == Showing::Jobs {
-                div().flex_1().min_h_0().child(self.board.clone()).into_any_element()
-            } else if self.showing == Showing::Mav {
-                div().flex_1().min_h_0().child(self.mav.clone()).into_any_element()
-            } else if self.showing == Showing::Posts {
-                div().flex_1().min_h_0().child(self.outreach.clone()).into_any_element()
-            } else if self.showing == Showing::Activity {
-                div().flex_1().min_h_0().child(self.activity.clone()).into_any_element()
-            } else if self.showing == Showing::Settings {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.connections.clone())
-                    .into_any_element()
-            } else if self.showing == Showing::Setup {
-                div().flex_1().min_h_0().child(self.setup.clone()).into_any_element()
-            } else if connected {
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(List::new(&self.tabs).search_placeholder("search tabs")),
-                    )
-                    .child(ui::pane_divider(
-                        Pane::Details,
-                        pane_width,
-                        px(280.)..=pane_max,
-                        true,
-                        &palette,
-                        cx,
-                    ))
-                    .child(div().flex_none().w(pane_width).h_full().child(self.pane(&palette, cx)))
-                    .into_any_element()
-            } else {
-                self.connect_guide(&palette, cx)
-            })
+            .children((self.showing == Showing::Jobs).then(|| self.band(&palette, cx)))
+            .child(div().flex_1().min_h_0().child(match self.showing {
+                Showing::Jobs => self.board.clone().into_any_element(),
+                Showing::Mav => self.mav.clone().into_any_element(),
+                Showing::Posts => self.outreach.clone().into_any_element(),
+                Showing::Activity => self.activity.clone().into_any_element(),
+                Showing::Settings => self.connections.clone().into_any_element(),
+                Showing::Setup => self.setup.clone().into_any_element(),
+            }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -999,9 +686,8 @@ mod tests {
 
     use super::MainView;
     use crate::board::BoardData;
-    use crate::browser::{Browser, Fill};
+    use crate::browser::Browser;
     use crate::icon::AppIcon;
-    use crate::tabs::{fill_button_id, row_id};
 
     /// Stands in for Chrome on the other end of the bridge.
     struct FakeBrowser(UnixStream);
@@ -1014,26 +700,6 @@ mod tests {
                 .unwrap();
             self.0.write_all(&body).unwrap();
         }
-
-        fn next_request(&mut self, wait: Duration) -> Option<Value> {
-            self.0.set_read_timeout(Some(wait)).unwrap();
-            let mut length = [0u8; 4];
-            self.0.read_exact(&mut length).ok()?;
-            let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
-            self.0.read_exact(&mut body).unwrap();
-            Some(serde_json::from_slice(&body).unwrap())
-        }
-
-        /// Reads requests until one is not a latency ping.
-        fn next_command(&mut self, wait: Duration) -> Option<Value> {
-            loop {
-                let request = self.next_request(wait)?;
-                if request["method"] != "ping" {
-                    return Some(request);
-                }
-                self.send(json!({ "kind": "result", "id": request["id"], "value": null }));
-            }
-        }
     }
 
     fn wait_until(what: &str, reached: impl Fn() -> bool) {
@@ -1042,14 +708,6 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
-    }
-
-    fn open_main_window(
-        bridge: &Arc<Bridge>,
-        runtime: &tokio::runtime::Runtime,
-        cx: &mut TestAppContext,
-    ) -> gpui_kit::AnyWindowHandle {
-        open_window_with_answers(bridge, runtime, None, BoardData::default(), cx).0
     }
 
     fn open_window_with_icon_file(icon_file: PathBuf, cx: &mut TestAppContext) -> gpui_kit::AnyWindowHandle {
@@ -1067,16 +725,6 @@ mod tests {
             cx,
         )
         .0
-    }
-
-    fn open_window_with_answers(
-        bridge: &Arc<Bridge>,
-        runtime: &tokio::runtime::Runtime,
-        answers_file: Option<PathBuf>,
-        board: BoardData,
-        cx: &mut TestAppContext,
-    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Browser>) {
-        open_window(bridge, runtime, answers_file, board, None, cx)
     }
 
     fn open_window(
@@ -1155,111 +803,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(AppIcon::saved(Some(&icon_file)), AppIcon::Neon);
-    }
-
-    /// Runs the app until the form filler stops, and returns how it ended.
-    fn fill_ended(browser: &gpui_kit::Entity<Browser>, cx: &mut TestAppContext) -> Fill {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            let fill = browser.read_with(cx, |browser, _| browser.fill().clone());
-            if !matches!(fill, Fill::Running { .. }) {
-                return fill;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for the form filler");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    #[gpui_kit::test]
-    fn fill_form_shows_on_an_application_tab_and_reports_why_it_could_not_run(cx: &mut TestAppContext) {
-        // The filler finishes on the bridge's thread, which the test scheduler otherwise forbids.
-        cx.executor().allow_parking();
-        let scratch = tempfile::tempdir().unwrap();
-        let socket = scratch.path().join("bridge.sock");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let bridge: Arc<Bridge> = Bridge::new();
-        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
-        let mut chrome = FakeBrowser(UnixStream::connect(&socket).unwrap());
-        let posting = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455";
-        chrome.send(json!({ "kind": "tabs", "tabs": [
-            { "id": 21, "windowId": 5, "title": "Backend Engineer @ Example Co", "url": posting, "active": false },
-            { "id": 22, "windowId": 5, "title": "Careers", "url": "https://careers.example.com/jobs/42", "active": true },
-            { "id": 23, "windowId": 5, "title": "Settings", "url": "chrome://settings/", "active": false },
-        ] }));
-        wait_until(
-            "the bridge holds three tabs",
-            || matches!(bridge.state(), BrowserState::Connected { tabs } if tabs.len() == 3),
-        );
-        let answers_file = scratch.path().join("answers.json");
-        let (window, browser) =
-            open_window_with_answers(&bridge, &runtime, Some(answers_file.clone()), BoardData::default(), cx);
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            // The window opens on the Jobs tab.
-            window.click("show-tabs", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find(fill_button_id(1, 21)).label(), Some("Fill form"));
-            // Any HTTP(S) job tab now offers Fill form via the general filler; browser chrome tabs do not.
-            assert_eq!(window.find(fill_button_id(1, 22)).label(), Some("Fill form"));
-            // This Chrome never said its extension version, as versions before 0.3.0 do not.
-            assert!(browser.read(cx).extension_is_outdated());
-            assert!(window.try_find(fill_button_id(1, 23)).is_none());
-            assert!(window.try_find("close-fill-report").is_none());
-            window.click(fill_button_id(1, 21), cx);
-        })
-        .unwrap();
-        let Fill::Failed { title, reason } = fill_ended(&browser, cx) else {
-            panic!("the fill cannot run without an answers file");
-        };
-        assert_eq!(title, "Backend Engineer @ Example Co");
-        assert!(reason.starts_with("could not read"), "unexpected reason: {reason}");
-
-        std::fs::write(
-            &answers_file,
-            r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/tmp/ada.pdf" }"#,
-        )
-        .unwrap();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("close-fill-report", cx);
-            window.render_frame(cx);
-            assert!(window.try_find("close-fill-report").is_none());
-            window.click(fill_button_id(1, 21), cx);
-        })
-        .unwrap();
-        // Chrome is asked to bring the tab forward, then to attach. Here Chrome refuses the attach.
-        let mut asked = Vec::new();
-        while asked.last().map(String::as_str) != Some("debugger.attach") {
-            let request = chrome
-                .next_command(Duration::from_secs(5))
-                .expect("the fill reaches Chrome");
-            assert_eq!(request["tabId"], json!(21));
-            asked.push(request["method"].as_str().unwrap().to_owned());
-            let reply = match asked.last().unwrap().as_str() {
-                "debugger.attach" => json!({ "kind": "error", "id": request["id"], "message": "Chrome said no" }),
-                _ => json!({ "kind": "result", "id": request["id"], "value": null }),
-            };
-            chrome.send(reply);
-        }
-        assert!(asked.contains(&"tabs.activate".to_owned()), "asked: {asked:?}");
-        assert_eq!(
-            fill_ended(&browser, cx),
-            Fill::Failed {
-                title: "Backend Engineer @ Example Co".into(),
-                reason: "Chrome said no".into()
-            }
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("close-fill-report").is_some());
-        })
-        .unwrap();
     }
 
     /// The board for postings named `titles`, none decided yet.
@@ -1364,27 +907,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_window_shows_how_to_connect_when_chrome_is_not_connected(cx: &mut TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let window = open_main_window(&Bridge::new(), &runtime, cx);
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            // The window opens on the Jobs tab.
-            window.click("show-tabs", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("show-extension-folder").label(), Some("Show folder"));
-            assert!(window.try_find("measure-latency").is_none());
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn a_click_or_enter_switches_chrome_to_the_chosen_tab(cx: &mut TestAppContext) {
+    fn the_bar_counts_chromes_tabs_and_an_old_extension_is_named(cx: &mut TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
         let socket = scratch.path().join("bridge.sock");
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1397,66 +920,28 @@ mod tests {
 
         let mut chrome = FakeBrowser(UnixStream::connect(&socket).unwrap());
         chrome.send(json!({ "kind": "tabs", "tabs": [
-            { "id": 12, "windowId": 5, "title": "Backend Engineer", "url": "https://jobs.example.com/1", "active": false },
             { "id": 11, "windowId": 5, "title": "Inbox", "url": "https://mail.example.com/", "active": true },
-            { "id": 13, "windowId": 6, "title": "Infra Engineer", "url": "https://jobs.example.com/2", "active": false },
+            { "id": 12, "windowId": 5, "title": "Careers", "url": "https://jobs.example.com/1", "active": false },
         ] }));
         wait_until(
-            "the bridge holds three tabs",
-            || matches!(bridge.state(), BrowserState::Connected { tabs } if tabs.len() == 3),
+            "the bridge holds two tabs",
+            || matches!(bridge.state(), BrowserState::Connected { tabs } if tabs.len() == 2),
         );
-
-        let window = open_main_window(&bridge, &runtime, cx);
+        let (window, browser) = open_window(&bridge, &runtime, None, BoardData::default(), None, cx);
 
         cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            // The window opens on the Jobs tab.
-            window.click("show-tabs", cx);
             window.render_frame(cx);
             let status = window.find("measure-latency").label().map(str::to_owned);
             assert!(
                 status
                     .as_deref()
-                    .is_some_and(|label| label.starts_with("Chrome connected · 3 tabs")),
+                    .is_some_and(|label| label.starts_with("Chrome connected · 2 tabs")),
                 "unexpected status: {status:?}"
             );
-
-            window.click(row_id(1, 12), cx);
+            // This Chrome never said its extension version, as versions before 0.3.0 do not.
+            assert!(browser.read(cx).extension_is_outdated());
+            assert!(window.try_find("show-tabs").is_none());
         })
         .unwrap();
-        let clicked = chrome
-            .next_command(Duration::from_secs(5))
-            .expect("a click asks Chrome to switch tabs");
-        assert_eq!(
-            (clicked["tabId"].clone(), clicked["windowId"].clone()),
-            (json!(12), json!(5))
-        );
-
-        cx.update_window(window, |_, window, cx| {
-            // Typing after a click still searches. Without the filter, Down would land on the inbox.
-            window.input("jobs", cx);
-            window.press("down", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        let switched = chrome
-            .next_command(Duration::from_secs(5))
-            .expect("Chrome is asked to switch tabs");
-        assert_eq!(switched["method"], "tabs.activate");
-        assert_eq!(
-            (switched["tabId"].clone(), switched["windowId"].clone()),
-            (json!(13), json!(6))
-        );
-
-        cx.update_window(window, |_, window, cx| {
-            window.input(" payroll", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert_eq!(
-            chrome.next_command(Duration::from_millis(300)),
-            None,
-            "no tab matches, so Enter does nothing"
-        );
     }
 }

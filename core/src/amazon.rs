@@ -129,7 +129,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                     if std::mem::replace(&mut tried.password, true) {
                         return Err(FillError::SignIn(
                             "Amazon refused the password at sign-in. Sign in in that tab yourself, then click \
-                             Fill form again."
+                             Let Maverick finish."
                                 .into(),
                         ));
                     }
@@ -147,7 +147,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                     if std::mem::replace(&mut tried.code, true) {
                         return Err(FillError::SignIn(
                             "Amazon did not take the code it emailed. Sign in in that tab yourself, then click \
-                             Fill form again."
+                             Let Maverick finish."
                                 .into(),
                         ));
                     }
@@ -157,7 +157,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                         .map_err(|problem| {
                             FillError::SignIn(format!(
                                 "Amazon emailed a sign-in code to {}, and Maverick could not read it: {problem}. \
-                                 Enter it in that tab, then click Fill form again.",
+                                 Enter it in that tab, then click Let Maverick finish.",
                                 sign_in.account
                             ))
                         })?
@@ -165,7 +165,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                             FillError::SignIn(format!(
                                 "Amazon emailed a sign-in code to {}. Maverick reads such codes only from a \
                                  connected Gmail account, and none came there in time. Enter it in that tab, then \
-                                 click Fill form again.",
+                                 click Let Maverick finish.",
                                 sign_in.account
                             ))
                         })?;
@@ -180,13 +180,13 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                 Screen::Auth { says } => {
                     return Err(FillError::SignIn(format!(
                         "Maverick stopped at Amazon's sign-in, which says {says:?}. Finish it in that tab, then \
-                         click Fill form again."
+                         click Let Maverick finish."
                     )));
                 }
                 Screen::Limit => {
                     break 'screens stopped(
                         "Amazon takes at most 10 active applications per account, and yours is at that limit. Withdraw one \
-                         on your Amazon application dashboard, then click Fill form again",
+                         on your Amazon application dashboard, then click Let Maverick finish",
                     );
                 }
                 Screen::Consent => {
@@ -248,7 +248,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                     if failed > 0 {
                         break 'screens stopped(&format!(
                             "Maverick could not enter {failed} of its answers on \"{name}\". Fix them in the tab, \
-                             then click Fill form again"
+                             then click Let Maverick finish"
                         ));
                     }
                     if open > 0 {
@@ -327,7 +327,7 @@ async fn sign_in(sign_ins: &impl SignIns) -> Result<SignIn, FillError> {
         .map_err(|problem| {
             FillError::SignIn(format!(
                 "Maverick could not read your Amazon sign-in from the Keychain: {problem}. Sign in to \
-                 amazon.jobs in that tab yourself, then click Fill form again."
+                 amazon.jobs in that tab yourself, then click Let Maverick finish."
             ))
         })?
         .ok_or(FillError::SignInNeeded {
@@ -577,7 +577,7 @@ async fn refused(page: &Page, key: &str) -> Result<Vec<String>, FillError> {
         }
     }
     Ok(vec![format!(
-        "the page did not move on within {} seconds. Look at the tab before you click Fill form again",
+        "the page did not move on within {} seconds. Look at the tab before you click Let Maverick finish",
         SCREEN_WAIT.as_secs()
     )])
 }

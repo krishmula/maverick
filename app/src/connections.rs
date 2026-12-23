@@ -1890,7 +1890,8 @@ impl Connections {
                 ui::serif(
                     "Maverick fills forms through its browser extension. Open chrome://extensions in Chrome \
                      or any Chromium browser (Arc, Brave, Vivaldi, Edge), turn on Developer mode, then drag \
-                     the extension folder onto that page.",
+                     the extension folder onto that page. If it is already loaded, Chrome reconnects \
+                     within 30 seconds.",
                 )
                 .text_color(palette.muted)
                 .max_w(px(620.)),
