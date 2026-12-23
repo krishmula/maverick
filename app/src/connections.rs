@@ -1706,7 +1706,7 @@ impl Connections {
         let explained = "With Auto-apply on, Maverick applies on its own to each new posting it finds that is \
              ready to apply, on the platforms and at the companies below. It fills the form and presses Submit, \
              and leaves the tab for you when something needs your answer. Postings found before you turned it on \
-             still wait for your approval, and it submits those too once you approve them. LinkedIn messages \
+             wait until you press Apply to backlog in the Jobs tab, or approve them yourself. LinkedIn messages \
              always need your approval.";
         v_flex()
             .gap(px(10.))
@@ -1743,6 +1743,8 @@ impl Connections {
                         if let Err(error) = maverick_core::auto::set_on(&database, !on) {
                             this.problem = Some(format!("Could not save the auto-apply choice: {error}"));
                         }
+                        // The Jobs tab shows the backlog and approves only while it is on.
+                        this.browser.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     })),
             )

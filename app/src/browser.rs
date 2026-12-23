@@ -797,11 +797,13 @@ impl Browser {
         if self.is_connected() { self.queue.room() } else { 0 }
     }
 
-    /// Whether anyone, Auto-apply included, has decided the posting at `address` before.
-    pub fn was_decided(&self, address: &str) -> bool {
+    /// The addresses of postings anyone, Auto-apply included, has decided before.
+    pub fn decided_before(&self) -> HashSet<&str> {
         self.activity
             .iter()
-            .any(|entry| entry.kind == ActivityKind::Decided && entry.address == address)
+            .filter(|entry| entry.kind == ActivityKind::Decided)
+            .map(|entry| entry.address.as_str())
+            .collect()
     }
 
     #[cfg(test)]

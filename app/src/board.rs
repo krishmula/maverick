@@ -244,8 +244,14 @@ impl CompanyFilter {
         let same = |name: &String| name.trim().eq_ignore_ascii_case(company.trim());
         match &self.only {
             Some(only) => same(only),
-            None => !self.hidden.iter().any(same),
+            None => !self.hides(company),
         }
+    }
+
+    pub fn hides(&self, company: &str) -> bool {
+        self.hidden
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(company.trim()))
     }
 
     pub fn is_active(&self) -> bool {
@@ -823,7 +829,7 @@ impl Board {
             cx.observe_in(&browser, window, |this, _, window, cx| {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
-                this.approve_new(window, cx);
+                this.auto_approve(window, cx);
             }),
             cx.observe(&resumes, |_, _, cx| cx.notify()),
             // A check or a draft changes what the cards say about outreach.
@@ -1018,7 +1024,7 @@ impl Board {
             sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
-        self.approve_new(window, cx);
+        self.auto_approve(window, cx);
         cx.notify();
     }
 
@@ -1280,20 +1286,21 @@ impl Board {
         self.decide_links(&links, Decision::Approved, window, cx);
     }
 
-    /// With Auto-apply on, approves the best new postings it covers, as many as can start right
-    /// away. The rest stay in Pending until a form is done, so nothing is lost when Maverick quits.
-    /// A posting anyone decided before, even one taken back with undo, stays with the user.
-    fn approve_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The pending postings Auto-apply covers, new ones and then the backlog, each the best first.
+    /// Both are empty while Auto-apply is off. A posting anyone decided before, even one taken
+    /// back with undo, stays with the user.
+    fn auto_apply_covers<'a>(&self, cx: &'a App) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+        let Some((database, since)) = self
+            .database
+            .as_deref()
+            .and_then(|database| Some((database, auto::on_since(database)?)))
+        else {
+            return Default::default();
+        };
         let browser = self.browser.read(cx);
-        let room = browser.room();
-        let Some(database) = self.database.as_deref().filter(|_| room > 0) else {
-            return;
-        };
-        let Some(since) = auto::on_since(database) else {
-            return;
-        };
+        let decided = browser.decided_before();
         let scope = auto::Scope::load(database);
-        let mut fresh: Vec<&Entry> = self
+        let mut covered: Vec<&Entry> = self
             .list
             .read(cx)
             .delegate()
@@ -1301,16 +1308,30 @@ impl Board {
             .filter(|entry| {
                 entry.decision.is_none()
                     && entry.apply_ready
-                    && entry.found_at >= since
                     && scope.covers(&entry.address, &entry.company)
                     && System::of(&entry.address).is_some()
-                    && !self.filter.hidden.contains(&entry.company)
+                    && !self.filter.hides(&entry.company)
                     && browser.queue().get(&entry.address).is_none()
-                    && !browser.was_decided(&entry.address)
+                    && !decided.contains(entry.address.as_str())
             })
             .collect();
-        fresh.sort_by_key(|entry| std::cmp::Reverse(entry.score));
-        let links: Vec<String> = fresh.iter().take(room).map(|entry| entry.link.clone()).collect();
+        covered.sort_by_key(|entry| std::cmp::Reverse(entry.score));
+        covered.into_iter().partition(|entry| entry.found_at >= since)
+    }
+
+    /// With Auto-apply on, approves the postings it covers, as many as can start right away: new
+    /// ones first, then the backlog when the user started on it. The rest stay in Pending until a
+    /// form is done, so nothing is lost when Maverick quits.
+    fn auto_approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let room = self.browser.read(cx).room();
+        if room == 0 {
+            return;
+        }
+        let (mut covered, backlog) = self.auto_apply_covers(cx);
+        if self.database.as_deref().is_some_and(auto::on_backlog) {
+            covered.extend(backlog);
+        }
+        let links: Vec<String> = covered.iter().take(room).map(|entry| entry.link.clone()).collect();
         if links.is_empty() {
             return;
         }
@@ -1333,6 +1354,18 @@ impl Board {
         }
         self.follow_runs(window, cx);
         self.regroup(window, cx);
+    }
+
+    /// Starts applying to the backlog, or stops before the next posting in it.
+    fn switch_backlog(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(database) = self.database.as_deref() else {
+            return;
+        };
+        if let Err(error) = auto::set_on_backlog(database, on) {
+            self.problem = Some(format!("Could not save the backlog choice: {error}"));
+        }
+        self.auto_approve(window, cx);
+        cx.notify();
     }
 
     /// Records that the user submitted the selected posting's application themselves.
@@ -2270,6 +2303,31 @@ impl Board {
                 )
                 .tip("Fill every application in the queue. Auto-apply controls automatic submission.")
                 .on_click(cx.listener(|this, _, window, cx| this.run_queue(window, cx)))
+                .into_any_element(),
+            );
+        }
+        let backlog = self.auto_apply_covers(cx).1.len();
+        if backlog > 0 {
+            let on = self.database.as_deref().is_some_and(auto::on_backlog);
+            let (name, tip) = if on {
+                (
+                    "Stop backlog",
+                    "Start no more postings from the backlog. Forms already open go on.",
+                )
+            } else {
+                (
+                    "Apply to backlog",
+                    "Apply to every ready posting found before you turned Auto-apply on, a few at a time.",
+                )
+            };
+            controls.push(
+                ui::button(
+                    "apply-backlog",
+                    format!("{name} · {backlog}"),
+                    ui::quiet_face(format!("{} {backlog}", name.to_lowercase()), palette),
+                )
+                .tip(tip)
+                .on_click(cx.listener(move |this, _, window, cx| this.switch_backlog(!on, window, cx)))
                 .into_any_element(),
             );
         }
@@ -3749,6 +3807,19 @@ mod tests {
             assert_eq!(browser.queue().runs().len(), 1);
             assert_eq!(browser.queue().runs()[0].auto_company.as_deref(), Some("Example Co"));
         });
+
+        // The backlog waits for its button, which goes once the last of it is approved.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("apply-backlog").label(), Some("Apply to backlog · 1"));
+            window.click("apply-backlog", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("apply-backlog").is_none());
+        })
+        .unwrap();
+        assert!(auto::on_backlog(&database));
+        wait_until("the backlog is approved", || decisions().len() == 2);
+        assert_eq!(decisions()[&link(1)], Decision::Approved);
     }
 
     #[gpui_kit::test]

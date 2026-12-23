@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Where the switch is kept: a file next to the database that says `off`, or `on` and since when.
+/// Where the switch is kept: a file next to the database that says `off`, or `on`, since
+/// when, and `backlog` while Maverick also applies to the backlog.
 fn switch_file(database: &Path) -> Option<PathBuf> {
     Some(database.parent()?.join("auto-apply-jobs"))
 }
@@ -18,12 +19,25 @@ pub fn is_on(database: &Path) -> bool {
     saved_switch(database).is_some_and(|saved| saved.split_whitespace().next() == Some("on"))
 }
 
-/// When the user turned Auto-apply on, or `None` while it is off. Only postings found since then
-/// are approved without the user, so turning it on never applies to the backlog.
+/// When the user turned Auto-apply on, or `None` while it is off. Postings found before then are
+/// the backlog, which waits until the user starts on it.
 pub fn on_since(database: &Path) -> Option<Timestamp> {
     let saved = saved_switch(database)?;
     let mut words = saved.split_whitespace();
     (words.next() == Some("on")).then(|| words.next()?.parse().ok())?
+}
+
+/// Whether Maverick also applies to the backlog. Turning Auto-apply off ends it.
+pub fn on_backlog(database: &Path) -> bool {
+    is_on(database) && saved_switch(database).is_some_and(|saved| saved.split_whitespace().nth(2) == Some("backlog"))
+}
+
+/// Starts or stops applying to the backlog. It does nothing while Auto-apply is off.
+pub fn set_on_backlog(database: &Path, on: bool) -> std::io::Result<()> {
+    let (Some(file), Some(since)) = (switch_file(database), on_since(database)) else {
+        return Ok(());
+    };
+    std::fs::write(file, format!("on {since}{}", if on { " backlog" } else { "" }))
 }
 
 fn saved_switch(database: &Path) -> Option<String> {
@@ -237,8 +251,16 @@ mod tests {
         let before = Timestamp::now();
         set_on(&database, true).unwrap();
         assert!(is_on(&database));
-        assert!(on_since(&database).unwrap() >= before);
+        let since = on_since(&database).unwrap();
+        assert!(since >= before);
+        assert!(!on_backlog(&database));
+        set_on_backlog(&database, true).unwrap();
+        assert!(on_backlog(&database));
+        assert_eq!(on_since(&database), Some(since));
         set_on(&database, false).unwrap();
+        assert!(!on_backlog(&database));
+        set_on_backlog(&database, true).unwrap();
+        assert!(!is_on(&database));
         assert!(!is_on(&database));
         assert_eq!(on_since(&database), None);
     }
