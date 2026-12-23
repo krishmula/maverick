@@ -34,16 +34,13 @@ pub struct Pass {
 }
 
 impl Pass {
-    pub fn apply_ready(&self) -> usize {
-        self.scored
-            .iter()
-            .filter(|posting| {
-                posting
-                    .notes
-                    .as_deref()
-                    .is_some_and(|notes| notes.starts_with(APPLY_READY))
-            })
-            .count()
+    pub fn apply_ready(&self) -> impl Iterator<Item = &Posting> {
+        self.scored.iter().filter(|posting| {
+            posting
+                .notes
+                .as_deref()
+                .is_some_and(|notes| notes.starts_with(APPLY_READY))
+        })
     }
 
     pub fn to_review(&self) -> usize {
@@ -51,7 +48,7 @@ impl Pass {
             .iter()
             .filter(|posting| posting.stage == Stage::Review)
             .count()
-            - self.apply_ready()
+            - self.apply_ready().count()
     }
 
     /// One line for a log or a status bar.
@@ -68,7 +65,7 @@ impl Pass {
         let mut line = format!(
             "{added}; {} scored ({} apply-ready, {} to review)",
             self.scored.len() - failed,
-            self.apply_ready(),
+            self.apply_ready().count(),
             self.to_review()
         );
         if failed > 0 {
