@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::amazon;
-use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered};
+use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, refuses_transcript};
 use crate::ashby;
 use crate::eightfold;
 use crate::generic;
@@ -964,6 +964,27 @@ where
             }
         }
     }
+    // A "no" to sharing the transcript, saved or picked on this form, keeps the file back.
+    let refused = fields.iter().zip(&planned).any(|(field, plan)| match plan {
+        Ok(Answer::YesNo(false)) => refuses_transcript(&field.question.title, "no"),
+        Ok(Answer::Choice(picked)) => refuses_transcript(&field.question.title, picked),
+        _ => false,
+    }) || page.draft.as_ref().is_some_and(|draft| {
+        draft.edits.iter().any(|edit| {
+            let value = edit
+                .value
+                .as_str()
+                .map_or_else(|| edit.value.to_string(), str::to_owned);
+            refuses_transcript(&edit.question, &value)
+        })
+    });
+    if refused {
+        for (field, plan) in fields.iter().zip(&mut planned) {
+            if matches!(plan, Ok(Answer::File(_))) && field.question.role != Some(Role::Resume) {
+                *plan = Err(Unanswered::NeedsUser);
+            }
+        }
+    }
     let mut results = vec![FieldResult::Left(Unanswered::NoRule); fields.len()];
     // A resume upload may populate or redraw the rest of the page.
     let mut order: Vec<_> = (0..fields.len()).collect();
@@ -1226,7 +1247,10 @@ fn model_question(
     control: Option<&generic::ScannedField>,
     retry: Option<&str>,
 ) -> Option<Question> {
-    if !can_try(field, result) || field.question.decision(Default::default()).is_some() {
+    if !can_try(field, result)
+        || matches!(plan, Err(Unanswered::NeedsUser))
+        || field.question.decision(Default::default()).is_some()
+    {
         return None;
     }
     let mut question = field.question.clone();
@@ -1454,6 +1478,7 @@ fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], es
             let for_a_model = fields[index].question.role.is_none_or(Role::takes_a_model_answer);
             let open = fields[index].question.decision(Default::default()).is_none()
                 && planned[index].is_err()
+                && !matches!(planned[index], Err(Unanswered::NeedsUser))
                 && !fields[index].held
                 && for_a_model;
             open && supported && is_written(&fields[index].question, false) == essays

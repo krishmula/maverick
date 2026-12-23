@@ -29,7 +29,8 @@ pub struct Answers {
     pub phone: String,
     #[serde(default)]
     pub resume: PathBuf,
-    /// The user's school transcript. A form that asks for a transcript file takes this one.
+    /// The user's school transcript. A form that asks for a transcript file takes this one, when
+    /// `Standing::share_transcript` allows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<PathBuf>,
     /// As the user would type it into a location search, such as `Springfield, Illinois`.
@@ -179,6 +180,9 @@ pub struct Standing {
     /// Let a company contact the user about its other jobs.
     #[serde(default)]
     pub future_contact: bool,
+    /// Share the saved school transcript with an employer that asks for it on an application.
+    #[serde(default)]
+    pub share_transcript: bool,
     /// Sign Oracle applications with the full legal name.
     #[serde(default)]
     pub oracle_signature: bool,
@@ -648,6 +652,15 @@ impl Question {
         }
     }
 
+    /// Whether this asks for the user's school transcript, or for leave to share it. The user's
+    /// saved permission decides it, never a model on its own.
+    fn asks_about_transcript(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::YesNo | Kind::Choice { .. } | Kind::Choices { .. } | Kind::File | Kind::Unsupported(_)
+        ) && own_words(&self.title).to_lowercase().contains("transcript")
+    }
+
     /// True for a list of bare years under a title that asks for nothing but the graduation year.
     /// The saved education answers it, and no option states anything more.
     fn asks_only_the_graduation_year(&self, title: &str) -> bool {
@@ -850,7 +863,6 @@ impl Question {
             && (has(&[
                 "before ",
                 "after ",
-                " by ",
                 "between ",
                 "until ",
                 "through ",
@@ -858,9 +870,10 @@ impl Question {
                 "at least ",
                 "expire",
                 "valid for",
-            ]) || text
-                .split(|c: char| !c.is_ascii_digit())
-                .any(|n| n.len() == 4 && n.starts_with("20")));
+            ]) || has_possible_deadline(&text)
+                || text
+                    .split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n.len() == 4 && n.starts_with("20")));
         if cutoff
             || has(&[
                 "unrestricted",
@@ -991,6 +1004,28 @@ impl Question {
     }
 }
 
+/// "By" can introduce a source or a deadline. Keep ambiguous uses protected,
+/// and check each occurrence so an explanation cannot hide a later deadline.
+fn has_possible_deadline(text: &str) -> bool {
+    text.match_indices(" by ").any(|(index, _)| {
+        let before = &text[..index];
+        let after = &text[index + " by ".len()..];
+        let source =
+            before.ends_with("as defined") || before.ends_with("as described") || before.ends_with("as specified");
+        let employer = matches!(
+            before.split_whitespace().next_back(),
+            Some("provided" | "sponsored" | "issued")
+        ) && ["the employer", "your employer", "our company", "us"]
+            .iter()
+            .any(|name| {
+                after
+                    .strip_prefix(name)
+                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+            });
+        !source && !employer
+    })
+}
+
 /// True for a question that asks how things are, though it uses the words of an agreement. The
 /// user's facts answer it: whether an old employer binds the user, and whether tools may help
 /// review the application.
@@ -1092,7 +1127,9 @@ impl Answers {
                 .map_err(|_| Unanswered::NeedsUser);
         }
         let decision = question.decision(self.standing);
+        let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
         if decision.is_some()
+            || unshared && question.kind != Kind::File
             || question.asks_about_residence()
                 && matches!(question.kind, Kind::YesNo | Kind::Choice { .. } | Kind::Choices { .. })
         {
@@ -1105,7 +1142,11 @@ impl Answers {
                 })
             });
             let Some(decision) = decision else {
-                return question.kind.answer_from(decided.ok_or(Unanswered::NoRule)?);
+                let open = match unshared {
+                    true => Unanswered::NeedsUser,
+                    false => Unanswered::NoRule,
+                };
+                return question.kind.answer_from(decided.ok_or(open)?);
             };
             let signed = self.name_asked("Full legal name", None);
             let value = decided.or_else(|| match decision {
@@ -1143,9 +1184,12 @@ impl Answers {
         match (&question.kind, question.role) {
             (Kind::File, Some(Role::Resume)) => return Ok(Answer::File(self.resume.clone())),
             (Kind::File, _) => {
-                let asks_for_transcript = own_words(&question.title).to_lowercase().contains("transcript");
-                let transcript = self.transcript.clone().filter(|_| asks_for_transcript);
-                return transcript.map(Answer::File).ok_or(Unanswered::NoRule);
+                let transcript = self.transcript.clone().filter(|_| question.asks_about_transcript());
+                let transcript = transcript.ok_or(Unanswered::NoRule)?;
+                if unshared || self.refuses_transcript() {
+                    return Err(Unanswered::NeedsUser);
+                }
+                return Ok(Answer::File(transcript));
             }
             (Kind::Email, _) => return Ok(Answer::Text(self.email.clone())),
             (Kind::Phone, _) => return Ok(Answer::Text(self.phone.clone())),
@@ -1347,6 +1391,19 @@ impl Answers {
         selected
     }
 
+    /// True when the user answered no to a question about their transcript, in an exact answer or
+    /// for this application. A form can ask that on one page and for the file on the next.
+    fn refuses_transcript(&self) -> bool {
+        let rules = self
+            .rules
+            .iter()
+            .flat_map(|rule| rule.any.iter().map(|phrase| (phrase, &rule.answer)));
+        let given = self.given.iter().map(|given| (&given.question, &given.answer));
+        rules
+            .chain(given)
+            .any(|(question, answer)| refuses_transcript(question, answer))
+    }
+
     /// The answer every matching rule agrees on, if any rule matches.
     fn rule_answer(&self, title: &str) -> Result<Option<&str>, Unanswered> {
         let title = normalized(title);
@@ -1372,6 +1429,13 @@ impl Answers {
             Err(Unanswered::RulesDisagree)
         }
     }
+}
+
+/// True when `answer` says no to a question about the user's transcript.
+pub(crate) fn refuses_transcript(question: &str, answer: &str) -> bool {
+    let answer = normalized(answer);
+    let no = answer == "no" || answer == "false" || answer.starts_with("no,") || answer.starts_with("no ");
+    no && question.to_lowercase().contains("transcript")
 }
 
 /// Today's date where the user is, as `YYYY-MM-DD`.
@@ -2083,6 +2147,88 @@ mod tests {
     }
 
     #[test]
+    fn a_note_beside_a_sponsorship_question_is_no_deadline() {
+        let prompt =
+            "Will you now or in the future require employment visa sponsorship (e.g., H-1B, H-4, TN, OPT, CPT etc.)?";
+        let mut a = answers();
+        a.rules[1].any = vec!["require employment visa sponsorship".into()];
+        for note in [
+            "**If you are currently on OPT, CPT, H-4 Visa you do NOT qualify as a U.S Person status as defined by ITAR**",
+            "As defined by federal law.",
+            "Visa sponsorship provided by the employer.",
+        ] {
+            let q = asked(
+                &format!("{prompt}\n\n{note}"),
+                Kind::Choice {
+                    options: options(&["Yes", "No"]),
+                },
+            );
+            assert_eq!(a.answer(&q), Ok(Answer::Choice("Yes".into())), "{note}");
+        }
+        for note in [
+            "Will your visa be valid by your start date?",
+            "As defined by ITAR, will you qualify by graduation?",
+            "I certify that I am a U.S. person.",
+            "Will your visa expire before June?",
+        ] {
+            let q = asked(&format!("{prompt} {note}"), Kind::YesNo);
+            assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser), "{note}");
+        }
+        let q = asked(
+            prompt,
+            Kind::Choice {
+                options: options(&["Yes, by graduation", "No"]),
+            },
+        );
+        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+    }
+
+    #[test]
+    fn a_transcript_is_shared_only_with_the_users_permission() {
+        let share = asked("Are you willing to share your academic transcripts?", Kind::YesNo);
+        let upload = asked("Unofficial Transcript", Kind::File);
+        let file = Answer::File("/tmp/ada-transcript.pdf".into());
+        let mut a = answers();
+        a.standing.share_transcript = true;
+        assert_eq!(a.answer(&upload), Err(Unanswered::NoRule), "no file is saved");
+        a.transcript = Some("/tmp/ada-transcript.pdf".into());
+        assert_eq!(a.answer(&upload), Ok(file.clone()));
+        assert_eq!(a.answer(&asked("Cover letter", Kind::File)), Err(Unanswered::NoRule));
+        // The model reads the wording, with the permission in its instructions.
+        assert_eq!(a.answer(&share), Err(Unanswered::NoRule));
+
+        // A saved file is not a permission, and neither is a rule about something else.
+        a.standing.share_transcript = false;
+        a.rules.push(Rule {
+            any: vec!["are you willing to".into()],
+            not: vec![],
+            answer: "yes".into(),
+        });
+        for question in [&share, &upload] {
+            assert_eq!(a.answer(question), Err(Unanswered::NeedsUser), "{}", question.title);
+        }
+        a.rules.pop();
+
+        // A "no" to the question keeps the file back too, even with the permission on.
+        a.standing.share_transcript = true;
+        let no = Given {
+            question: share.title.clone(),
+            answer: "no".into(),
+        };
+        a.given.push(no);
+        assert_eq!(a.answer(&share), Ok(Answer::YesNo(false)));
+        assert_eq!(a.answer(&upload), Err(Unanswered::NeedsUser));
+        a.given.clear();
+        a.rules.push(Rule {
+            any: vec![share.title.clone()],
+            not: vec![],
+            answer: "no".into(),
+        });
+        assert_eq!(a.answer(&share), Ok(Answer::YesNo(false)));
+        assert_eq!(a.answer(&upload), Err(Unanswered::NeedsUser));
+    }
+
+    #[test]
     fn broad_rules_cannot_assert_eligibility_or_residence() {
         let mut a = answers();
         let title = "Do you currently have unrestricted work authorization in the United States?";
@@ -2475,27 +2621,6 @@ mod tests {
         };
         assert_eq!(answers().answer(&resume), Ok(Answer::File("/tmp/ada.pdf".into())));
         assert_eq!(ask("Cover letter", Kind::File), Err(Unanswered::NoRule));
-    }
-
-    #[test]
-    fn a_file_question_about_a_transcript_takes_the_saved_transcript() {
-        assert_eq!(ask("Unofficial transcript", Kind::File), Err(Unanswered::NoRule));
-        let answers = Answers {
-            transcript: Some("/tmp/ada-transcript.pdf".into()),
-            ..answers()
-        };
-        let ask = |title: &str| {
-            answers.answer(&Question {
-                title: title.into(),
-                kind: Kind::File,
-                role: None,
-            })
-        };
-        assert_eq!(
-            ask("Unofficial Transcript"),
-            Ok(Answer::File("/tmp/ada-transcript.pdf".into()))
-        );
-        assert_eq!(ask("Cover letter"), Err(Unanswered::NoRule));
     }
 
     #[test]

@@ -36,6 +36,10 @@ takes null. For a required conditional detail such as the name of a referring em
 when the facts establish that the condition does not apply.";
 
 const NO_TERMS: &str = "Always answer null for agreements, acknowledgments and certifications.";
+const NO_TRANSCRIPT: &str = "The applicant has not said whether a school transcript or a record of grades may be \
+shared. Answer null when asked to allow that, whatever the facts say about willingness in general.";
+const SHARES_TRANSCRIPT: &str = "The applicant agrees to share a school transcript or a record of grades with the \
+employer that asks for it on an application. Nothing is known about sharing it with anyone else, so that takes null.";
 const NO_PAY: &str = "Always answer null for pay or salary expectations.";
 const PAY_IS_POSTED_MIDPOINT: &str = "For a question about expected pay or salary, find the pay range the job \
 description states for this job and answer its midpoint: half of the sum of its two ends, as a plain \
@@ -56,7 +60,11 @@ fn instructions(standing: Standing) -> String {
         (Some(Pay::PostedMidpoint), None) => format!("{PAY_IS_POSTED_MIDPOINT} {NO_RANGE} the answer is null."),
         (None, _) => NO_PAY.to_owned(),
     };
-    format!("{INSTRUCTIONS} {REQUIRED} {NO_TERMS} {pay}")
+    let transcript = match standing.share_transcript {
+        true => SHARES_TRANSCRIPT,
+        false => NO_TRANSCRIPT,
+    };
+    format!("{INSTRUCTIONS} {REQUIRED} {NO_TERMS} {transcript} {pay}")
 }
 
 /// What the model said about one question.
@@ -372,7 +380,11 @@ mod tests {
     #[test]
     fn the_instructions_hold_back_terms_and_pay_until_the_user_decides_them() {
         let unset = instructions(Standing::default());
-        assert!(unset.contains(NO_TERMS) && unset.contains(NO_PAY));
+        assert!(
+            [NO_TERMS, NO_PAY, NO_TRANSCRIPT]
+                .iter()
+                .all(|held| unset.contains(held))
+        );
         let set = instructions(Standing {
             agrees_to_terms: true,
             pay: Some(Pay::PostedMidpoint),
