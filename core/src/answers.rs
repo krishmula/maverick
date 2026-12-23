@@ -383,6 +383,7 @@ pub(crate) fn application_terms(title: &str) -> bool {
         "i have read and agree to ",
         "i have read and accept ",
         "i agree to ",
+        "i agree with ",
         "i accept ",
         "do you agree to ",
         "do you accept ",
@@ -406,9 +407,37 @@ const DISABILITY_YES: &str = "yes, i have a disability, or have had one in the p
 const DISABILITY_NO: &str = "no, i do not have a disability and have not had one in the past";
 
 impl Question {
+    /// True for a list of bare years under a title that asks for nothing but the graduation year.
+    /// The saved education answers it, and no option states anything more.
+    fn asks_only_the_graduation_year(&self, title: &str) -> bool {
+        let year = |label: &String| label.trim().len() == 4 && label.trim().parse::<u16>().is_ok();
+        matches!(&self.kind, Kind::Choice { options } if !options.is_empty() && options.iter().all(year))
+            && matches!(
+                title.trim_end_matches(['*', ' ', '?', '.', '\u{2731}']),
+                "graduation year"
+                    | "year of graduation"
+                    | "anticipated year of graduation"
+                    | "anticipated graduation year"
+                    | "expected year of graduation"
+                    | "expected graduation year"
+            )
+    }
+
     /// Options can make a stronger assertion than the question itself.
     pub(crate) fn decision(&self, standing: Standing) -> Option<Decision> {
-        let title = normalized(own_words(&self.title));
+        let title = normalized(own_words(&self.title)).replace(['\u{201c}', '\u{201d}'], "\"");
+        let title = [
+            "by checking this box, ",
+            "by selecting \"i agree,\" ",
+            "by selecting \"i agree\", ",
+        ]
+        .iter()
+        .find_map(|lead| title.strip_prefix(lead))
+        .unwrap_or(&title)
+        .to_owned();
+        if self.asks_only_the_graduation_year(&title) {
+            return None;
+        }
         let mut text = title.clone();
         if let Kind::Choice { options } | Kind::Choices { options } = &self.kind {
             text.push(' ');
@@ -521,6 +550,7 @@ impl Question {
                     "personal data",
                     "personal information",
                     "data policy",
+                    "demographic data",
                 ]),
                 standing.privacy,
             ),
@@ -549,6 +579,8 @@ impl Question {
                     | "interview work product and confidential information acknowledgment"
                     | "privacy policy"
                     | "privacy notice"
+                    | "applicant privacy notice"
+                    | "candidate privacy notice"
                     | "interview recording consent"
             ) || [
                 "i agree",
@@ -558,6 +590,8 @@ impl Question {
                 "do you agree",
                 "do you consent",
                 "do you accept",
+                "do you acknowledge",
+                "i understand that the information i have provided",
                 "do you allow",
                 "allow recording",
                 "agree to",
@@ -660,8 +694,14 @@ impl Answers {
                         .iter()
                         .find(|label| {
                             matches!(
-                                normalized(label).as_str(),
-                                "yes" | "i agree" | "i consent" | "i accept" | "i acknowledge"
+                                normalized(label).trim_end_matches('.'),
+                                "yes"
+                                    | "i agree"
+                                    | "i consent"
+                                    | "i accept"
+                                    | "i acknowledge"
+                                    | "i acknowledge receipt of the applicant privacy notice"
+                                    | "i acknowledge receipt of the candidate privacy notice"
                             )
                         })
                         .map(String::as_str),
@@ -720,6 +760,14 @@ impl Answers {
             None => match (&question.kind, question.role) {
                 // A list that follows a question can hold that question's answer. On live forms
                 // "Please specify" came after "How did you hear about us?" and listed the sites.
+                (Kind::Choice { .. }, _)
+                    if question.asks_only_the_graduation_year(&normalized(own_words(&question.title))) =>
+                {
+                    self.education
+                        .first()
+                        .and_then(|school| school.to.as_deref())
+                        .ok_or(Unanswered::NoRule)?
+                }
                 (Kind::Choice { .. }, _) => {
                     if let Some(answer) = self.answer_to_the_question_before(question) {
                         return Ok(answer);
@@ -1627,6 +1675,7 @@ mod tests {
             workday,
             q("I accept the Terms of Use"),
             q("I agree to the Terms & Conditions."),
+            q("I agree with the terms and conditions"),
         ] {
             assert_eq!(saved.answer(&question), Ok(Answer::YesNo(true)));
         }
@@ -1679,6 +1728,92 @@ mod tests {
             "I do not consent to interview recording",
         ] {
             assert_eq!(a.answer(&q(title)), Err(Unanswered::NeedsUser), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_privacy_choice_covers_the_ways_sites_word_it_and_nothing_added_to_it() {
+        let mut a = answers();
+        let choice = |title: &str, options: &[&str]| Question {
+            title: title.into(),
+            kind: Kind::Choice {
+                options: options.iter().map(|&label| label.to_owned()).collect(),
+            },
+            role: None,
+        };
+        let demographic = "By checking this box, I consent to Example collecting, storing, and processing my responses to \
+                           the demographic data surveys above.";
+        let asked = [
+            choice(
+                "Do you acknowledge that you have read Example's CPRA Employee Privacy Policy linked here?",
+                &["Yes", "No"],
+            ),
+            choice(
+                "By selecting \u{201c}I agree,\u{201d} I understand that the information I have provided as part of this job \
+                 application will be processed in accordance with Example's Candidate Privacy Policy.",
+                &["I agree"],
+            ),
+            choice(
+                "Applicant Privacy Notice",
+                &["I acknowledge receipt of the Applicant Privacy Notice."],
+            ),
+        ];
+        let checkbox = Question {
+            title: demographic.into(),
+            kind: Kind::YesNo,
+            role: None,
+        };
+        for question in asked.iter().chain([&checkbox]) {
+            assert_eq!(a.answer(question), Err(Unanswered::NeedsUser), "{}", question.title);
+        }
+        a.standing.privacy = true;
+        for question in &asked {
+            assert!(
+                matches!(a.answer(question), Ok(Answer::Choice(_))),
+                "{}",
+                question.title
+            );
+        }
+        assert_eq!(a.answer(&checkbox), Ok(Answer::YesNo(true)));
+        for title in [
+            "By checking this box, I consent to marketing and to the privacy policy",
+            "Do you acknowledge that you have read the privacy policy and certify your answers?",
+            "By checking this box, I consent to a background check under the privacy policy",
+        ] {
+            let question = Question {
+                title: title.into(),
+                kind: Kind::YesNo,
+                role: None,
+            };
+            assert_eq!(a.answer(&question), Err(Unanswered::NeedsUser), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_plain_graduation_year_comes_from_the_saved_education() {
+        let mut a = answers();
+        a.education = serde_json::from_str(
+            r#"[{"school":"Example University","degree":"Master of Science","field":"Computing","from":"2025","to":"2026"}]"#,
+        )
+        .unwrap();
+        let ask = |title: &str, options: &[&str]| Question {
+            title: title.into(),
+            kind: Kind::Choice {
+                options: options.iter().map(|&label| label.to_owned()).collect(),
+            },
+            role: None,
+        };
+        let title = "Anticipated Year of Graduation";
+        assert_eq!(
+            a.answer(&ask(title, &["2026", "2027"])),
+            Ok(Answer::Choice("2026".into()))
+        );
+        assert!(a.answer(&ask(title, &["2027", "2028"])).is_err());
+        for (title, options) in [
+            (title, ["Before 2026", "After 2026"]),
+            ("Did you graduate after 2024?", ["Yes", "No"]),
+        ] {
+            assert_eq!(a.answer(&ask(title, &options)), Err(Unanswered::NeedsUser), "{title}");
         }
     }
 

@@ -44,6 +44,7 @@ const LOOK_GAP: Duration = Duration::from_millis(350);
 const STEADY_LOOKS: u32 = 2;
 const MOST_SCREENS: usize = 14;
 const MAX_PASSES_PER_SCREEN: usize = 3;
+const MOST_FIELDS_BESIDE_A_POSTING: usize = 3;
 const COMBOBOX_PROBE_LIMIT: usize = 10;
 const COMBOBOX_MAX_OPTIONS: usize = 60;
 const UPLOAD_WAIT: Duration = Duration::from_secs(15);
@@ -298,6 +299,8 @@ async fn fill_steps(
     let mut clicked_buttons: HashSet<(String, String)> = HashSet::new();
     let mut opened_iframes: HashSet<String> = HashSet::new();
     let mut screens_filled: usize = 0;
+    // Screens whose only fields sit beside a posting, such as the site's job search.
+    let mut beside_the_form: HashSet<String> = HashSet::new();
 
     let end = 'screens: {
         for _ in 0..MOST_SCREENS {
@@ -365,7 +368,7 @@ async fn fill_steps(
             let fingerprint = snapshot.fingerprint();
             let screen_id = screen_key(&snapshot);
             let pass_count = passes_on_screen.get(&screen_id).copied().unwrap_or(0);
-            let has_fields = !snapshot.fields.is_empty();
+            let has_fields = !snapshot.fields.is_empty() && !beside_the_form.contains(&screen_id);
             let has_new_fields = snapshot
                 .fields
                 .iter()
@@ -402,11 +405,15 @@ async fn fill_steps(
                 };
                 let (report, failed, open) =
                     run_page_fill(page, answers, &target, &job_title, &job_description, &HashMap::new()).await?;
-                merge_report(&mut whole, report);
                 for field in &target.fields {
                     processed_fields.insert(field_key(&screen_id, field));
                 }
-                *passes_on_screen.entry(screen_id).or_default() += 1;
+                *passes_on_screen.entry(screen_id.clone()).or_default() += 1;
+                if pass_count == 0 && failed == 0 && only_beside_a_posting(&snapshot, &report) {
+                    beside_the_form.insert(screen_id);
+                    continue;
+                }
+                merge_report(&mut whole, report);
                 if pass_count == 0 {
                     screens_filled += 1;
                 }
@@ -626,7 +633,11 @@ async fn fill_steps(
         End::Stopped("Maverick hit its page limit before reaching the end of the application. Review the tab.".into())
     };
 
-    whole.end = end;
+    whole.end = if matches!(end, End::Page) && !whole.outcomes.iter().any(holds_an_answer) {
+        End::Stopped("Maverick did not find a field it could fill on this page. Check it in the tab.".into())
+    } else {
+        end
+    };
     whole.note = Some(GENERIC_NOTE.to_owned());
     Ok((System::Generic, whole))
 }
@@ -836,6 +847,30 @@ async fn run_page_fill(
         .count();
     let open = report.outcomes.iter().filter(|outcome| outcome.is_open()).count();
     Ok((report, failed, open))
+}
+
+fn holds_an_answer(outcome: &apply::Outcome) -> bool {
+    matches!(
+        outcome.result,
+        FieldResult::Filled { .. } | FieldResult::Left(crate::answers::Unanswered::Held)
+    )
+}
+
+/// True when the fields on a page are not an application: Maverick answered none of them, none is
+/// required or takes a file, and the page offers to open the application. Job sites keep a search
+/// box and a share link beside a posting, and there "Apply" opens the form instead of sending it.
+fn only_beside_a_posting(snapshot: &Snapshot, report: &Report) -> bool {
+    snapshot.fields.len() <= MOST_FIELDS_BESIDE_A_POSTING
+        && snapshot
+            .fields
+            .iter()
+            .all(|field| !field.required && field.widget != "file" && field.widget != "email")
+        && !report.outcomes.iter().any(holds_an_answer)
+        && snapshot.buttons.iter().any(|button| has_word(&button.text, "apply"))
+        && !snapshot
+            .buttons
+            .iter()
+            .any(|button| is_final_submit(&button.text, false))
 }
 
 fn merge_report(whole: &mut Report, step: Report) {
@@ -3184,11 +3219,14 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         }
     }
 
+    // Sites keep dialogs such as an idle warning in the page while they are hidden, headings included.
+    const shownHeading = clean([...document.querySelectorAll("h1, h2")].find(isVisible)?.textContent);
+
     // Detection flags
     const bodyText = (document.body?.innerText ?? "").slice(0, 12000);
     const hasPassword = allElements.some((el) => el.tagName === "INPUT" && el.type === "password" && isVisible(el));
     const signInHeading = fields.length <= 2 && /\b(sign in|log in|login|create an account|enter verification code)\b/i.test(
-        clean(document.querySelector("h1, h2")?.textContent ?? "")
+        shownHeading
     );
     // Some applications ask for a new password beside the resume. A sign-in page takes no resume.
     const signIn = (hasPassword && !fields.some((field) => field.widget === "file")) || signInHeading;
@@ -3203,7 +3241,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
     });
 
-    const heading = clean(document.querySelector("h1, h2")?.textContent ?? "").slice(0, 160);
+    const heading = shownHeading.slice(0, 160);
     const main = document.querySelector("main, [role='main'], article") ?? document.body;
     const description = (main?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
 
