@@ -30,6 +30,7 @@ use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Problem, Report, System, during, expect_value, quoted,
     settles, text_of,
 };
+use crate::oracle;
 use crate::page::{Key, Locator, Page, PageError};
 use crate::providers::{self, Job};
 
@@ -303,6 +304,9 @@ async fn fill_steps(
     // out to be a posting.
     let mut unanswered_screens: HashMap<String, Option<Report>> = HashMap::new();
 
+    let mut code_turn = None;
+    let mut addressed = HashSet::new();
+
     let end = 'screens: {
         for _ in 0..MOST_SCREENS {
             if let Some((system, target_url)) = detect_configured(page).await? {
@@ -346,6 +350,31 @@ async fn fill_steps(
                     "The site shows a check that you are human. Solve it in the tab, then click Let Maverick finish."
                         .into(),
                 );
+            }
+            if !oracle::is_email_step(&snapshot.url) {
+                code_turn = None;
+            } else if code_turn.is_none() {
+                code_turn = Some(oracle::CodeTurn::start().await);
+            }
+            if let Some(turn) = &code_turn
+                && oracle::asks_for_code(&snapshot)
+            {
+                let resend = clicked_buttons.is_empty();
+                match oracle::enter_code(page, answers, turn, resend).await? {
+                    Ok(()) => continue,
+                    Err(problem) => break 'screens End::Stopped(problem),
+                }
+            }
+            if oracle::is_apply_step(&snapshot.url)
+                && !oracle::is_email_step(&snapshot.url)
+                && addressed.insert(snapshot.url.clone())
+            {
+                if let Err(part) = oracle::enter_phone_and_address(page, answers).await? {
+                    break 'screens End::Stopped(format!(
+                        "The site did not take {part}. Enter it in the tab, then click Let Maverick finish."
+                    ));
+                }
+                snapshot = settled_snapshot(page).await?;
             }
             if snapshot.sign_in {
                 break 'screens End::Stopped(
@@ -536,7 +565,7 @@ async fn fill_steps(
                     match may_press(
                         button,
                         opening,
-                        names_a_later_review(&snapshot.step_lists) || sends_only_with_submit(&snapshot.url),
+                        names_a_later_review(&snapshot.step_lists) || oracle::is_apply_step(&snapshot.url),
                     ) {
                         Press::Allowed => {}
                         Press::MayBeTheLastStep => {
@@ -613,6 +642,17 @@ async fn fill_steps(
                             break 'screens End::Stopped(
                                 "The site still rejects an answer. Check the highlighted fields in the tab.".into(),
                             );
+                        }
+                        if after
+                            .errors
+                            .iter()
+                            .any(|error| error.to_lowercase().contains("captcha"))
+                        {
+                            break 'screens End::Stopped(format!(
+                                "The site's own check for bots turned Maverick away. Press {:?} in the tab yourself, \
+                                 then click Let Maverick finish.",
+                                button.text
+                            ));
                         }
                         if !after.errors.is_empty() {
                             break 'screens End::Stopped(format!("The page did not advance: {}", after.errors[0]));
@@ -944,7 +984,7 @@ fn configured_in_urls(urls: &[String]) -> Option<(System, Option<String>)> {
 /// Waits until two consecutive scans agree on the screen's structure, so SPAs finish rendering.
 async fn settled_snapshot(page: &Page) -> Result<Snapshot, FillError> {
     let started = Instant::now();
-    let deadline = started + SCREEN_WAIT;
+    let mut deadline = started + SCREEN_WAIT;
     let mut last_key = String::new();
     let mut steady = 0u32;
     let mut last_snapshot = None;
@@ -952,13 +992,17 @@ async fn settled_snapshot(page: &Page) -> Result<Snapshot, FillError> {
         match scan_page(page).await {
             Ok(snapshot) => {
                 let key = snapshot.fingerprint();
+                let drawing = oracle::still_drawing(&snapshot);
+                if drawing {
+                    deadline = started + oracle::STEP_WAIT;
+                }
                 // A screen with nothing on it is most often a page that has not drawn yet.
                 let blank = snapshot.fields.is_empty()
                     && snapshot.buttons.is_empty()
                     && !(snapshot.closed || snapshot.captcha || snapshot.sign_in);
                 if key == last_key {
                     steady += 1;
-                    if steady >= STEADY_LOOKS && (!blank || started.elapsed() >= BLANK_SCREEN_WAIT) {
+                    if steady >= STEADY_LOOKS && !drawing && (!blank || started.elapsed() >= BLANK_SCREEN_WAIT) {
                         return Ok(snapshot);
                     }
                 } else {
@@ -986,13 +1030,17 @@ async fn settled_snapshot(page: &Page) -> Result<Snapshot, FillError> {
 
 /// Waits briefly for the page's fingerprint to change after a click, then settles.
 async fn wait_for_change(page: &Page, before: &str) -> Result<Snapshot, FillError> {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    let mut wait = Duration::from_secs(6);
+    while started.elapsed() < wait {
         tokio::time::sleep(LOOK_GAP).await;
-        if let Ok(snapshot) = scan_page(page).await
-            && snapshot.fingerprint() != before
-        {
-            return settled_snapshot(page).await;
+        if let Ok(snapshot) = scan_page(page).await {
+            if snapshot.fingerprint() != before {
+                return settled_snapshot(page).await;
+            }
+            if oracle::is_apply_step(&snapshot.url) {
+                wait = oracle::STEP_WAIT;
+            }
         }
     }
     settled_snapshot(page).await
@@ -1183,13 +1231,6 @@ fn is_advance_button(label: &str) -> bool {
 /// "Review and submit" is a Submit: `is_final_submit` takes it first.
 fn leads_to_review(label: &str) -> bool {
     starts_with_any(label, &["review"])
-}
-
-/// True on Oracle's candidate site, on its own host or a company's. Every step there but the last
-/// ends in Next, and the last one in Submit.
-fn sends_only_with_submit(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    path.starts_with("https://") && path.contains("/hcmUI/CandidateExperience/") && path.contains("/apply/")
 }
 
 /// What the code answers when the model asks for a button.
@@ -1781,6 +1822,10 @@ impl Enter for GenericEnter {
             return Err(Problem::NotNeeded);
         };
         let locator = element_locator(&field.question.title, &field.path);
+        // Oracle's phone and address went in together, and entering one part again empties others.
+        if let Some(value) = page.evaluate(&oracle_part_script(&locator)).await?.as_str() {
+            return Ok(value.to_owned());
+        }
         match (meta.widget.as_str(), answer) {
             ("file", Answer::File(path)) => enter_file(page, &locator, path, field.question.role).await,
             ("checkbox", Answer::YesNo(yes)) => enter_checkbox(page, &locator, *yes).await,
@@ -1821,6 +1866,15 @@ impl Enter for GenericEnter {
             _ => Err(Problem::Mismatch("answer did not fit the field's widget")),
         }
     }
+}
+
+/// What a part of Oracle's phone number or address holds, once it holds something.
+fn oracle_part_script(control: &Locator) -> String {
+    format!(
+        "(() => {{ const e = {}; \
+         return e?.closest('.geo-hierarchy-form-element, .phone-row') && e.value?.trim() || null; }})()",
+        control.as_script()
+    )
 }
 
 async fn enter_file(page: &Page, locator: &Locator, path: &Path, role: Option<Role>) -> Result<String, Problem> {
@@ -1983,7 +2037,7 @@ async fn enter_checkbox(page: &Page, locator: &Locator, wanted: bool) -> Result<
             const el = {el};
             if (!el) return null;
             if (typeof el.checked === "boolean") return el.checked;
-            return el.getAttribute("aria-checked") === "true";
+            return (el.getAttribute("aria-checked") ?? el.getAttribute("aria-pressed")) === "true";
         }})()"#,
         el = locator.as_script(),
     );
@@ -2332,7 +2386,9 @@ fn offered_options_script(control: &Locator) -> String {
             const container = field.closest('[data-field-path]');
             const ids = (field.getAttribute("aria-controls") || field.getAttribute("aria-owns") || "").split(/\s+/).filter(Boolean);
             const lists = ids.map(id => field.getRootNode().getElementById?.(id)).filter(Boolean);
-            const found = queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"], .pac-item').filter(visible).filter(option => {{
+            const cells = field.getAttribute("aria-haspopup") === "grid"
+                ? lists.flatMap(list => [...list.querySelectorAll('[role="gridcell"]')]).filter(visible) : [];
+            const found = cells.length ? cells : queryDeep('[role="option"], [role="menuitem"], [role="listbox"] li, ul[class*="option"] li, div[class*="option"], li[class*="option"], .pac-item').filter(visible).filter(option => {{
                 if (ids.length) return lists.some(list => list.contains(option));
                 if (container) return container.contains(option);
                 return !option.closest('[data-field-path]') && option.ownerDocument === field.ownerDocument;
@@ -2853,10 +2909,14 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     const allElements = [];
     const iframeUrls = [];
     const formIframes = [];
+    // Browser extensions draw beside the page's body, and Oracle's assistant beside the form.
+    const beside = [...document.documentElement.children].filter((el) => !["HEAD", "BODY"].includes(el.tagName))
+        .concat([...document.querySelectorAll("ai-assistant-container")]);
     const walk = (root) => {
         if (!root) return;
         const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
         for (const el of nodes) {
+            if (beside.some((other) => other.contains(el))) continue;
             allElements.push(el);
             if (el.tagName === "IFRAME") {
                 const src = el.getAttribute("src");
@@ -2898,6 +2958,11 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         }
     }
 
+    // A choice drawn as a button says its name inside, and a label near it belongs to the question.
+    const choiceOf = (el) => {
+        const named = el.tagName === "INPUT" || el.getAttribute("aria-label") || el.getAttribute("aria-labelledby");
+        return named ? labelOf(el) : clean(el.textContent) || labelOf(el);
+    };
     const pushRadioGroup = (groupEl, radios) => {
         const legend = groupEl?.querySelector?.(":scope > legend");
         const rawLabel = clean(
@@ -2907,7 +2972,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         );
         const { text: label, hasStar } = stripRequiredMark(rawLabel);
         const options = radios.map((r) => ({
-            label: stripRequiredMark(labelOf(r)).text || clean(r.value),
+            label: stripRequiredMark(choiceOf(r)).text || clean(r.value),
             value: r.value ?? "",
             id: regOpt(r),
         }));
@@ -2920,7 +2985,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
             section: sectionOf(groupEl ?? radios[0]),
             required,
             held: !!checked,
-            value: checked ? (labelOf(checked) || checked.value || "") : "",
+            value: checked ? (choiceOf(checked) || checked.value || "") : "",
             autocomplete: "",
             name: radios[0].name ?? "",
             options,
@@ -2952,6 +3017,30 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
                 pushRadioGroup(container, radios);
             }
             continue;
+        }
+
+        // Oracle draws a question that takes several answers as a list of toggles.
+        if (tag === "UL" && el.classList.contains("cx-select-pills-container") && isVisible(el)) {
+            const toggles = [...el.querySelectorAll("button:not([role=radio])")];
+            if (toggles.length) {
+                const { text: label, hasStar } = stripRequiredMark(labelOf(el));
+                const pressed = toggles.filter((toggle) => toggle.getAttribute("aria-pressed") === "true");
+                const words = (toggle) => clean(toggle.textContent);
+                fields.push({
+                    id: regField(el),
+                    widget: "checkbox_group",
+                    label,
+                    section: sectionOf(el),
+                    required: hasStar,
+                    held: pressed.length > 0,
+                    value: pressed.map(words).join(", "),
+                    autocomplete: "",
+                    name: "",
+                    options: toggles.map((toggle) => ({ label: words(toggle), value: words(toggle), id: regOpt(toggle) })),
+                });
+                toggles.forEach((toggle) => handledNodes.add(toggle));
+                continue;
+            }
         }
 
         // Native checkbox groups inside a labeled fieldset or [role=group] with 2+ checkboxes
@@ -2988,7 +3077,8 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
 
         // File inputs (may be visually hidden behind a dropzone)
         if (tag === "INPUT" && el.type === "file") {
-            if (!isFileUsable(el)) continue;
+            // Oracle's import replaces what the form already holds. The resume has a box of its own.
+            if (!isFileUsable(el) || el.closest('[class*="apply-flow-profile-import"]')) continue;
             const { text: label, hasStar } = stripRequiredMark(fileLabelOf(el) || "Resume");
             fields.push({
                 id: regField(el),
@@ -3089,7 +3179,7 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
             if (["dialog", "grid"].includes(el.getAttribute("aria-haspopup"))) continue;
             const shown = clean(el.textContent);
             let named = labelOf(el);
-            if (/^(clear|remove|reset)\b/i.test(named)) continue;
+            if (/^(clear|remove|reset|open the drop-?down list)\b/i.test(named)) continue;
             // Some lists put the question and the value shown into one name, such as "State –Select–".
             if (shown && named.length > shown.length && named.endsWith(shown)) {
                 named = clean(named.slice(0, named.length - shown.length));
@@ -3242,6 +3332,9 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     for (const field of fields) {
         const el = registry[field.id];
         field.htmlId = el.id || "";
+        // Oracle marks a required question on its label alone, and signs with a plain name field.
+        if (el.closest(".input-row")?.querySelector(".input-row__label--required")) field.required = true;
+        if (el.closest(".apply-flow-esign")) field.label = "Electronic signature: " + field.label;
         field.formId = el.form ? register("form", el.form) : "";
         field.constraints = ["placeholder", "pattern", "min", "max", "maxlength", "step"]
             .filter(key => el.hasAttribute(key))
@@ -3268,6 +3361,8 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
         if (role === "alert" || cls.includes("error-message") || cls.includes("field-error") || cls.includes("invalid-feedback")) {
             const text = clean(el.textContent);
+            // Oracle reads the bare name of a message out when its text is missing.
+            if (/^apply-flow\./.test(text)) continue;
             if (text && text.length < 240 && !seenErrors.has(text)) {
                 seenErrors.add(text);
                 errors.push(text);
@@ -3418,19 +3513,19 @@ mod tests {
     #[test]
     fn only_oracles_application_steps_prove_that_next_goes_on() {
         let oracle = "/hcmUI/CandidateExperience/en/sites/CX_1/job/42";
-        assert!(sends_only_with_submit(&format!(
+        assert!(oracle::is_apply_step(&format!(
             "https://example.fa.ocs.oraclecloud.com{oracle}/apply/email"
         )));
-        assert!(sends_only_with_submit(&format!(
+        assert!(oracle::is_apply_step(&format!(
             "https://careers.example.com{oracle}/apply/section/1?x=1"
         )));
-        assert!(!sends_only_with_submit(&format!(
+        assert!(!oracle::is_apply_step(&format!(
             "https://example.fa.ocs.oraclecloud.com{oracle}"
         )));
-        assert!(!sends_only_with_submit(
+        assert!(!oracle::is_apply_step(
             "https://careers.example.com/jobs/42/apply/email"
         ));
-        assert!(!sends_only_with_submit(&format!(
+        assert!(!oracle::is_apply_step(&format!(
             "https://careers.example.com/apply/?next={oracle}"
         )));
     }

@@ -3440,3 +3440,147 @@ async fn a_workday_that_returns_to_its_job_list_is_not_pressed_again_or_called_c
     );
     assert_eq!(page.evaluate("presses").await.unwrap(), 1);
 }
+
+/// Oracle draws a step long after Next, keeps its Next button for last, and links the lists of the
+/// address: a country empties the rest, and a postal code fills the city and the state.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let url = serve(
+        r#"<title>Example careers</title>
+        <main id=main><h1>Job application form</h1>
+        <label>Email Address<input required type=email id=email></label><button id=next>Next</button></main>
+        <ai-assistant-container><button>Expand Career Coach</button>
+            <input type=file aria-label="Accept the terms before you can proceed."></ai-assistant-container>
+        <script>
+        window.presses = []; window.picks = [];
+        const base = '/hcmUI/CandidateExperience/en/sites/CX_1/job/42/apply/';
+        history.replaceState(null, '', base + 'email');
+        const panel = document.createElement('div');
+        document.documentElement.append(panel);
+        panel.attachShadow({ mode: 'open' }).innerHTML = '<button>Submit</button><input aria-label="Coupon" required>';
+        const row = (name, label, inner) => `<div class="input-row geo-hierarchy-form-element">
+            <label class="input-row__label input-row__label--required" for=${name}>${label}</label>${inner}</div>`;
+        const list = (name, label, geo = true) => row(name, label, `<input id=${name} name=${name} role=combobox
+            aria-haspopup=grid aria-controls=${name}-rows aria-expanded=false>
+            <button tabindex=-1 aria-expanded=false aria-controls=${name}-rows
+                aria-label="Open the drop-down list for ${label}."></button>
+            <div id=${name}-rows role=grid></div>`).replace(geo ? '' : ' geo-hierarchy-form-element', '');
+        const rows = {
+            'country-codes-dropdownphone': ['+1 (Canada)', '+1 (United States)', '+1 (United States Minor Outlying Islands)'],
+            country: ['Canada', 'United States', 'United States Minor Outlying Islands'],
+            postalCode: ['62701, Otherville, Elsewhere, IL', '62701, Springfield, Sangamon, IL'],
+            city: ['Springfield'], state: ['IL'], veteran: ['Yes', 'No'],
+        };
+        const value = (name) => document.getElementById(name).value;
+        const set = (name, text) => { document.getElementById(name).value = text; };
+        const draw = () => {
+            main.innerHTML = `<h1>Example application, step 1 of 2</h1>
+                <div class=input-row><label class="input-row__label input-row__label--required" for=firstName>First Name</label>
+                    <input id=firstName></div>
+                <div class=phone-row>${list('country-codes-dropdownphone', 'Country code', false)}
+                    <input type=tel aria-label="Phone Number"></div>
+                ${list('country', 'Country')}
+                ${row('addressLine1', 'Address Line 1', '<input id=addressLine1 name=addressLine1 role=combobox aria-haspopup=grid>')}
+                ${list('postalCode', 'ZIP Code')}${list('city', 'City')}${list('state', 'State')}
+                <div class=input-row><label class="input-row__label input-row__label--required" id=pay-label>Pay range</label>
+                    <ul role=list aria-label="Pay range" class=cx-select-pills-container>
+                    <li><button aria-pressed=false>50,000 - 79,000</button><li><button aria-pressed=false>80,000 - 109,000</button></ul></div>
+                <div class=input-row><label class="input-row__label input-row__label--required">Are you a wizard?</label>
+                    <ul role=radiogroup aria-label="Are you a wizard?"><button role=radio aria-checked=false>Yes</button>
+                    <button role=radio aria-checked=false>No</button></ul></div>
+                <div class=apply-flow-profile-import-awli><input type=file aria-label="Import your profile from resume"></div>
+                <div class="input-row apply-flow-esign"><label class="input-row__label input-row__label--required" for=sign>Full Name</label>
+                    <input id=sign></div>
+                <span role=alert>apply-flow.a11y.dependency-fields-loaded</span>`;
+            set('country', 'Canada');
+            main.querySelectorAll('[aria-pressed]').forEach((b) => b.onclick = () => b.setAttribute('aria-pressed', b.ariaPressed !== 'true'));
+            main.querySelectorAll('[role=radio]').forEach((b) => b.onclick = () => b.setAttribute('aria-checked', 'true'));
+            for (const [name, texts] of Object.entries(rows)) {
+                const box = document.getElementById(name), grid = document.getElementById(name + '-rows');
+                if (!box) continue;
+                box.oninput = () => setTimeout(() => {
+                    box.setAttribute('aria-expanded', 'true');
+                    grid.innerHTML = texts.filter((t) => t.toLowerCase().includes(box.value.toLowerCase()))
+                        .map((t) => `<div role=gridcell>${t}</div>`).join('');
+                    grid.querySelectorAll('div').forEach((cell) => cell.onclick = () => {
+                        picks.push(cell.textContent);
+                        box.value = cell.textContent.split(name === 'country' ? '\n' : /, | \(/)[0];
+                        box.setAttribute('aria-expanded', 'false'); grid.innerHTML = '';
+                        if (name === 'country') ['addressLine1', 'postalCode', 'city', 'state'].forEach((n) => set(n, ''));
+                        if (name === 'postalCode') {
+                            const parts = cell.textContent.split(', ');
+                            set('city', parts[1]); set('state', parts[3]);
+                        }
+                    });
+                }, 200);
+            }
+        };
+        next.onclick = () => {
+            presses.push('next');
+            setTimeout(() => {
+                history.pushState(null, '', base + 'section/1');
+                main.innerHTML = '<h1>Example application, step 1 of 2</h1><input aria-label="Loading screen">';
+                setTimeout(draw, 3000);
+                setTimeout(() => main.insertAdjacentHTML('beforeend', '<button onclick="presses.push(\'last\')">Next</button>'), 5000);
+            }, 8000);
+        };
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+12175550123",
+        "address": { "street": "1 Main Street", "city": "Springfield", "region": "Illinois",
+                     "postal_code": "62701", "country": "United States of America" },
+        "rules": [{ "any": ["pay range"], "answer": "80,000 - 109,000" }, { "any": ["wizard"], "answer": "No" }],
+    }))
+    .unwrap();
+    let (_, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    assert_eq!(
+        page.evaluate(
+            "[presses, picks, firstName.value, document.querySelector('[type=tel]').value, value('country'), \
+             value('addressLine1'), value('postalCode'), value('city'), value('state'), sign.value, \
+             [...document.querySelectorAll('[aria-pressed=true], [aria-checked=true]')].map((b) => b.textContent)]"
+        )
+        .await
+        .unwrap(),
+        json!([
+            ["next"],
+            [
+                "+1 (United States)",
+                "United States",
+                "62701, Springfield, Sangamon, IL"
+            ],
+            "Ada",
+            "2175550123",
+            "United States",
+            "1 Main Street",
+            "62701",
+            "Springfield",
+            "IL",
+            "",
+            ["80,000 - 109,000", "No"]
+        ])
+    );
+    let open: Vec<_> = report
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.is_open())
+        .map(|o| o.title.as_str())
+        .collect();
+    assert_eq!(open, ["Electronic signature: Full Name"]);
+    assert!(
+        !report.outcomes.iter().any(|o| [
+            "Coupon",
+            "Import your profile from resume",
+            "Accept the terms before you can proceed."
+        ]
+        .contains(&o.title.as_str())),
+        "extension panels, the assistant and the profile import are no part of the application"
+    );
+}
