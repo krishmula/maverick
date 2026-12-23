@@ -183,14 +183,24 @@ impl Queue {
             .retain(|run| !(run.address == address && run.step == Step::Queued));
     }
 
+    /// How many forms could open now.
+    fn free(&self) -> usize {
+        let open = self.running() + self.waiting_on_you();
+        self.parallel
+            .saturating_sub(self.running())
+            .min(MOST_OPEN_TABS.saturating_sub(open))
+    }
+
+    /// How many more postings could start right away, past those already in line.
+    pub fn room(&self) -> usize {
+        let in_line = self.runs.iter().filter(|run| run.step == Step::Queued).count();
+        self.free().saturating_sub(in_line)
+    }
+
     /// Moves waiting runs to `Opening` while slots are free and fewer than `MOST_OPEN_TABS`
     /// tabs are open, and returns their addresses.
     pub fn start_next(&mut self) -> Vec<String> {
-        let open = self.running() + self.waiting_on_you();
-        let mut free = self
-            .parallel
-            .saturating_sub(self.running())
-            .min(MOST_OPEN_TABS.saturating_sub(open));
+        let mut free = self.free();
         let mut started = Vec::new();
         for run in &mut self.runs {
             if free == 0 {
@@ -309,6 +319,7 @@ mod tests {
         }
         assert_eq!(queue.waiting_on_you(), MOST_OPEN_TABS);
         assert!(queue.start_next().is_empty());
+        assert_eq!(queue.room(), 0);
 
         queue.get_mut("0").unwrap().step = Step::Applied;
         assert_eq!(queue.start_next(), [MOST_OPEN_TABS.to_string()]);

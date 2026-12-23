@@ -31,6 +31,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 use maverick_core::apply::{self, System};
+use maverick_core::auto;
 use maverick_core::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
 };
@@ -822,6 +823,7 @@ impl Board {
             cx.observe_in(&browser, window, |this, _, window, cx| {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
+                this.approve_new(window, cx);
             }),
             cx.observe(&resumes, |_, _, cx| cx.notify()),
             // A check or a draft changes what the cards say about outreach.
@@ -1016,6 +1018,7 @@ impl Board {
             sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
+        self.approve_new(window, cx);
         cx.notify();
     }
 
@@ -1275,6 +1278,61 @@ impl Board {
             .map(|entry| entry.link.clone())
             .collect();
         self.decide_links(&links, Decision::Approved, window, cx);
+    }
+
+    /// With Auto-apply on, approves the best new postings it covers, as many as can start right
+    /// away. The rest stay in Pending until a form is done, so nothing is lost when Maverick quits.
+    /// A posting anyone decided before, even one taken back with undo, stays with the user.
+    fn approve_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.browser.read(cx);
+        let room = browser.room();
+        let Some(database) = self.database.as_deref().filter(|_| room > 0) else {
+            return;
+        };
+        let Some(since) = auto::on_since(database) else {
+            return;
+        };
+        let scope = auto::Scope::load(database);
+        let mut fresh: Vec<&Entry> = self
+            .list
+            .read(cx)
+            .delegate()
+            .all()
+            .filter(|entry| {
+                entry.decision.is_none()
+                    && entry.apply_ready
+                    && entry.found_at >= since
+                    && scope.covers(&entry.address, &entry.company)
+                    && System::of(&entry.address).is_some()
+                    && !self.filter.hidden.contains(&entry.company)
+                    && browser.queue().get(&entry.address).is_none()
+                    && !browser.was_decided(&entry.address)
+            })
+            .collect();
+        fresh.sort_by_key(|entry| std::cmp::Reverse(entry.score));
+        let links: Vec<String> = fresh.iter().take(room).map(|entry| entry.link.clone()).collect();
+        if links.is_empty() {
+            return;
+        }
+        self.list.update(cx, |list, _| {
+            let rows = list.delegate_mut();
+            for entry in rows.entries.iter_mut().chain(&mut rows.filtered_out) {
+                if links.contains(&entry.link) {
+                    entry.decision = Some(Decision::Approved);
+                }
+            }
+        });
+        let saves = links
+            .iter()
+            .map(|link| (link.clone(), Some(Decision::Approved)))
+            .collect();
+        self.save(saves, cx);
+        for link in &links {
+            self.log_decision(link, "Auto-apply approved it.", cx);
+            self.sync_queue(link, Some(Decision::Approved), cx);
+        }
+        self.follow_runs(window, cx);
+        self.regroup(window, cx);
     }
 
     /// Records that the user submitted the selected posting's application themselves.
@@ -3588,6 +3646,109 @@ mod tests {
             .find(|posting| posting.link == "https://simplify.jobs/p/2")
             .unwrap();
         assert_eq!(ready.stage, Stage::Applied);
+    }
+
+    #[gpui_kit::test]
+    fn auto_apply_approves_only_new_ready_postings_it_covers_and_leaves_undone_ones(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let ready = |id: u8, company: &str, found: Timestamp| Posting {
+            company: company.into(),
+            found_at: found,
+            notes: Some(format!("{APPLY_READY} 80, Backend/Infra: fits")),
+            ..posting(
+                &format!("https://jobs.lever.co/example/{id}"),
+                "Engineer",
+                Stage::Review,
+                Some(80),
+                "10",
+            )
+        };
+        let (old, new) = (
+            "2026-11-10T12:00:00Z".parse().unwrap(),
+            Timestamp::now() + jiff::SignedDuration::from_mins(1),
+        );
+        let postings = vec![
+            ready(1, "Example Co", old),
+            ready(2, "Example Co", new),
+            ready(3, "Left Out Co", new),
+            Posting {
+                notes: Some("Review - 80, Backend/Infra: needs a clearance".into()),
+                ..ready(4, "Example Co", new)
+            },
+            Posting {
+                link: "https://www.amazon.jobs/en/jobs/5/engineer".into(),
+                ..ready(5, "Amazon", new)
+            },
+            ready(6, "Example Co", new),
+        ];
+        let mut scope = auto::Scope::default();
+        scope.toggle_company("Left Out Co");
+        scope.save(&database).unwrap();
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, Some(database.clone()), cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(640.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let link = |id: u8| format!("https://jobs.lever.co/example/{id}");
+        let decisions = || Store::open(&database).unwrap().decisions().unwrap();
+        let show = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                let data = BoardData::new(&postings, Vec::new(), &decisions());
+                board.update(cx, |board, cx| board.replace(data, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        browser.update(cx, |browser, cx| {
+            // The user approved 6 and took it back.
+            browser.log(
+                Activity::now(&link(6), "Engineer", ActivityKind::Decided, "You pressed undo."),
+                cx,
+            );
+            browser.connect();
+        });
+
+        show(cx);
+        assert!(decisions().is_empty(), "nothing is approved while Auto-apply is off");
+
+        auto::set_on(&database, true).unwrap();
+        show(cx);
+        wait_until("the new posting is approved", || !decisions().is_empty());
+        show(cx);
+        assert_eq!(decisions(), HashMap::from([(link(2), Decision::Approved)]));
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.queue().runs().len(), 1);
+            assert_eq!(browser.queue().runs()[0].auto_company.as_deref(), Some("Example Co"));
+        });
     }
 
     #[gpui_kit::test]

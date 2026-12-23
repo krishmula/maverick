@@ -1703,7 +1703,11 @@ impl Connections {
         let database = self.browser.read(cx).database();
         let on = database.as_deref().is_some_and(maverick_core::auto::is_on);
         let state = if on { "on" } else { "off" };
-        let explained = "Maverick fills applications you approve or start with Run queue. With Auto-apply on, it also submits completed applications on supported sites within the selection below. Otherwise it waits for you. LinkedIn messages always require your approval.";
+        let explained = "With Auto-apply on, Maverick applies on its own to each new posting it finds that is \
+             ready to apply, on the platforms and at the companies below. It fills the form and presses Submit, \
+             and leaves the tab for you when something needs your answer. Postings found before you turned it on \
+             still wait for your approval, and it submits those too once you approve them. LinkedIn messages \
+             always need your approval.";
         v_flex()
             .gap(px(10.))
             .child(
@@ -1727,7 +1731,7 @@ impl Connections {
                         h_flex()
                             .gap(px(8.))
                             .child(checkbox(on, palette))
-                            .child(ui::serif("Submit completed applications for jobs I approve")),
+                            .child(ui::serif("Apply to new jobs without asking me")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(database) = this.browser.read(cx).database() else {

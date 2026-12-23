@@ -1,26 +1,43 @@
-//! Auto-apply permits submission of approved applications within the user's scope.
+//! Auto-apply approves new apply-ready postings within the user's scope and permits submission
+//! of approved applications there.
 use crate::jobs::{Decision, Posting, Stage};
 use crate::platform::Platform;
 use crate::score::APPLY_SCORE;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Where the switch is kept: a file next to the database that says `on` or `off`.
+/// Where the switch is kept: a file next to the database that says `off`, or `on` and since when.
 fn switch_file(database: &Path) -> Option<PathBuf> {
     Some(database.parent()?.join("auto-apply-jobs"))
 }
 
 /// Whether auto-apply is on. It is off until the user turns it on.
 pub fn is_on(database: &Path) -> bool {
-    switch_file(database)
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .is_some_and(|saved| saved.trim() == "on")
+    saved_switch(database).is_some_and(|saved| saved.split_whitespace().next() == Some("on"))
+}
+
+/// When the user turned Auto-apply on, or `None` while it is off. Only postings found since then
+/// are approved without the user, so turning it on never applies to the backlog.
+pub fn on_since(database: &Path) -> Option<Timestamp> {
+    let saved = saved_switch(database)?;
+    let mut words = saved.split_whitespace();
+    (words.next() == Some("on")).then(|| words.next()?.parse().ok())?
+}
+
+fn saved_switch(database: &Path) -> Option<String> {
+    std::fs::read_to_string(switch_file(database)?).ok()
 }
 
 pub fn set_on(database: &Path, on: bool) -> std::io::Result<()> {
     let file = switch_file(database).ok_or_else(|| std::io::Error::other("the database has no directory"))?;
-    std::fs::write(file, if on { "on" } else { "off" })
+    let saved = if on {
+        format!("on {}", Timestamp::now())
+    } else {
+        "off".to_owned()
+    };
+    std::fs::write(file, saved)
 }
 
 /// Which postings auto-apply acts on: those on a chosen platform, at a company not left out.
@@ -217,9 +234,12 @@ mod tests {
         let database = scratch.path().join("maverick.db");
         std::fs::write(scratch.path().join("auto-apply"), "on").unwrap();
         assert!(!is_on(&database));
+        let before = Timestamp::now();
         set_on(&database, true).unwrap();
         assert!(is_on(&database));
+        assert!(on_since(&database).unwrap() >= before);
         set_on(&database, false).unwrap();
         assert!(!is_on(&database));
+        assert_eq!(on_since(&database), None);
     }
 }

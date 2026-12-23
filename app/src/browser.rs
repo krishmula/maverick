@@ -792,6 +792,23 @@ impl Browser {
         }
     }
 
+    /// How many more postings Maverick could start on right away. None while Chrome is away.
+    pub fn room(&self) -> usize {
+        if self.is_connected() { self.queue.room() } else { 0 }
+    }
+
+    /// Whether anyone, Auto-apply included, has decided the posting at `address` before.
+    pub fn was_decided(&self, address: &str) -> bool {
+        self.activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::Decided && entry.address == address)
+    }
+
+    #[cfg(test)]
+    pub fn connect(&mut self) {
+        self.state = BrowserState::Connected { tabs: Vec::new() };
+    }
+
     fn is_connected(&self) -> bool {
         matches!(self.state, BrowserState::Connected { .. })
     }
