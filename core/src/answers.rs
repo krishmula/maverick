@@ -366,6 +366,7 @@ impl Kind {
 pub(crate) enum Decision {
     Personal,
     ExactRule,
+    Disability,
     Consent(bool),
 }
 
@@ -397,6 +398,9 @@ pub(crate) fn application_terms(title: &str) -> bool {
             | "applicant terms and conditions"
     )
 }
+
+const DISABILITY_YES: &str = "yes, i have a disability, or have had one in the past";
+const DISABILITY_NO: &str = "no, i do not have a disability and have not had one in the past";
 
 impl Question {
     /// Options can make a stronger assertion than the question itself.
@@ -454,6 +458,17 @@ impl Question {
             "under penalty of perjury",
         ]) {
             return Some(Decision::Personal);
+        }
+        if title.trim_end_matches(['*', ' ', '.']) == "data consent" {
+            return Some(Decision::Personal);
+        }
+        // Workday labels the disability group "Please check one of the boxes below".
+        // Identify the standard form by its options, never by that generic prompt.
+        if let Kind::Choice { options } | Kind::Choices { options } = &self.kind
+            && options.iter().any(|o| normalized(o) == DISABILITY_YES)
+            && options.iter().any(|o| normalized(o) == DISABILITY_NO)
+        {
+            return Some(Decision::Disability);
         }
         let cutoff = has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
             && (has(&[
@@ -626,6 +641,7 @@ impl Answers {
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
         if let Some(decision) = question.decision(self.standing) {
             let value = match decision {
+                Decision::Disability => self.disability_choice(),
                 Decision::ExactRule => {
                     let title = normalized(own_words(&question.title));
                     self.rule_answer(&title).ok().flatten().filter(|_| {
@@ -824,6 +840,34 @@ impl Answers {
             Some((first, last)) => (first, Some(last.trim_start())),
             None => (self.name.trim(), None),
         }
+    }
+
+    /// Use only an explicit disclosure covering both current and past disability.
+    /// Conflicting or incomplete statements cannot authorize a selection.
+    fn disability_choice(&self) -> Option<&'static str> {
+        let mut selected = None;
+        for disclosure in &self.disclosures {
+            let line = normalized(disclosure);
+            if !line.contains("disability") {
+                continue;
+            }
+            let value = line.strip_prefix("the applicant chooses to disclose ").unwrap_or(&line);
+            let value = value
+                .strip_prefix("disability: ")
+                .unwrap_or(value)
+                .trim_end_matches('.');
+            let choice = match value {
+                DISABILITY_NO | "no disability, and no history of one" => DISABILITY_NO,
+                DISABILITY_YES => DISABILITY_YES,
+                "i do not want to answer" => "i do not want to answer",
+                _ => return None,
+            };
+            if selected.is_some_and(|previous| previous != choice) {
+                return None;
+            }
+            selected = Some(choice);
+        }
+        selected
     }
 
     /// The answer every matching rule agrees on, if any rule matches.
@@ -1534,6 +1578,34 @@ mod tests {
                 Ok(Answer::YesNo(true))
             );
         }
+    }
+
+    #[test]
+    fn a_generic_checkbox_prompt_uses_only_the_saved_disability_disclosure() {
+        let mut a = answers();
+        let no = "No, I do not have a disability and have not had one in the past";
+        let options = vec![DISABILITY_YES.into(), no.into(), "I do not want to answer".into()];
+        let mut q = Question {
+            title: "Please check one of the boxes below:".into(),
+            kind: Kind::Choices {
+                options: options.clone(),
+            },
+            role: None,
+        };
+        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+        a.disclosures
+            .push("The applicant chooses to disclose disability: no disability, and no history of one.".into());
+        assert_eq!(a.answer(&q), Ok(Answer::Choices(vec![no.into()])));
+        q.kind = Kind::Choice { options };
+        assert_eq!(a.answer(&q), Ok(Answer::Choice(no.into())));
+        a.disclosures.push(format!("Disability: {DISABILITY_YES}"));
+        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+        a.disclosures = vec!["Disability: I do not want to answer.".into()];
+        assert_eq!(a.answer(&q), Ok(Answer::Choice("I do not want to answer".into())));
+        q.kind = Kind::Choices {
+            options: vec!["Yes".into(), "No".into()],
+        };
+        assert_eq!(a.answer(&q), Err(Unanswered::NoRule));
     }
 
     #[test]

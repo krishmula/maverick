@@ -22,7 +22,7 @@ pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<
     newest(email, query, since, code).await
 }
 
-/// The first link that `wanted` accepts in a mail to `email` that matches the Gmail search
+/// The unique link that `wanted` accepts in a mail to `email` that matches the Gmail search
 /// `query` and arrived after `since`. Waits for the mail to arrive. `None` when `email` is not a
 /// connected Gmail account that can read mail, or no such link came in time.
 pub async fn link(
@@ -31,12 +31,27 @@ pub async fn link(
     since: Timestamp,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
-    newest(email, query, since, |message| {
-        links_in(&body(&message["payload"]))
-            .into_iter()
-            .find(|link| wanted(link))
-    })
-    .await
+    newest(email, query, since, |message| addressed_link(message, email, &wanted)).await
+}
+
+fn addressed_link(message: &Value, email: &str, wanted: impl Fn(&str) -> bool) -> Option<String> {
+    let payload = &message["payload"];
+    let mut recipients = payload["headers"]
+        .as_array()?
+        .iter()
+        .filter(|h| h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("To")));
+    let to = recipients.next()?["value"].as_str()?.trim();
+    let address = to
+        .strip_suffix('>')
+        .and_then(|v| v.split_once('<'))
+        .map_or(to, |(_, address)| address);
+    if recipients.next().is_some() || !address.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    // A multipart email may repeat the same link in its text and HTML versions.
+    let mut links = links_in(&body(payload)).into_iter().filter(|link| wanted(link));
+    let first = links.next()?;
+    links.all(|link| link == first).then_some(first)
 }
 
 async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>, String> {
@@ -479,6 +494,24 @@ fn code_in(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn activation_mail_must_be_fresh_unambiguous_and_addressed_to_the_applicant() {
+        let mut message = security_message("Company", "00000000");
+        let encode = |text: &str| json!(base64::engine::general_purpose::URL_SAFE.encode(text));
+        message["payload"]["body"]["data"] = encode("https://example.org/a https://example.org/a");
+        let read = |message: &Value| addressed_link(message, "ada@example.org", |_| true);
+        assert_eq!(
+            after(&message, Timestamp::from_second(100).unwrap(), read).as_deref(),
+            Some("https://example.org/a")
+        );
+        assert!(after(&message, Timestamp::from_second(102).unwrap(), read).is_none());
+        message["payload"]["body"]["data"] = encode("https://example.org/a https://example.org/b");
+        assert!(read(&message).is_none());
+        message["payload"]["body"]["data"] = encode("https://example.org/a");
+        message["payload"]["headers"][1]["value"] = json!("Other <other@example.org>");
+        assert!(read(&message).is_none());
+    }
 
     fn security_message(company: &str, digits: &str) -> Value {
         let body = format!("Copy and paste this code into the security code field on your application:\n{digits}\n");

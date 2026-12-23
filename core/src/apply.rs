@@ -563,7 +563,8 @@ impl System {
             Self::Eightfold => eightfold::fill(page, answers).await,
             Self::Generic => Err(FillError::UnexpectedForm("not a configured system".into())),
         }?;
-        if report.end == End::Page {
+        // Ashby already checked follow-ups before its final consent and validity check.
+        if self != Self::Ashby && report.end == End::Page {
             generic::fill_followups(page, answers, &mut report).await?;
         }
         Ok(report)

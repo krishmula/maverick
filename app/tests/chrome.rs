@@ -3168,3 +3168,73 @@ async fn veteran_selection_survives_a_replaced_input_but_filter_text_is_not_a_se
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_fills_revealed_questions_once_before_checking_consent() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(r#"<title>Application</title>
+        <form>
+            <div data-field-path="email"><label for="email">Email</label>
+            <input type="email" id="email" required></div>
+            <button type="button" onclick="presses++">Submit Application</button>
+        </form>
+        <form><label for="extra">Immigration status</label><input required id="extra"></form>
+        <script>
+        window.presses = 0;
+        const form = document.forms[0];
+        document.getElementById('email').addEventListener('input', () => {
+            form.insertAdjacentHTML('beforeend', '<div data-field-path="status"><label for="status">Immigration status</label><textarea id="status" required></textarea></div>');
+            document.getElementById('status').addEventListener('input', () => {
+                form.insertAdjacentHTML('beforeend', '<div data-field-path="petition"><label for="petition">Pending petition?</label><select id="petition" required><option value="">Select</option><option>Yes</option><option>No</option></select></div>');
+            }, {once:true});
+        }, {once:true});
+        </script>"#).await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[
+            {"any":["immigration status"],"answer":"F-1"},
+            {"any":["pending petition"],"answer":"No"},
+            {"any":["consent"],"answer":"Yes"}
+        ]
+    }))
+    .unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    for consent in [false, true] {
+        page.navigate(&url).await.unwrap();
+        if consent {
+            page.evaluate(r#"document.forms[0].insertAdjacentHTML('beforeend','<fieldset><legend>Data Consent</legend><label><input required name="contact" type="radio">Yes</label><label><input name="contact" type="radio">No</label></fieldset>')"#).await.unwrap();
+        }
+        let report = ashby::fill_application(&page, &answers, described.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.held_for_the_user().is_some(), consent, "{report:?}");
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| matches!(o.result, FieldResult::Filled { .. }))
+                .count(),
+            3,
+            "{report:?}"
+        );
+        let state = page
+            .evaluate(
+                r#"[
+            document.getElementById('status').value, petition.value, extra.value,
+            document.querySelectorAll(':checked:not(option)').length, presses
+        ]"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state, json!(["F-1", "No", "", 0, 0]));
+    }
+}

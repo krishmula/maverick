@@ -98,10 +98,26 @@ fn host(address: &str) -> &str {
 /// The posting's own address: the one scoring found, else the one a job board's link wraps,
 /// without anything a tracker or a campaign added.
 pub fn address_of(posting: &Posting) -> String {
-    let address = posting
-        .address
-        .clone()
-        .unwrap_or_else(|| jobs::posting_address(&posting.link));
+    let address = jobs::posting_address(posting.address.as_deref().unwrap_or(&posting.link));
+    apply::posting_address(&address).unwrap_or(address)
+}
+
+/// Compare a tracker link and a posting without changing the URL used for navigation.
+/// Workday can rename a job while retaining its requisition. Keep the host, tenant,
+/// career site and complete requisition (including any numeric suffix).
+pub fn application_key(link: &str) -> String {
+    let address = jobs::posting_address(link);
+    if let Some(workday) = crate::workday::posting_address(&address) {
+        if let Some((site, slug)) = workday.rsplit_once("/job/")
+            && let Some((_, id)) = slug.split_once('_')
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && id.bytes().any(|b| b.is_ascii_digit())
+            && id.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return format!("workday:{site}/{id}");
+        }
+        return workday;
+    }
     apply::posting_address(&address).unwrap_or(address)
 }
 

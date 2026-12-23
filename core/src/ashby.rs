@@ -264,12 +264,13 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             _ => break described,
         }
     };
-    let Form {
-        job,
-        description,
-        fields,
-    } = form(&described)?;
-    if let Some(first) = fields.first() {
+    fill_application(page, answers, form(&described)?).await
+}
+
+/// Fill an open Ashby application from its API description, including required
+/// questions that only appear after the initial answers are entered.
+pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Result<Report, FillError> {
+    if let Some(first) = form.fields.first() {
         page.wait_for(&heading(&first.path), FORM_WAIT)
             .await
             .map_err(during("waiting for the form to appear"))?;
@@ -278,11 +279,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     let mut report = apply::fill_form(
         page,
         answers,
-        Form {
-            job,
-            description,
-            fields,
-        },
+        form,
         &Ashby {
             country: answers
                 .address
@@ -292,6 +289,9 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         },
     )
     .await?;
+    // A stop here prevents the configured-system dispatcher from filling follow-ups.
+    // Run its bounded, same-form pass before checking what still needs the user.
+    crate::generic::fill_followups(page, answers, &mut report).await?;
     if report.held_for_the_user().is_none()
         && let Some(reason) = remaining_questions(page).await?
     {

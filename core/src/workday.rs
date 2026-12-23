@@ -681,13 +681,15 @@ async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Res
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
     let yourself = "Sign in to Workday in that tab yourself, then click Fill form again.";
 
+    // Account creation can replace the application with a separate login page.
+    let application = address_of(page).await?;
     let typed = sign_in_form(page, email, password).await?;
     let refused = match press(page, "signInSubmitButton", &typed, "signing in to Workday").await? {
         Pressed::Application => return Ok(Entry::SignedIn),
         Pressed::Nothing => return Err(no_answer("Sign In")),
         // The account exists and Workday wants its email address verified first.
         Pressed::Said(wall) if !wall.unverified.is_empty() => {
-            verify_by_mail(page, sign_in, None).await?;
+            verify_by_mail(page, sign_in, &application, None).await?;
             return Ok(Entry::SignedIn);
         }
         // Only a refusal from Workday itself can mean that there is no account yet.
@@ -711,10 +713,16 @@ async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Res
     .await?
     {
         Pressed::Application => Ok(Entry::CreatedAccount { consented }),
+        // Some tenants redirect without leaving a notice in the sign-in form.
+        // Require fresh activation mail before treating that redirect as progress.
+        Pressed::Nothing if verification_redirect(&application, &address_of(page).await?) => {
+            verify_by_mail(page, sign_in, &application, Some(created_at)).await?;
+            Ok(Entry::CreatedAccount { consented })
+        }
         Pressed::Nothing => Err(no_answer("Create Account")),
         // Workday made the account and sent a mail to verify its email address.
         Pressed::Said(wall) if !wall.has_errors() => {
-            verify_by_mail(page, sign_in, Some(created_at)).await?;
+            verify_by_mail(page, sign_in, &application, Some(created_at)).await?;
             Ok(Entry::CreatedAccount { consented })
         }
         Pressed::Said(wall) => Err(FillError::SignIn(format!(
@@ -727,30 +735,60 @@ async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Res
 }
 
 /// The Gmail search for Workday's mail with the link that verifies an account's email address.
-const VERIFY_MAIL: &str = "verify your account";
+const VERIFY_MAIL: &str = "subject:verify";
 
-/// True for the link in Workday's mail that verifies an account at the employer whose site is
-/// `host`. No other link from a mail is opened.
-fn verifies(link: &str, host: &str) -> bool {
-    link.strip_prefix("https://")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(at, path)| at == host && path.split('/').any(|part| part == "activate"))
+/// Return the path within this employer's career site. Shared Workday hosts also
+/// need the tenant in the path, and a redirect query never counts as the path.
+fn site_path<'a>(application: &Address<'_>, url: &'a str) -> Option<&'a str> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if host != application.host {
+        return None;
+    }
+    let path = path.split(['?', '#']).next()?;
+    let (first, rest) = path.split_once('/')?;
+    let path = if is_language(first) { rest } else { path };
+    let path = if application.shared {
+        let (tenant, rest) = path.strip_prefix("recruiting/")?.split_once('/')?;
+        tenant.eq_ignore_ascii_case(application.tenant).then_some(rest)?
+    } else {
+        path
+    };
+    let (site, rest) = path.split_once('/')?;
+    site.eq_ignore_ascii_case(application.site).then_some(rest)
+}
+
+fn verification_redirect(application: &str, current: &str) -> bool {
+    Address::parse(application)
+        .and_then(|original| site_path(&original, current))
+        .is_some_and(|path| matches!(path.trim_end_matches('/'), "login" | "verify" | "verifyEmail"))
+}
+
+fn verifies(link: &str, application: &str) -> bool {
+    Address::parse(application)
+        .and_then(|original| site_path(&original, link))
+        .and_then(|path| path.strip_prefix("activate/"))
+        .is_some_and(|token| {
+            let token = token.to_ascii_lowercase();
+            !token.is_empty()
+                && !token.contains(['/', '\\'])
+                && !token.contains("%2f")
+                && !token.contains("%5c")
+                && !matches!(token.replace("%2e", ".").as_str(), "." | "..")
+        })
 }
 
 /// Verifies the account's email address and signs in: reads Workday's mail from the user's
 /// connected Gmail, opens its link in the tab, and signs in again on the application's page.
 /// With no `sent_since`, it first asks Workday to send the mail again. Each step is tried once.
-async fn verify_by_mail(page: &Page, sign_in: &SignIn, sent_since: Option<Timestamp>) -> Result<(), FillError> {
+async fn verify_by_mail(
+    page: &Page,
+    sign_in: &SignIn,
+    application: &str,
+    sent_since: Option<Timestamp>,
+) -> Result<(), FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
     let yourself = "Open the email from Workday and verify, then click Fill form again.";
-    let doing = "verifying your Workday account";
-    let application = page.evaluate("location.href").await.map_err(during(doing))?;
-    let application = application.as_str().unwrap_or_default().to_owned();
-    let host = application
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default()
-        .to_owned();
+    let current = address_of(page).await?;
     let since = match sent_since {
         Some(since) => since,
         None => {
@@ -761,7 +799,7 @@ async fn verify_by_mail(page: &Page, sign_in: &SignIn, sent_since: Option<Timest
             since
         }
     };
-    let link = crate::mail::link(email, VERIFY_MAIL, since, |link| verifies(link, &host))
+    let link = crate::mail::link(email, VERIFY_MAIL, since, |link| verifies(link, application))
         .await
         .map_err(|problem| {
             FillError::SignIn(format!(
@@ -776,19 +814,38 @@ async fn verify_by_mail(page: &Page, sign_in: &SignIn, sent_since: Option<Timest
                  a minute and a half. {yourself}"
             ))
         })?;
+    let changed = || {
+        FillError::SignIn(
+            "The Workday tab changed during verification. Check the application before continuing.".into(),
+        )
+    };
+    if address_of(page).await? != current || (current != application && !verification_redirect(application, &current)) {
+        return Err(changed());
+    }
+    // A navigation error can include the secret activation URL.
     page.navigate(&link)
         .await
-        .map_err(during("opening Workday's verification link"))?;
-    page.navigate(&application)
+        .map_err(|_| FillError::SignIn("Could not open Workday's verification link.".into()))?;
+    let original = Address::parse(application).ok_or_else(changed)?;
+    if site_path(&original, &address_of(page).await?).is_none() {
+        return Err(changed());
+    }
+    page.navigate(application)
         .await
         .map_err(during("going back to the application"))?;
     // The application's address can show the ways to apply again, or the application itself.
     let mut screen = shown(page, &[]).await?;
+    if posting_address(&address_of(page).await?) != Some(original.posting_address()) {
+        return Err(changed());
+    }
     if screen == Screen::Choice {
         page.click(&marked("applyManually"))
             .await
             .map_err(during("choosing Apply Manually"))?;
         screen = shown(page, &[Screen::Choice]).await?;
+    }
+    if posting_address(&address_of(page).await?) != Some(original.posting_address()) {
+        return Err(changed());
     }
     if screen == Screen::Page {
         return Ok(());
@@ -2794,19 +2851,38 @@ mod tests {
 
     #[test]
     fn only_the_employers_own_activation_link_verifies_an_account() {
-        let host = "example.wd1.myworkdayjobs.com";
+        let application = "https://example.wd1.myworkdayjobs.com/jobs/job/Engineer_1/apply/applyManually";
+        assert!(verification_redirect(
+            application,
+            "https://example.wd1.myworkdayjobs.com/en-US/Jobs/login?redirect=x"
+        ));
+        assert!(!verification_redirect(application, application));
+        assert!(!verification_redirect(
+            application,
+            "https://other.wd1.myworkdayjobs.com/jobs/login"
+        ));
         assert!(verifies(
             "https://example.wd1.myworkdayjobs.com/jobs/activate/abc123?redirect=x",
-            host
+            application
         ));
-        assert!(!verifies("https://example.wd1.myworkdayjobs.com/jobs/login", host));
-        assert!(!verifies(
+        for link in [
+            "https://example.wd1.myworkdayjobs.com/jobs/login?redirect=/activate/x",
+            "https://example.wd1.myworkdayjobs.com/jobs/activate/",
+            "https://example.wd1.myworkdayjobs.com/jobs/activate/../login",
+            "https://example.wd1.myworkdayjobs.com/jobs/activate/%2E%2E",
             "https://other.wd1.myworkdayjobs.com/jobs/activate/abc123",
-            host
+            "https://attacker.io/example.wd1.myworkdayjobs.com/activate/abc",
+        ] {
+            assert!(!verifies(link, application));
+        }
+        let shared = "https://wd1.myworkdaysite.com/recruiting/acme/jobs/job/Engineer_1/apply";
+        assert!(verifies(
+            "https://wd1.myworkdaysite.com/recruiting/acme/jobs/activate/abc",
+            shared
         ));
         assert!(!verifies(
-            "https://attacker.io/example.wd1.myworkdayjobs.com/activate/abc",
-            host
+            "https://wd1.myworkdaysite.com/recruiting/other/jobs/activate/abc",
+            shared
         ));
     }
 

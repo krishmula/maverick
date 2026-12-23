@@ -37,7 +37,7 @@ use maverick_core::jobs::{
 use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
 use maverick_core::paste::{self, Added};
-use maverick_core::platform::{Platform, address_of};
+use maverick_core::platform::{Platform, address_of, application_key};
 use maverick_core::resumes::{self, Reason};
 use maverick_core::score::{self, APPLY_READY, Breakdown, Profile, REVIEW_SCORE, RequirementItem};
 use maverick_core::store::Store;
@@ -96,10 +96,10 @@ pub struct BoardData {
 impl BoardData {
     /// The postings still in play, plus any the user decided, without those already applied to.
     pub fn new(postings: &[Posting], applications: Vec<Application>, decisions: &HashMap<String, Decision>) -> Self {
-        let own_address = |address: String| apply::posting_address(&address).unwrap_or(address);
-        let applied: Vec<String> = applications
+        let applied: HashSet<_> = applications
             .iter()
-            .filter_map(|sent| Some(own_address(sent.link.clone()?)))
+            .filter_map(|sent| sent.link.as_deref())
+            .map(application_key)
             .collect();
         let mut entries: Vec<Entry> = postings
             .iter()
@@ -123,12 +123,14 @@ impl BoardData {
                 apply_ready: posting.notes.as_deref().is_some_and(is_apply_ready),
                 decision: decisions.get(&posting.link).copied(),
             })
-            .filter(|entry| !applied.contains(&entry.address))
+            .filter(|entry| {
+                !applied.contains(&application_key(&entry.address)) && !applied.contains(&application_key(&entry.link))
+            })
             .collect();
         // Two links can lead to one posting. A decided one stands for it, so its decision shows.
         entries.sort_by_key(|entry| entry.decision.is_none());
-        let mut seen = std::collections::HashSet::new();
-        entries.retain(|entry| seen.insert(entry.address.clone()));
+        let mut seen = HashSet::new();
+        entries.retain(|entry| seen.insert(application_key(&entry.address)));
         Self {
             entries,
             applications,
@@ -3138,6 +3140,35 @@ mod tests {
         ];
         let sent = Application::submitted_today("Sent through Maverick at Example Co", &format!("{ASHBY}/application"));
         (postings, vec![sent])
+    }
+
+    #[test]
+    fn workday_requisitions_match_across_notify_links_and_title_changes() {
+        let wrapped = "https://links.notify.careers/CL0/https:%2F%2Fexample.wd5.myworkdayjobs.com%2FExternal%2Fjob%2FUS-CA%2FEngineer_JR12345/1/x";
+        let direct = "https://example.wd5.myworkdayjobs.com/external/job/engineer_jr12345";
+        let renamed = "https://example.wd5.myworkdayjobs.com/en-US/External/job/New-Title_JR12345/apply";
+        let job = |link: &str| posting(link, "Engineer", Stage::Review, Some(90), "10");
+        let mut rows = vec![job(wrapped), job(direct), job(renamed)];
+        for different in [
+            direct.replace("12345", "123456"),
+            direct.replace("12345", "12345-1"),
+            direct.replace("example", "another"),
+            direct.replace("external", "internal"),
+        ] {
+            rows.push(job(&different));
+        }
+        let decisions = HashMap::from([(wrapped.to_owned(), Decision::Approved)]);
+        let pending = BoardData::new(&rows, vec![], &decisions);
+        assert_eq!(pending.entries.len(), 5);
+        assert_eq!(pending.entries[0].link, wrapped);
+        for link in [wrapped, direct, renamed] {
+            let applied = BoardData::new(&rows, vec![Application::submitted_today("Engineer", link)], &decisions);
+            assert_eq!(applied.entries.len(), 4);
+            assert_eq!(
+                applied.entries.iter().map(|entry| &entry.link).collect::<Vec<_>>(),
+                rows[3..].iter().map(|row| &row.link).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

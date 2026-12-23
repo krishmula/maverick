@@ -1,6 +1,6 @@
 //! What the window knows about the browser. Views observe this and call its methods.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
 use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
 use maverick_core::page::Page;
-use maverick_core::platform::address_of;
+use maverick_core::platform::{address_of, application_key};
 use maverick_core::store::Store;
 use tokio::runtime::Handle;
 
@@ -868,17 +868,17 @@ fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
     else {
         return HashMap::new();
     };
-    let applied: Vec<String> = applications
+    let applied: HashSet<_> = applications
         .iter()
         .filter_map(|sent| sent.link.as_deref())
-        .map(|link| apply::posting_address(link).unwrap_or_else(|| link.to_owned()))
+        .map(application_key)
         .collect();
     postings
         .iter()
         .filter(|posting| posting.stage != Stage::Applied && decisions.get(&posting.link) == Some(&Decision::Approved))
         .filter_map(|posting| {
             let address = address_of(posting);
-            if applied.contains(&address) {
+            if applied.contains(&application_key(&address)) || applied.contains(&application_key(&posting.link)) {
                 return None;
             }
             let title = format!("{} at {}", posting.title, posting.company);
@@ -1045,12 +1045,12 @@ pub(crate) fn record_applied(database: Option<&Path>, role: &str, address: &str)
     let database = database.ok_or("This system has no application data directory.")?;
     let said = |error: maverick_core::store::StoreError| error.to_string();
     let mut store = Store::open(database).map_err(said)?;
-    let own = apply::posting_address(address).unwrap_or_else(|| address.to_owned());
+    let own = application_key(address);
     let links: Vec<String> = store
         .postings()
         .map_err(said)?
         .into_iter()
-        .filter(|posting| address_of(posting) == own)
+        .filter(|posting| application_key(&address_of(posting)) == own || application_key(&posting.link) == own)
         .map(|posting| posting.link)
         .collect();
     store
