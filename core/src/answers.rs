@@ -246,6 +246,10 @@ pub enum Role {
     Today,
     /// The full name that signs an Oracle application.
     OracleSignature,
+    /// Employer-specific acknowledgements identified by the hosted application board.
+    AnthropicAiPolicy,
+    OpenAiArbitration,
+    OpenAiReadNotice,
     /// A part of the job at this place in the user's list of jobs.
     Work(usize, WorkPart),
     /// A part of the school at this place in the user's list of schools.
@@ -265,6 +269,9 @@ impl Role {
                 | Self::Skills
                 | Self::Today
                 | Self::OracleSignature
+                | Self::AnthropicAiPolicy
+                | Self::OpenAiArbitration
+                | Self::OpenAiReadNotice
                 | Self::Work(..)
                 | Self::School(..)
         )
@@ -412,6 +419,88 @@ pub(crate) fn application_terms(title: &str) -> bool {
 const DISABILITY_YES: &str = "yes, i have a disability, or have had one in the past";
 const DISABILITY_NO: &str = "no, i do not have a disability and have not had one in the past";
 
+// Only routine accuracy confirmations. Additional promises (for example that the
+// applicant filled the form personally) require their own decision.
+fn confirms_accuracy(label: &str) -> bool {
+    const CONSEQUENCES: &str = ". i understand that any misrepresentation, omission or falsification may \
+        disqualify me from further consideration or may result in termination of employment if discovered later";
+    let statement = label.strip_suffix(CONSEQUENCES).unwrap_or(label);
+    let Some(statement) = [
+        "i certify that ",
+        "i hereby certify that ",
+        "i confirm that ",
+        "i attest that ",
+    ]
+    .iter()
+    .find_map(|prefix| statement.strip_prefix(prefix)) else {
+        return false;
+    };
+    let Some(accuracy) = [
+        "all information i have provided in this application is ",
+        "the information provided is ",
+        "the information i have provided is ",
+        "all information provided is ",
+        "my answers are ",
+    ]
+    .iter()
+    .find_map(|prefix| statement.strip_prefix(prefix)) else {
+        return false;
+    };
+    matches!(
+        accuracy
+            .strip_suffix(" to the best of my knowledge")
+            .unwrap_or(accuracy),
+        "true"
+            | "accurate"
+            | "true and correct"
+            | "true and complete"
+            | "true and accurate"
+            | "accurate and complete"
+            | "complete and accurate"
+            | "true, complete and correct"
+            | "true, accurate and complete"
+    )
+}
+
+// A full-sentence choice is meaningful only under its corresponding notice.
+// Never accept it under an unrelated title or treat a past action as consent.
+fn arbitration_option(title: &str, option: &str) -> bool {
+    matches!(
+        (
+            title.trim_end_matches(['*', ' ', '.', ':', '?']),
+            option.trim_end_matches('.')
+        ),
+        (
+            "please read the arbitration agreement below",
+            "i will read the arbitration agreement below"
+        ) | (
+            "agreement to arbitrate",
+            "i understand and agree to the terms of the agreement to arbitrate set forth above"
+        )
+    )
+}
+
+fn accepts(label: &str) -> bool {
+    matches!(
+        label
+            .strip_prefix("yes, ")
+            .unwrap_or(label)
+            .trim_end_matches(['.', '*', ' ']),
+        "yes"
+            | "agree"
+            | "accept"
+            | "acknowledge"
+            | "confirm"
+            | "i agree"
+            | "i consent"
+            | "i accept"
+            | "i acknowledge"
+            | "i confirm"
+            | "i understand"
+            | "i have read and agree"
+    )
+}
+
 const PLAIN_REFUSALS: [&str; 8] = [
     "i do not agree",
     "i do not consent",
@@ -449,11 +538,38 @@ impl Question {
             )
     }
 
+    // A relocation rule cannot by itself establish present residence, especially when
+    // a radio option adds a condition to an otherwise simple question.
+    fn asks_about_residence(&self) -> bool {
+        let mentions = |label: &str| {
+            let text = normalized(label).replace("residing in the same household", "");
+            [
+                "live in ",
+                "living in ",
+                "reside in ",
+                "residing in ",
+                "currently based",
+                "currently located",
+                "within commuting",
+                "commuting distance",
+                "local to ",
+                "already based",
+                "already located",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase))
+        };
+        mentions(own_words(&self.title))
+            || matches!(&self.kind, Kind::Choice {options} | Kind::Choices {options}
+                if options.iter().any(|o| mentions(o)))
+    }
+
     /// Options can make a stronger assertion than the question itself.
     pub(crate) fn decision(&self, standing: Standing) -> Option<Decision> {
         let title = normalized(own_words(&self.title)).replace(['\u{201c}', '\u{201d}'], "\"");
         let title = [
             "by checking this box, ",
+            "by clicking \"i agree\", ",
             "by selecting \"i agree,\" ",
             "by selecting \"i agree\", ",
         ]
@@ -470,20 +586,95 @@ impl Question {
             text.push_str(&normalized(&options.join(" ")));
         }
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        let label = title.trim_end_matches(['*', ' ', '.', ':', '?']);
+        let plain = match &self.kind {
+            Kind::YesNo => true,
+            Kind::Choice { options } | Kind::Choices { options } => options.iter().all(|option| {
+                let option = normalized(option);
+                accepts(&option)
+                    || arbitration_option(label, &option)
+                    || refuses(&option)
+                    || matches!(option.as_str(), "no" | "i decline" | "decline" | "i do not confirm")
+            }),
+            _ => false,
+        };
         if application_terms(&title) {
-            let simple = match &self.kind {
-                Kind::YesNo => true,
-                Kind::Choice { options } => options.iter().all(|label| {
-                    matches!(
-                        normalized(label).as_str(),
-                        "yes" | "no" | "i agree" | "i disagree" | "i accept" | "i decline"
-                    )
-                }),
-                _ => false,
-            };
-            return Some(Decision::Consent(simple && standing.agrees_to_terms));
+            return Some(Decision::Consent(plain && standing.agrees_to_terms));
+        }
+        if plain {
+            if confirms_accuracy(label)
+                || matches!(
+                    label,
+                    "i agree" | "i accept" | "i acknowledge" | "i confirm" | "i understand" | "i certify"
+                )
+            {
+                return Some(Decision::Consent(standing.agrees_to_terms));
+            }
+            if matches!(
+                label,
+                "data consent"
+                    | "privacy consent"
+                    | "data privacy consent"
+                    | "please read the privacy policy"
+                    | "please read the privacy notice"
+            ) {
+                return Some(Decision::Consent(standing.privacy));
+            }
+            // Match the object of a confirmation, not just its opening words.
+            for prefix in [
+                "i acknowledge that i have read and understood ",
+                "i have read and acknowledge ",
+                "i have read and accept ",
+                "i have read and consent to ",
+                "i confirm that i agree to ",
+                "i confirm that i accept ",
+                "i have read ",
+                "i have read and agree to ",
+                "i have read and understood ",
+                "i have read and understand ",
+                "i confirm that i have read ",
+                "i confirm i have read ",
+                "i acknowledge that i have read ",
+                "i confirm that i have read and agree to ",
+                "i confirm that i have read and understood ",
+                "i acknowledge receipt of ",
+            ] {
+                if let Some(object) = label.strip_prefix(prefix) {
+                    let object = object.strip_prefix("the ").unwrap_or(object);
+                    if matches!(
+                        object,
+                        "privacy policy"
+                            | "privacy notice"
+                            | "candidate privacy policy"
+                            | "applicant privacy policy"
+                            | "candidate privacy notice"
+                            | "applicant privacy notice"
+                            | "recruiting privacy policy"
+                            | "data privacy notice"
+                    ) {
+                        return Some(Decision::Consent(standing.privacy));
+                    }
+                    if application_terms(object) {
+                        return Some(Decision::Consent(standing.agrees_to_terms));
+                    }
+                }
+            }
+            if matches!(
+                label,
+                "please read the arbitration agreement below"
+                    | "arbitration agreement"
+                    | "agreement to arbitrate"
+                    | "applicant arbitration agreement acknowledgement"
+            ) {
+                return Some(Decision::Consent(standing.arbitration));
+            }
         }
         if has(&[
+            "ai policy for application",
+            "ai usage policy",
+            "candidate ai policy",
+            "personally completed this application",
+            "i have opened, read, and understood",
             "signature",
             "sign here",
             "type your name",
@@ -517,7 +708,7 @@ impl Question {
         ]) {
             return Some(Decision::Personal);
         }
-        if title.trim_end_matches(['*', ' ', '.']) == "data consent" {
+        if matches!(label, "data consent" | "i confirm" | "i understand" | "i certify") {
             return Some(Decision::Personal);
         }
         // Workday labels the disability group "Please check one of the boxes below".
@@ -544,11 +735,7 @@ impl Question {
             ]) || text
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|n| n.len() == 4 && n.starts_with("20")));
-        let resides = text
-            .replace("residing in the same household", "")
-            .contains("residing in ");
         if cutoff
-            || resides
             || has(&[
                 "unrestricted",
                 "without restriction",
@@ -557,16 +744,6 @@ impl Question {
                 "indefinitely",
                 "without sponsorship",
                 "without visa sponsorship",
-                "live in ",
-                "living in ",
-                "reside in ",
-                "currently based",
-                "currently located in",
-                "within commuting",
-                "commuting distance",
-                "local to ",
-                "already based",
-                "already located",
             ])
         {
             return Some(Decision::ExactRule);
@@ -675,6 +852,7 @@ impl Question {
             return Some(Decision::Consent(allowed));
         }
         has(&[
+            "i confirm",
             "i agree",
             "i acknowledge",
             "i consent",
@@ -740,7 +918,40 @@ impl Answers {
     }
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
-        if let Some(decision) = question.decision(self.standing) {
+        // These rules are keyed by employer and notice. A generic "yes" to terms
+        // cannot assert that someone has reviewed a particular document.
+        let read_notice;
+        let notice = match question.role {
+            Some(Role::OpenAiReadNotice) => {
+                // A change to the statement requires a new acknowledgement.
+                read_notice = format!("[OpenAI] {}", question.title.trim());
+                Some(read_notice.as_str())
+            }
+            Some(Role::AnthropicAiPolicy) => Some("[Anthropic] AI Policy for Application"),
+            Some(Role::OpenAiArbitration) if self.standing.arbitration => {
+                Some("[OpenAI] Applicant Arbitration Agreement Acknowledgement")
+            }
+            Some(Role::OpenAiArbitration) => return Err(Unanswered::NeedsUser),
+            _ => None,
+        };
+        if let Some(notice) = notice {
+            let mut rules = self.rules.iter().filter(|rule| {
+                rule.not.is_empty() && rule.any.iter().any(|phrase| phrase.eq_ignore_ascii_case(notice))
+            });
+            let rule = rules.next().ok_or(Unanswered::NeedsUser)?;
+            if rules.next().is_some() {
+                return Err(Unanswered::NeedsUser);
+            }
+            return question
+                .kind
+                .answer_from(&rule.answer)
+                .map_err(|_| Unanswered::NeedsUser);
+        }
+        let decision = question.decision(self.standing);
+        if decision.is_some()
+            || question.asks_about_residence()
+                && matches!(question.kind, Kind::YesNo | Kind::Choice { .. } | Kind::Choices { .. })
+        {
             // A rule that holds the whole question is the user's own decision on it.
             let title = normalized(own_words(&question.title));
             let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
@@ -749,6 +960,9 @@ impl Answers {
                         && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
                 })
             });
+            let Some(decision) = decision else {
+                return question.kind.answer_from(decided.ok_or(Unanswered::NoRule)?);
+            };
             let signed = self.name_asked("Full legal name", None);
             let value = decided.or_else(|| match decision {
                 Decision::Personal
@@ -763,18 +977,14 @@ impl Answers {
                         .iter()
                         .find(|label| {
                             let label = normalized(label);
-                            let label = label.strip_prefix("yes, ").unwrap_or(&label);
-                            matches!(
-                                label.trim_end_matches('.'),
-                                "yes"
-                                    | "i agree"
-                                    | "i consent"
-                                    | "i accept"
-                                    | "i acknowledge"
-                                    | "i agree to the terms of the arbitration agreement"
-                                    | "i acknowledge receipt of the applicant privacy notice"
-                                    | "i acknowledge receipt of the candidate privacy notice"
-                            )
+                            accepts(&label)
+                                || arbitration_option(&title, &label)
+                                || matches!(
+                                    label.strip_prefix("yes, ").unwrap_or(&label).trim_end_matches('.'),
+                                    "i agree to the terms of the arbitration agreement"
+                                        | "i acknowledge receipt of the applicant privacy notice"
+                                        | "i acknowledge receipt of the candidate privacy notice"
+                                )
                         })
                         .map(String::as_str),
                     _ => None,
@@ -1000,6 +1210,13 @@ impl Answers {
         let mut matching = self
             .rules
             .iter()
+            // Board-specific rules must never match by substring on another site.
+            .filter(|rule| {
+                !rule.any.iter().any(|phrase| {
+                    let key = normalized(phrase);
+                    key.starts_with("[anthropic] ") || key.starts_with("[openai] ")
+                })
+            })
             .filter(|rule| holds(&rule.any) && !holds(&rule.not))
             .map(|rule| rule.answer.as_str());
         let Some(first) = matching.next() else {
@@ -1665,6 +1882,60 @@ mod tests {
             ..asked
         };
         assert_eq!(answers().answer(&other), Err(Unanswered::NoRule));
+    }
+
+    #[test]
+    fn routine_confirmations_use_the_saved_choice_and_the_actual_option() {
+        let mut a = Answers::default();
+        let q = |title: &str, kind| Question {
+            title: title.into(),
+            kind,
+            role: None,
+        };
+        let privacy = q("I have read and acknowledge the candidate privacy policy.", Kind::YesNo);
+        a.standing.agrees_to_terms = true;
+        assert_eq!(a.answer(&privacy), Err(Unanswered::NeedsUser));
+        a.standing.privacy = true;
+        a.standing.arbitration = true;
+        assert_eq!(a.answer(&privacy), Ok(Answer::YesNo(true)));
+        for title in [
+            "I acknowledge",
+            "I confirm",
+            "Data consent",
+            "I confirm that I have read the privacy notice",
+            "By clicking “I agree”, I acknowledge that I have read and understood the terms and conditions.*",
+            "I hereby certify that all information I have provided in this application is true, complete and correct to the best of my knowledge.",
+        ] {
+            assert_eq!(a.answer(&q(title, Kind::YesNo)), Ok(Answer::YesNo(true)), "{title}");
+        }
+        for title in [
+            "Please read the arbitration agreement below:",
+            "Agreement to Arbitrate",
+            "Applicant Arbitration Agreement Acknowledgement",
+        ] {
+            let kind = Kind::Choice {
+                options: options(&["No", "I confirm"]),
+            };
+            assert_eq!(
+                a.answer(&q(title, kind)),
+                Ok(Answer::Choice("I confirm".into())),
+                "{title}"
+            );
+        }
+        let boxes = Kind::Choices {
+            options: options(&["I acknowledge"]),
+        };
+        assert_eq!(
+            a.answer(&q("Terms and conditions", boxes)),
+            Ok(Answer::Choices(options(&["I acknowledge"])))
+        );
+        for title in [
+            "I confirm that I am a previous employee",
+            "I confirm that my answers are accurate and I completed this personally",
+            "I have read and agree to the privacy policy and a background check",
+        ] {
+            assert_eq!(a.answer(&q(title, Kind::YesNo)), Err(Unanswered::NeedsUser), "{title}");
+        }
     }
 
     #[test]

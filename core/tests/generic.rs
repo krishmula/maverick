@@ -858,10 +858,7 @@ async fn unsupported_claims_and_consent_never_reach_submit() {
         (
             "Are you able to work in one of our offices?",
             Kind::Choice {
-                options: vec![
-                    "Yes, and I already live in the location listed on the job.".into(),
-                    "No".into(),
-                ],
+                options: vec!["Yes, and I have unrestricted work authorization.".into(), "No".into()],
             },
         ),
         ("Is your visa valid through June 2027?", Kind::YesNo),
@@ -918,5 +915,203 @@ async fn unsupported_claims_and_consent_never_reach_submit() {
                 "{title}"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
+    use maverick_core::answers::{Answer, Kind, Question, Rule};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    use maverick_core::model::ModelAnswer;
+    struct Controls;
+    impl Enter for Controls {
+        async fn enter(&self, _: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+            match field.path.as_str() {
+                "local" => assert_eq!(answer, &Answer::YesNo(false)),
+                "office" => assert_eq!(answer, &Answer::Choice("No".into())),
+                "move" | "consent" => assert_eq!(answer, &Answer::YesNo(true)),
+                _ => panic!("unexpected field"),
+            }
+            Ok(format!("{answer:?}"))
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let mut answers = sample_answers();
+    answers.location = Some("San Jose, California".into());
+    answers.facts.push("Willing to relocate anywhere in the US.".into());
+    answers.rules.push(Rule {
+        any: vec!["relocate".into()],
+        not: vec![],
+        answer: "no".into(),
+    });
+    answers.standing.privacy = true;
+    let field = |path: &str, title: &str, kind| Field {
+        path: path.into(),
+        required: true,
+        held: false,
+        question: Question {
+            title: title.into(),
+            kind,
+            role: None,
+        },
+    };
+    let form = Form {
+        job: "Engineer, Chicago, IL".into(),
+        description: String::new(),
+        fields: vec![
+            field("local", "Are you local to the Chicagoland area?", Kind::YesNo),
+            field(
+                "move",
+                "Do you currently live in or are you able to relocate to the location this job is advertised in?",
+                Kind::YesNo,
+            ),
+            field(
+                "office",
+                "Are you able to work in one of our offices?",
+                Kind::Choice {
+                    options: vec![
+                        "Yes, and I already live in the location listed on the job.".into(),
+                        "No".into(),
+                    ],
+                },
+            ),
+            field(
+                "consent",
+                "I have read and acknowledge the candidate privacy policy.",
+                Kind::YesNo,
+            ),
+        ],
+    };
+    let report = apply::fill_form_with(&page, &answers, form, &Controls, |_, request, count| async move {
+        assert_eq!(count, 3);
+        for fact in [
+            "Current location: San Jose",
+            "Willing to relocate",
+            "Chicagoland",
+            "already live in",
+            "Chicago, IL",
+        ] {
+            assert!(request.contains(fact), "{fact}");
+        }
+        assert!(!request.contains("privacy policy"));
+        Ok(["no", "yes", "No"]
+            .into_iter()
+            .map(|value| ModelAnswer {
+                answer: Some(value.into()),
+                written: false,
+                basis: "Location and relocation".into(),
+            })
+            .collect())
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.held_for_the_user(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_matching_saved_consent_can_pass_without_a_new_selection() {
+    use maverick_core::answers::{Answer, Kind, Question};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("an existing choice was changed")
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| {
+        json!({"result":{"value":{"fields":[
+            {"id":"a","name":"a","widget":"checkbox","value":"Yes","held":true},
+            {"id":"b","name":"b","widget":"radio","value":"No","held":true},
+            {"id":"c","name":"c","widget":"checkbox_group","value":"I confirm","held":true}
+        ]}}})
+    })
+    .await;
+    let mut answers = sample_answers();
+    answers.standing.privacy = true;
+    let form = Form {
+        job: "Engineer".into(),
+        description: String::new(),
+        fields: [
+            ("a", Kind::YesNo),
+            ("b", Kind::YesNo),
+            (
+                "c",
+                Kind::Choices {
+                    options: vec!["I confirm".into()],
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(path, kind)| Field {
+            path: path.into(),
+            required: true,
+            held: true,
+            question: Question {
+                title: "Privacy notice".into(),
+                kind,
+                role: None,
+            },
+        })
+        .collect(),
+    };
+    let report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| async {
+        panic!("consent reached model")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        report.outcomes.iter().map(|o| o.is_open()).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handback_checks_live_selections_missing_from_the_form_api() {
+    use maverick_core::answers::{Answer, Kind, Question};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("a decision was overwritten")
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| {
+        json!({"result":{"value":{"fields":[
+            {"id":"a","name":"a","widget":"select","value":"Yes","held":true},
+            {"id":"b","name":"b","widget":"checkbox","value":"","held":false}
+        ]}}})
+    })
+    .await;
+    let mut answers = sample_answers();
+    let form = Form {
+        job: "Engineer".into(),
+        description: String::new(),
+        fields: [
+            ("a", "AI Policy for Application"),
+            ("b", "I certify that I personally completed this application"),
+        ]
+        .into_iter()
+        .map(|(path, title)| Field {
+            path: path.into(),
+            required: true,
+            held: false,
+            question: Question {
+                title: title.into(),
+                kind: Kind::YesNo,
+                role: None,
+            },
+        })
+        .collect(),
+    };
+    for handed_back in [false, true] {
+        answers.handed_back = handed_back;
+        let report = apply::fill_form_with(&page, &answers, form.clone(), &NoWrites, |_, _, _| async {
+            panic!("consent reached model")
+        })
+        .await
+        .unwrap();
+        let why = report.held_for_the_user().unwrap();
+        assert_eq!(why.contains("AI Policy"), !handed_back);
+        assert!(why.contains("personally completed"));
     }
 }
