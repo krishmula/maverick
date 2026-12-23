@@ -382,6 +382,11 @@ impl System {
         } else {
             serde_json::Value::Null
         };
+        let code_request = if self == Self::Greenhouse {
+            greenhouse::code_request(page).await
+        } else {
+            None
+        };
         let since = jiff::Timestamp::now();
         if !page
             .click_if(&button, || may_submit.load(Ordering::SeqCst))
@@ -480,7 +485,8 @@ impl System {
                 "code" => {
                     if self == Self::Greenhouse
                         && let Some((before, email)) = context
-                        && greenhouse::verify_application(page, before, email, since, may_submit).await
+                        && let Some(request) = &code_request
+                        && greenhouse::verify_application(page, before, email, since, may_submit, request).await
                     {
                         entered_code = true;
                         continue;

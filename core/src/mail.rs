@@ -51,6 +51,9 @@ async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>,
     google::access_token(&client, email).await.map(Some)
 }
 
+/// An earlier employer-only code can belong to another posting or a resend.
+pub(crate) const APPLICATION_WINDOW: Duration = Duration::from_secs(600);
+
 /// Application codes must be unique across the entire fresh result set.
 /// Never reuse the newest sign-in code or guess between simultaneous applications.
 pub(crate) async fn application_code(
@@ -58,12 +61,16 @@ pub(crate) async fn application_code(
     board: &str,
     job: &str,
     title: &str,
+    employer: Option<&str>,
     since: Timestamp,
 ) -> Result<Option<String>, String> {
     let Some(token) = read_token(email).await? else {
         return Ok(None);
     };
-    let query = crate::http::form_encoded(&format!("from:greenhouse.io after:{} code", since.as_second()));
+    let query = crate::http::form_encoded(&format!(
+        "{{from:greenhouse.io from:no-reply@us.greenhouse-mail.io}} after:{} code",
+        (since - APPLICATION_WINDOW).as_second() - 1
+    ));
     let search = format!("{MESSAGES}?maxResults=10&q={query}");
     loop {
         let found = google::call(&token, "GET", &search, None).await?;
@@ -79,7 +86,7 @@ pub(crate) async fn application_code(
         {
             messages.push(google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?);
         }
-        if let Some(result) = application_match(&messages, email, board, job, title, since) {
+        if let Some(result) = application_match(&messages, email, board, job, title, employer, since) {
             return Ok(result);
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -93,17 +100,29 @@ fn application_match(
     board: &str,
     job: &str,
     title: &str,
+    employer: Option<&str>,
     since: Timestamp,
 ) -> Option<Option<String>> {
-    let mut matches = messages
-        .iter()
-        .filter_map(|m| after(m, since, |m| application_message(m, email, board, job, title)));
+    let mut matches = messages.iter().filter_map(|m| {
+        after(m, since - APPLICATION_WINDOW, |m| {
+            let fresh = after(m, since, |_| Some(())).is_some();
+            application_message(m, email, board, job, title, employer, fresh.then_some(since))
+        })
+    });
     let first = matches.next()?;
     Some(first.filter(|_| matches.next().is_none()))
 }
 
 // A relevant message without one clear code also makes the result ambiguous.
-fn application_message(message: &Value, email: &str, board: &str, job: &str, title: &str) -> Option<Option<String>> {
+fn application_message(
+    message: &Value,
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    employer: Option<&str>,
+    fresh: Option<Timestamp>,
+) -> Option<Option<String>> {
     let headers = message["payload"]["headers"].as_array()?;
     let header = |key: &str| {
         let mut values = headers
@@ -120,15 +139,36 @@ fn application_message(message: &Value, email: &str, board: &str, job: &str, tit
         address.to_owned()
     };
     let sender = mailbox(header("From")?);
-    if !matches!(
-        sender.split_once('@')?.1,
-        "greenhouse.io" | "us.greenhouse.io" | "eu.greenhouse.io"
-    ) || !mailbox(header("To")?).eq_ignore_ascii_case(email)
-    {
+    if !mailbox(header("To")?).eq_ignore_ascii_case(email) {
         return None;
     }
     let subject = header("Subject")?;
     let content = crate::apply::plain_text(&body(&message["payload"]));
+    if sender == "no-reply@us.greenhouse-mail.io" {
+        let company = subject.strip_prefix("security code for your application to ")?;
+        if company.is_empty() || company != employer?.trim().to_lowercase() {
+            return None;
+        }
+        // Gmail may deliver an older message after Submit. Check the sender's
+        // timestamp as well as Gmail's delivery time, at email precision.
+        let sent = headers
+            .iter()
+            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("date")))
+            .and_then(|h| jiff::fmt::rfc2822::parse(h["value"].as_str()?).ok())
+            .map(|date| date.timestamp().as_second());
+        let Some(since) = fresh else { return Some(None) };
+        if !sent.is_some_and(|t| (since.as_second()..=since.as_second() + 40).contains(&t)) {
+            return Some(None);
+        }
+        return Some(security_code(&content));
+    }
+    fresh?;
+    if !matches!(
+        sender.split_once('@')?.1,
+        "greenhouse.io" | "us.greenhouse.io" | "eu.greenhouse.io"
+    ) {
+        return None;
+    }
     let text = format!(
         "{subject} {}",
         if content.trim().is_empty() {
@@ -169,6 +209,29 @@ fn application_message(message: &Value, email: &str, board: &str, job: &str, tit
             .filter(|first| codes.all(|other| other == *first))
             .map(str::to_owned),
     )
+}
+
+/// Greenhouse repeats the same code in the plain text and HTML alternatives.
+/// Only accept digits immediately following the application instruction.
+fn security_code(content: &str) -> Option<String> {
+    let text = content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let marker = "security code field on your application:";
+    let mut found = None;
+    for tail in text.split(marker).skip(1) {
+        let code = tail.split_whitespace().next()?;
+        if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) || found.is_some_and(|prior| prior != code) {
+            return None;
+        }
+        found = Some(code);
+    }
+    let code = found?;
+    if text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()) && n != code)
+    {
+        return None;
+    }
+    Some(code.to_owned())
 }
 
 /// What `read` finds in the newest mail that arrived after `since` and holds it.
@@ -417,6 +480,83 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn security_message(company: &str, digits: &str) -> Value {
+        let body = format!("Copy and paste this code into the security code field on your application:\n{digits}\n");
+        let encoded = base64::engine::general_purpose::URL_SAFE.encode(body);
+        json!({"internalDate":"101000","payload":{"headers":[
+            {"name":"From","value":"Greenhouse <no-reply@us.greenhouse-mail.io>"},
+            {"name":"To","value":"Ada <ada@example.org>"},
+            {"name":"Subject","value":format!("Security code for your application to {company}")},
+            {"name":"Date","value":"Thu, 01 Jan 1970 00:01:41 +0000"}
+        ],"mimeType":"text/plain","body":{"data":encoded}}})
+    }
+
+    #[test]
+    fn employer_only_codes_match_the_posting_name_and_preserve_leading_zeros() {
+        let companies = [
+            ("cssmerge", "ATOMS Careers page"),
+            ("bandwidth", "Bandwidth"),
+            ("wasabi", "Wasabi Technologies"),
+        ];
+        let messages = companies
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| security_message(name, &format!("{i:08}")))
+            .collect::<Vec<_>>();
+        for (i, (board, company)) in companies.iter().enumerate() {
+            let result = application_match(
+                &messages,
+                "ada@example.org",
+                board,
+                "7777777",
+                "Engineer",
+                Some(company),
+                Timestamp::from_second(100).unwrap(),
+            );
+            assert_eq!(result, Some(Some(format!("{i:08}"))));
+        }
+    }
+
+    #[test]
+    fn employer_only_codes_require_one_fresh_message_for_the_exact_employer() {
+        let select = |messages: &[Value]| {
+            application_match(
+                messages,
+                "ada@example.org",
+                "wasabi",
+                "7777777",
+                "Engineer",
+                Some("Wasabi Technologies"),
+                Timestamp::from_second(100).unwrap(),
+            )
+        };
+        let good = security_message("Wasabi Technologies", "01234567");
+        let other = security_message("Wasabi Technologies Europe", "87654321");
+        assert_eq!(select(&[other]), None);
+        let mut stale = good.clone();
+        stale["internalDate"] = json!("99000");
+        assert_eq!(select(&[stale.clone()]), Some(None));
+        assert_eq!(select(&[stale, good.clone()]), Some(None));
+        assert_eq!(
+            select(&[good.clone(), security_message("Wasabi Technologies", "12345678")]),
+            Some(None)
+        );
+        for (index, wrong) in [
+            (0, "no-reply@us.greenhouse-mail.io.example.org"),
+            (0, "someone@us.greenhouse-mail.io"),
+            (1, "different@example.org"),
+            (2, "Security code for login to Wasabi Technologies"),
+            (3, "Thu, 01 Jan 1970 00:01:39 +0000"),
+        ] {
+            let mut msg = good.clone();
+            msg["payload"]["headers"][index]["value"] = json!(wrong);
+            assert_eq!(select(&[msg]).flatten(), None);
+        }
+        for invalid in ["123456", "123456789", "12345678 23456789", "12345678A", ""] {
+            assert_eq!(select(&[security_message("Wasabi Technologies", invalid)]), Some(None));
+        }
+    }
+
     #[test]
     fn application_verification_is_bound_to_time_employer_job_and_recipient() {
         let since = Timestamp::from_second(100).unwrap();
@@ -427,7 +567,15 @@ mod tests {
         ]},"snippet":"For Software Engineer at ExampleCo 123456"});
         let read = |m: &Value| {
             after(m, since, |m| {
-                application_message(m, "ada@example.org", "exampleco", "7777777", "Software Engineer")
+                application_message(
+                    m,
+                    "ada@example.org",
+                    "exampleco",
+                    "7777777",
+                    "Software Engineer",
+                    None,
+                    Some(since),
+                )
             })
         };
         assert_eq!(read(&message), Some(Some("123456".into())));
@@ -441,6 +589,7 @@ mod tests {
                 "exampleco",
                 "7777777",
                 "Software Engineer",
+                None,
                 since,
             )
         };

@@ -4,7 +4,11 @@
 //! The plan comes from the same data and not from guesses about the page. Greenhouse's public
 //! API lists the questions too, but the page's content security policy blocks requests to it.
 
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -198,6 +202,70 @@ fn posting(address: &str) -> Option<Posting<'_>> {
     })
 }
 
+/// Employer-only mail cannot distinguish two roles on the same board. Keep
+/// recent presses even after a timeout, since delivery can lag behind the tab.
+#[derive(Clone)]
+pub(crate) struct CodeRequest {
+    board: String,
+    employer: String,
+    at: Instant,
+    ambiguous: Arc<AtomicBool>,
+}
+
+impl CodeRequest {
+    fn record(recent: &mut Vec<Self>, board: &str, employer: &str, at: Instant) -> Self {
+        recent.retain(|r| at.saturating_duration_since(r.at) < crate::mail::APPLICATION_WINDOW);
+        let request = Self {
+            board: board.to_lowercase(),
+            employer: employer.trim().to_lowercase(),
+            at,
+            ambiguous: Arc::new(AtomicBool::new(false)),
+        };
+        for previous in recent.iter() {
+            if previous.board == request.board
+                || (!request.employer.is_empty() && previous.employer == request.employer)
+            {
+                previous.ambiguous.store(true, Ordering::SeqCst);
+                request.ambiguous.store(true, Ordering::SeqCst);
+            }
+        }
+        recent.push(request.clone());
+        request
+    }
+
+    fn unique(&self) -> bool {
+        !self.ambiguous.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) async fn code_request(page: &Page) -> Option<CodeRequest> {
+    static RECENT: Mutex<Vec<CodeRequest>> = Mutex::new(Vec::new());
+    let data = page
+        .evaluate(
+            r#"(() => {
+        const posts=Object.values(window.__remixContext?.state?.loaderData ?? {}).filter(d=>d?.jobPost);
+        return { url:location.href, employer:posts.length===1 ? posts[0].jobPost.company_name : null };
+    })()"#,
+        )
+        .await
+        .ok()?;
+    let Posting {
+        on: Board::Hosted { board, .. },
+        on_form: true,
+        ..
+    } = posting(data["url"].as_str()?)?
+    else {
+        return None;
+    };
+    let employer = data["employer"].as_str().unwrap_or_default();
+    Some(CodeRequest::record(
+        &mut *RECENT.lock().ok()?,
+        board,
+        employer,
+        Instant::now(),
+    ))
+}
+
 /// Only the original hosted board may receive an application code. Avoid
 /// keyboard focus races by checking the document and setting the field together.
 pub(crate) async fn verify_application(
@@ -205,7 +273,8 @@ pub(crate) async fn verify_application(
     before: &crate::generic::Snapshot,
     email: &str,
     since: jiff::Timestamp,
-    approved: &std::sync::atomic::AtomicBool,
+    approved: &AtomicBool,
+    request: &CodeRequest,
 ) -> bool {
     let Some(Posting {
         on: Board::Hosted { board, .. },
@@ -215,7 +284,7 @@ pub(crate) async fn verify_application(
     else {
         return false;
     };
-    if email.is_empty() || before.document_id.is_empty() {
+    if email.is_empty() || before.document_id.is_empty() || !board.eq_ignore_ascii_case(&request.board) {
         return false;
     }
     let target = format!(
@@ -232,13 +301,13 @@ pub(crate) async fn verify_application(
         quoted(&before.url),
         quoted(&before.document_id)
     );
-    let allowed = || approved.load(std::sync::atomic::Ordering::SeqCst);
+    let allowed = || approved.load(Ordering::SeqCst) && request.unique();
     if !allowed() || page.evaluate(&format!("({target})?.value === ''")).await.ok() != Some(Value::Bool(true)) {
         return false;
     }
     let Ok(Ok(Some(code))) = tokio::time::timeout(
         Duration::from_secs(40),
-        crate::mail::application_code(email, board, id, &before.heading, since),
+        crate::mail::application_code(email, board, id, &before.heading, Some(&request.employer), since),
     )
     .await
     else {
@@ -777,6 +846,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn overlapping_roles_invalidate_both_requests_until_the_window_expires() {
+        let now = Instant::now();
+        let mut recent = Vec::new();
+        let first = CodeRequest::record(&mut recent, "cssmerge", "ATOMS Careers page", now);
+        let other = CodeRequest::record(&mut recent, "bandwidth", "Bandwidth", now);
+        assert!(first.unique() && other.unique());
+        let second = CodeRequest::record(&mut recent, "another", "atoms careers page", now);
+        assert!(!first.unique() && !second.unique() && other.unique());
+        let third = CodeRequest::record(&mut recent, "cssmerge", "", now);
+        assert!(!third.unique());
+        let later = CodeRequest::record(
+            &mut recent,
+            "cssmerge",
+            "ATOMS Careers page",
+            now + crate::mail::APPLICATION_WINDOW,
+        );
+        assert!(later.unique());
+    }
 
     #[test]
     fn a_posting_address_is_recognized_on_every_hosted_board() {
