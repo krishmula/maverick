@@ -7,6 +7,7 @@ mod cli;
 mod connections;
 mod countdown;
 mod day;
+mod editing;
 mod figure;
 mod icon;
 mod main_view;

@@ -1294,6 +1294,10 @@ impl Render for Connections {
                 .gap(px(22.))
         };
         // The first-run guide shows one section at a time, with no panels around it.
+        // The answers editor scrolls by itself, so its save bar stays in view.
+        if self.only == Some(Section::Answers) {
+            return self.answers.clone().into_any_element();
+        }
         if let Some(only) = self.only {
             return h_flex()
                 .size_full()
@@ -1326,10 +1330,22 @@ impl Render for Connections {
             Panel::Models => content("models-page")
                 .child(status)
                 .child(self.section(Section::Models, &palette, cx)),
-            Panel::Answers => content("answers-page")
-                .child(status)
-                .child(self.section(Section::Answers, &palette, cx)),
-            Panel::Voice => content("voice-page").child(status).child(self.voice.clone()),
+            Panel::Answers => editor_page(
+                "answers-page",
+                "Your answers",
+                "What Maverick fills in on applications, and what it scores jobs against.",
+                status,
+                self.answers.clone(),
+                &palette,
+            ),
+            Panel::Voice => editor_page(
+                "voice-page",
+                "Your voice",
+                "How you write, so that what Maverick drafts sounds like you.",
+                status,
+                self.voice.clone(),
+                &palette,
+            ),
             Panel::Resumes => content("resumes-page")
                 .child(status)
                 .child(Library::shared(self.browser.read(cx).database(), cx)),
@@ -1359,6 +1375,33 @@ impl Render for Connections {
     }
 }
 
+/// A panel whose editor scrolls by itself, under a title that stays in view.
+fn editor_page(
+    id: &'static str,
+    title: &'static str,
+    says: &'static str,
+    status: Div,
+    editor: impl IntoElement,
+    palette: &Palette,
+) -> gpui_kit::Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .child(
+            v_flex()
+                .flex_none()
+                .px(px(28.))
+                .pt(px(20.))
+                .gap(px(2.))
+                .child(ui::serif(title).text_size(px(22.)).line_height(px(28.)))
+                .child(ui::serif(says).text_color(palette.muted))
+                .child(status),
+        )
+        .child(div().flex_1().min_h_0().child(editor))
+}
+
 impl Connections {
     fn section(&self, section: Section, palette: &Palette, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         match section {
@@ -1374,6 +1417,11 @@ impl Connections {
     fn rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let panels = Panel::ALL.map(|shows| {
             let on = self.panel == shows;
+            let unsaved = match shows {
+                Panel::Answers => self.answers.read(cx).has_unsaved(cx),
+                Panel::Voice => self.voice.read(cx).has_unsaved(cx),
+                _ => false,
+            };
             let ink = palette.ink;
             let accent = palette.accent;
             let base = h_flex()
@@ -1382,7 +1430,9 @@ impl Connections {
                 .py(px(6.))
                 .rounded(px(2.))
                 .border_1()
-                .child(ui::square(if on {
+                .child(ui::square(if unsaved {
+                    palette.signal(Signal::Yours)
+                } else if on {
                     palette.signal(Signal::Done)
                 } else {
                     gpui_kit::transparent_black()
@@ -1400,7 +1450,11 @@ impl Connections {
             };
             ui::button(
                 SharedString::from(format!("settings-{}", shows.id())),
-                format!("Show {}", shows.name()),
+                format!(
+                    "Show {}{}",
+                    shows.name(),
+                    if unsaved { ", unsaved changes" } else { "" }
+                ),
                 face,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.show_panel(shows, cx)))
