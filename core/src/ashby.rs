@@ -84,7 +84,27 @@ pub async fn read_form(address: &str) -> Result<Form, String> {
     });
     let api = format!("{HOST}api/non-user-graphql?op=ApiJobPosting");
     let reply = crate::http::post("Ashby", &api, &[], &body).await?;
-    form(&reply).map_err(|error| error.to_string())
+    form_at(address, &reply).map_err(|error| error.to_string())
+}
+
+/// Keep the arbitration acknowledgement separate from the personal certification.
+pub fn form_at(address: &str, reply: &Value) -> Result<Form, FillError> {
+    let mut form = form(reply)?;
+    if posting_path(address).is_some_and(|(path, _)| path.starts_with("openai/")) {
+        for field in &mut form.fields {
+            if field.question.title == "Applicant Arbitration Agreement Acknowledgement"
+                && matches!(&field.question.kind, Kind::Choices { options } if options.len() == 1)
+            {
+                field.question.role = Some(Role::OpenAiArbitration);
+            } else if field.question.title.contains("personally completed this application")
+                && matches!(&field.question.kind, Kind::Choices { options }
+                    if options.as_slice() == ["I confirm I have read the above."])
+            {
+                field.question.role = Some(Role::OpenAiReadNotice);
+            }
+        }
+    }
+    Ok(form)
 }
 
 /// Reads the form out of Ashby's reply to `FORM_QUERY`.
@@ -265,7 +285,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             _ => break described,
         }
     };
-    fill_application(page, answers, form(&described)?).await
+    fill_application(page, answers, form_at(address, &described)?).await
 }
 
 /// Fill an open Ashby application from its API description, including required

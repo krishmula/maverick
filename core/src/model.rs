@@ -13,6 +13,10 @@ use crate::voice::Voice;
 
 const INSTRUCTIONS: &str = "You fill in a job application for the applicant described in the facts. \
 Use the saved facts, resume and records. If they do not settle a question, the answer is null. \
+Use ordinary geographic knowledge to infer city, region, country, time zone and locality from current location. \
+Evaluate current residence separately from willingness to relocate, relocation assistance and onsite availability. \
+For live there OR willing to relocate, either suffices. Use the job location and the applicant's stated limits. \
+Check every condition in an option. Willingness to move alone cannot establish current residence. \
 Never guess, and never invent experience, skills, dates or numbers. \
 The job description says only what the job itself requires. Use it for a question that asks whether \
 the applicant meets a requirement of the job, such as its minimum years of experience: \
