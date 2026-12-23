@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task};
-use maverick_core::answers::Answers;
+use maverick_core::answers::{Answers, Given};
 use maverick_core::application_answers::Draft;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
@@ -145,6 +145,7 @@ impl Browser {
                         address,
                         title: title.clone(),
                         tab: None,
+                        asked: None,
                         report: None,
                         step: Step::NeedsYou(REOPEN.into()),
                     });
@@ -359,6 +360,7 @@ impl Browser {
             run.recoverable = true;
             run.tab = None;
             run.report = None;
+            run.asked = None;
             if let Some(key) = form_key(address) {
                 self.unwatched.insert(key, (run.title.clone(), address.to_owned()));
             }
@@ -644,6 +646,7 @@ impl Browser {
         }
         if let Some(run) = self.queue.get_mut(address) {
             run.step = Step::Submitting;
+            run.asked = None;
         }
         self.log_step(address, cx);
         cx.notify();
@@ -677,6 +680,73 @@ impl Browser {
         .detach();
     }
 
+    /// Takes the user's answer to the question a form waits for. Once every question has one,
+    /// Maverick enters them, and submits the form only if it could submit it before.
+    pub fn answer(&mut self, address: &str, asked: &str, typed: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get_mut(address) else {
+            return;
+        };
+        // An answer to a question the form no longer waits for comes from an old notification.
+        let Some(question) = run.question().filter(|question| question.title == asked).cloned() else {
+            return;
+        };
+        let title = run.title.clone();
+        let Some(waits) = run.asked.as_mut() else {
+            return;
+        };
+        cx.notify();
+        let answer = match question.read_reply(typed) {
+            Ok(answer) => answer,
+            Err(problem) => {
+                waits.problem = Some(problem);
+                return;
+            }
+        };
+        waits.open.remove(0);
+        waits.problem = None;
+        waits.given.push(Given {
+            question: question.title.clone(),
+            answer: answer.clone(),
+        });
+        let done = waits.open.is_empty();
+        let company = title.rsplit_once(" at ").map(|(_, company)| company);
+        let kept = self.answers_file.as_deref().map_or(Ok(false), |file| {
+            maverick_core::answers::remember(file, &question, &answer, company)
+        });
+        let what = match kept {
+            Ok(true) => "You answered a question from a notification. Maverick keeps the answer for other forms.",
+            Ok(false) => "You answered a question from a notification. The answer is for this form only.",
+            Err(error) => {
+                eprintln!("maverick: could not keep an answer: {error}");
+                "You answered a question from a notification. Maverick could not keep it for other forms."
+            }
+        };
+        let entry = Activity::now(address, &title, ActivityKind::Decided, what)
+            .with_detail(format!("{}: {answer}", question.title));
+        self.log(entry, cx);
+        if done {
+            self.enter_answers(address, title, cx);
+        }
+    }
+
+    /// Fills the open form again with the answers the user gave, leaving what it holds alone.
+    fn enter_answers(&mut self, address: &str, title: String, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get_mut(address) else {
+            return;
+        };
+        let (Some(tab), Some(asked)) = (run.tab.clone(), run.asked.take()) else {
+            return;
+        };
+        let settled = run.report.as_ref().map(Report::settled).unwrap_or_default();
+        run.step = Step::Filling;
+        let target = Target::Answered {
+            tab,
+            given: asked.given,
+            settled,
+        };
+        self.run_fill(address.to_owned(), title, target, false, cx);
+    }
+
     /// Fills the form at `target` for the queued posting at `address`, and follows the run to its end.
     /// Recovery can reopen a tab or reuse a browser-restored tab. Neither authorizes submission.
     fn run_fill(
@@ -690,7 +760,8 @@ impl Browser {
         let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
         let restoring = matches!(target, Target::Restore(_) | Target::Posting { restore: true, .. });
         let handed_back = matches!(target, Target::HandedBack(_));
-        let keep_for_review = restoring || handed_back;
+        // Only the first fill of a posting may end without the user. Every other one has their tab.
+        let keep_for_review = !matches!(target, Target::Posting { restore: false, .. });
         let may_submit = Arc::new(AtomicBool::new(
             !restoring && (handed_back || self.queue.get(&address).is_some_and(|run| run.auto_company.is_some())),
         ));
@@ -750,6 +821,16 @@ impl Browser {
                         );
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = queue::after_fill(&filled.report, filled.sent.as_ref());
+                            // After a press of Submit, only the page says what is left.
+                            let open = match filled.sent {
+                                None => filled.report.open_questions(),
+                                Some(_) => Vec::new(),
+                            };
+                            run.asked = (!open.is_empty()).then(|| queue::Asked {
+                                open,
+                                given: Vec::new(),
+                                problem: None,
+                            });
                             run.report = Some(filled.report);
                             run.recoverable = false;
                             run.system = Some(filled.system);
@@ -898,6 +979,7 @@ impl Browser {
                     step: Step::NeedsYou(why.to_owned()),
                     tab: Some(tab.clone()),
                     report: None,
+                    asked: None,
                 })
             };
             if adopted {
@@ -973,6 +1055,12 @@ enum Target {
     /// Let Maverick finish after the user completed the missing answers.
     HandedBack(Tab),
     Restore(Tab),
+    /// Enter the answers the user gave away from the form. Its tab stays where it is.
+    Answered {
+        tab: Tab,
+        given: Vec<Given>,
+        settled: Vec<String>,
+    },
     /// A new tab. Reopen for review in the foreground, with submission disabled.
     Posting {
         address: String,
@@ -1254,7 +1342,7 @@ async fn fill_form(
     }
     let answers_file = answers_file.ok_or("This system has no application data directory.")?;
     // Read on every run, so an edit to the file counts at once.
-    let answers = Answers::load_with_voice(&answers_file)?;
+    let mut answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let handed_back = matches!(target, Target::HandedBack(_));
     let (mut tab, form, source) = match target {
@@ -1264,6 +1352,12 @@ async fn fill_form(
                 window_id: tab.tab.window_id,
             };
             bridge.request(tab.connection, &forward).await.map_err(said)?;
+            let source = tab.tab.url.clone();
+            (tab, None, source)
+        }
+        Target::Answered { tab, given, settled } => {
+            answers.given = given;
+            answers.settled = settled;
             let source = tab.tab.url.clone();
             (tab, None, source)
         }
@@ -2167,6 +2261,7 @@ mod tests {
                 step: Step::NeedsYou("1 required field needs your answer.".into()),
                 tab: Some(tab),
                 report,
+                asked: None,
                 system: None,
             });
         });
@@ -2198,6 +2293,52 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the hand-back ends: {step:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Every question gets an answer before Maverick goes back to the form. A reply from a
+    /// notification about an earlier question changes nothing.
+    #[gpui_kit::test]
+    fn answers_from_a_notification_go_into_the_form_once_all_are_given(cx: &mut gpui_kit::TestAppContext) {
+        use maverick_core::answers::{Kind, Question};
+        cx.executor().allow_parking();
+        let (browser, address, _runtime) = waiting_browser(cx, None);
+        let question = |title: &str, kind: Kind| Question {
+            title: title.into(),
+            kind,
+            role: None,
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let answers = scratch.path().join("answers.json");
+        std::fs::write(&answers, r#"{ "name": "Ada Example" }"#).unwrap();
+        let reply = |cx: &mut gpui_kit::TestAppContext, asked: &str, typed: &str| {
+            browser.update(cx, |browser, cx| browser.answer(&address, asked, typed, cx));
+            browser.read_with(cx, |browser, _| browser.queue().get(&address).unwrap().clone())
+        };
+        browser.update(cx, |browser, _| {
+            browser.answers_file = Some(answers.clone());
+            browser.queue.get_mut(&address).unwrap().asked = Some(queue::Asked {
+                open: vec![question("Own a car?", Kind::YesNo), question("Years of Go", Kind::Text)],
+                given: Vec::new(),
+                problem: None,
+            });
+        });
+        assert_eq!(
+            reply(cx, "Own a car?", "maybe").asked.unwrap().problem.as_deref(),
+            Some("Answer yes or no.")
+        );
+        let run = reply(cx, "Own a car?", "Yes");
+        assert_eq!(run.question().unwrap().title, "Years of Go");
+        assert_eq!(run.asked.as_ref().unwrap().problem, None);
+        assert_eq!(reply(cx, "Own a car?", "No"), run);
+        assert_eq!(reply(cx, "Years of Go", "2").step, Step::Filling);
+        // No Chrome is connected here, so the form stays with the user.
+        let (step, logged) = settled(cx, &browser, &address);
+        assert!(matches!(step, Step::NeedsYou(_)), "{step:?}");
+        assert!(
+            !logged.iter().any(|(kind, _)| *kind == ActivityKind::Submitted),
+            "{logged:?}"
+        );
+        assert_eq!(Answers::load_with_voice(&answers).unwrap().remembered.len(), 2);
     }
 
     /// A form Maverick filled, handed back, gets its Submit pressed. When the press cannot happen,
@@ -2305,6 +2446,7 @@ mod tests {
                 step: Step::NeedsYou("Workday did not take My Experience.".into()),
                 tab: Some(tab),
                 report: Some(stopped),
+                asked: None,
                 system: None,
             });
         });

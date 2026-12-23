@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use maverick_core::answers::Answers;
+use maverick_core::answers::{Answers, Given};
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
 use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab};
@@ -2892,6 +2892,7 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
         let mut report = Report {
             outcomes: vec![Outcome {
                 title: "Email".into(),
+                question: None,
                 required: true,
                 result: FieldResult::Filled {
                     shown: answers.email.clone(),
@@ -3117,6 +3118,62 @@ async fn amazon_review_uses_only_the_final_panel_after_a_completed_step() {
         Sent::Confirmed
     );
     assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+}
+
+/// The answers the user gave from a notification go into the open form. What Maverick entered
+/// before and what the user changed in the tab since then stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn answers_given_away_from_the_form_fill_only_the_open_questions() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(r#"<title>Application</title><form>
+        <label for="team">Favorite team</label><input id="team" required>
+        <label for="go">Years of Go</label>
+        <select id="go" required><option value="">Select</option><option>None</option><option>1 to 3</option><option>More</option></select>
+        <label for="pay">Desired pay</label><input id="pay" required>
+        <label><input type="checkbox" required id="privacy">I accept the privacy policy</label>
+        <button type="submit" onclick="presses++; return false">Submit application</button></form>
+        <script>window.presses=0; window.writes=[]; addEventListener("input", e => writes.push(e.target.id), true)</script>"#).await;
+    page.navigate(&url).await.unwrap();
+    let mut answers: Answers = serde_json::from_value(json!({ "rules": [
+        { "any": ["favorite team"], "answer": "Reds" },
+        { "any": ["i accept the privacy policy"], "answer": "yes" },
+    ]}))
+    .unwrap();
+    let (_, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    let asked: Vec<_> = report.open_questions();
+    let titles: Vec<&str> = asked.iter().map(|question| question.title.as_str()).collect();
+    assert_eq!(titles, ["Years of Go", "Desired pay"]);
+
+    page.evaluate("team.value = 'Blues'; writes.length = 0").await.unwrap();
+    answers.settled = report.settled();
+    answers.given = asked
+        .iter()
+        .zip(["2", "100000"])
+        .map(|(question, typed)| Given {
+            question: question.title.clone(),
+            answer: question.read_reply(typed).unwrap(),
+        })
+        .collect();
+    let (_, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(report.held_for_the_user(), None);
+    assert_eq!(
+        page.evaluate("[team.value, go.value, pay.value, privacy.checked, presses, [...new Set(writes)]]")
+            .await
+            .unwrap(),
+        json!(["Blues", "1 to 3", "100000", true, 0, ["go", "pay"]])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

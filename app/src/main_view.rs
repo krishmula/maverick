@@ -27,7 +27,9 @@ use crate::mav::Mav;
 use crate::menu_bar::MenuBar;
 use crate::motion;
 use crate::notices::{Notices, Opens};
+use crate::notify::Reply;
 use crate::outreach::{OutreachView, PostsEvent};
+use crate::queue::Step;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
 use crate::setup::{Finished, Setup};
 use crate::ui::{self, Palette, Signal};
@@ -219,18 +221,18 @@ impl MainView {
         cx.notify();
     }
 
-    /// Hears the clicks on notifications and on the menu bar item, and keeps both up to date.
+    /// Hears the clicks and answers on notifications and on the menu bar item, and keeps both up to date.
     pub fn follow_notifications(
         &mut self,
-        mut clicks: UnboundedReceiver<Opens>,
+        mut replies: UnboundedReceiver<Reply>,
         menu_bar: Option<(MenuBar, UnboundedReceiver<()>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self._listening.push(cx.spawn_in(window, async move |this, cx| {
-            while let Some(opens) = clicks.recv().await {
+            while let Some(reply) = replies.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| this.open(opens, window, cx))
+                    .update_in(cx, |this, window, cx| this.heed(reply, window, cx))
                     .is_err()
                 {
                     return;
@@ -258,6 +260,25 @@ impl MainView {
                 }
             }
         }));
+    }
+
+    fn heed(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        match reply {
+            Reply::Open(opens) => self.open(opens, window, cx),
+            Reply::Submit(address) => self.browser.update(cx, |browser, cx| {
+                let ready = browser.queue().get(&address).is_some_and(|run| run.step == Step::Ready);
+                if ready {
+                    browser.finish(&address, cx);
+                }
+            }),
+            Reply::Answer {
+                address,
+                question,
+                typed,
+            } => self
+                .browser
+                .update(cx, |browser, cx| browser.answer(&address, &question, &typed, cx)),
+        }
     }
 
     /// Goes where a click on a notification leads. A form whose tab is open comes up in Chrome.

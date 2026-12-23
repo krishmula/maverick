@@ -312,6 +312,7 @@ mod tests {
     fn outcome(title: &str, result: FieldResult) -> Outcome {
         Outcome {
             title: title.into(),
+            question: None,
             required: false,
             result,
         }

@@ -741,6 +741,8 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub title: String,
+    /// The question as the fill read it. `None` for a box a filler ticked by itself.
+    pub question: Option<Question>,
     pub required: bool,
     pub result: FieldResult,
 }
@@ -768,6 +770,47 @@ impl Outcome {
 }
 
 impl Report {
+    /// The questions left for the user, when short answers to them are all this form waits for.
+    /// Empty when anything else holds the form, such as a consent or an answer that did not go in.
+    pub fn open_questions(&self) -> Vec<Question> {
+        if self.model_problem.is_some() || !matches!(self.end, End::Page | End::Stopped(_)) {
+            return Vec::new();
+        }
+        if self
+            .outcomes
+            .iter()
+            .any(|outcome| matches!(outcome.result, FieldResult::Failed(_)))
+        {
+            return Vec::new();
+        }
+        let named_once = |title: &str| self.outcomes.iter().filter(|outcome| outcome.title == title).count() == 1;
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.is_open())
+            .map(|outcome| {
+                outcome
+                    .question
+                    .clone()
+                    .filter(|question| question.takes_a_short_answer() && named_once(&outcome.title))
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
+    /// The questions this fill left nothing to do for.
+    pub fn settled(&self) -> Vec<String> {
+        self.outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome.result,
+                    FieldResult::Filled { .. } | FieldResult::Left(Unanswered::Held)
+                )
+            })
+            .map(|outcome| outcome.title.clone())
+            .collect()
+    }
+
     /// Why the submit is left to the user, or `None` when Maverick may submit the form itself.
     ///
     /// Written answers pass the same submission checks as other answers. The fill checks
@@ -925,7 +968,19 @@ where
     // A resume upload may populate or redraw the rest of the page.
     let mut order: Vec<_> = (0..fields.len()).collect();
     order.sort_by_key(|&i| fields[i].question.role != Some(Role::Resume));
+    let filled_before = match answers.settled.is_empty() {
+        true => None,
+        false => Some(generic::scan_page(page).await?),
+    };
     for i in order {
+        // An earlier fill settled this one, and the page still holds the answer.
+        if let Some(before) = &filled_before
+            && answers.settled.contains(&fields[i].question.title)
+            && before.control(&fields[i]).is_some_and(|control| control.held)
+        {
+            results[i] = FieldResult::Left(Unanswered::Held);
+            continue;
+        }
         // Never overwrite a decision already present on the form. Only a
         // deliberate handback establishes that the user reviewed it.
         if fields[i].held && fields[i].question.decision(answers.standing).is_some() {
@@ -1150,8 +1205,9 @@ where
         .into_iter()
         .zip(results)
         .map(|(field, result)| Outcome {
-            title: field.question.title,
+            title: field.question.title.clone(),
             required: field.required,
+            question: Some(field.question),
             result,
         })
         .collect();
@@ -1455,8 +1511,9 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
         .zip(results)
         .zip(planned)
         .map(|((field, result), planned)| Outcome {
-            title: field.question.title,
+            title: field.question.title.clone(),
             required: field.required,
+            question: Some(field.question),
             result: match (result, planned) {
                 (Some(result), _) => result,
                 (None, Ok(_)) => would(String::new(), Source::StandardAnswer),
@@ -1663,6 +1720,7 @@ mod tests {
     fn outcome(required: bool, result: FieldResult) -> Outcome {
         Outcome {
             title: "Field".into(),
+            question: None,
             required,
             result,
         }

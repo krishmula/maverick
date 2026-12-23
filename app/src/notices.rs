@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use maverick_core::answers::{Kind, Question};
+
 use crate::queue::{Run, Step};
 
 /// The least time between two waiting forms that ring. The forms between them show silently.
@@ -23,6 +25,17 @@ pub enum Opens {
     Settings,
 }
 
+/// What the user can do in the notification itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offer {
+    /// Press Submit on a form that is ready.
+    Submit,
+    /// Pick one answer to `question`, each on its own button.
+    Choose { question: String, answers: Vec<String> },
+    /// Type the answer to `question`.
+    Type { question: String, hint: &'static str },
+}
+
 /// What one notification says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -33,6 +46,7 @@ pub struct Notice {
     /// Whether it makes a sound. Only what waits on the user does.
     pub rings: bool,
     pub opens: Opens,
+    pub offer: Option<Offer>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,8 +60,16 @@ pub enum Change {
 struct Waiting {
     since: Instant,
     /// What its notice says, so that a new reason shows and the same one does not show again.
-    said: (String, String),
+    said: Ask,
     reminded: bool,
+}
+
+/// The parts of a waiting form's notice that depend on what it waits for.
+#[derive(Clone, PartialEq)]
+struct Ask {
+    heading: &'static str,
+    body: String,
+    offer: Option<Offer>,
 }
 
 /// How a posting's application ended without the user.
@@ -76,19 +98,86 @@ fn form_name(address: &str) -> String {
     format!("form {address}")
 }
 
-/// The heading and the text for a run that waits on the user.
-fn asks(run: &Run) -> Option<(&'static str, String)> {
+/// The most answers that go on buttons, and the longest one that fits on a button.
+const MOST_BUTTONS: usize = 4;
+const LONGEST_BUTTON: usize = 40;
+/// The most options a notice lists. A longer list is easier to read in the form.
+const MOST_LISTED: usize = 9;
+
+/// What a run that waits on the user asks for.
+fn asks(run: &Run) -> Option<Ask> {
     // An application whose tab is gone waits in Needs You until the user opens it again.
     if run.recoverable && run.tab.is_none() {
         return None;
     }
     match &run.step {
-        Step::Ready => Some((
-            "Ready to submit",
-            "Every required field is answered. Review it and click Submit.".to_owned(),
-        )),
-        Step::NeedsYou(why) => Some(("Needs you", why.clone())),
+        Step::Ready => Some(Ask {
+            heading: "Ready to submit",
+            body: "Every required field is answered. Click to review it, or submit it from here.".to_owned(),
+            offer: Some(Offer::Submit),
+        }),
+        Step::NeedsYou(why) => Some(match run.question() {
+            Some(question) => asked(run, question),
+            None => Ask {
+                heading: "Needs you",
+                body: why.clone(),
+                offer: None,
+            },
+        }),
         _ => None,
+    }
+}
+
+fn asked(run: &Run, question: &Question) -> Ask {
+    let asked = run.asked.as_ref();
+    let (given, open) = asked.map_or((0, 1), |asked| (asked.given.len(), asked.open.len()));
+    let mut lines: Vec<String> = asked.and_then(|asked| asked.problem.clone()).into_iter().collect();
+    lines.push(match given + open {
+        1 => question.title.clone(),
+        all => format!("{} of {all}: {}", given + 1, question.title),
+    });
+    let title = question.title.clone();
+    let typed = |hint| Offer::Type {
+        question: title.clone(),
+        hint,
+    };
+    let offer = match &question.kind {
+        Kind::YesNo => Offer::Choose {
+            question: title.clone(),
+            answers: vec!["Yes".to_owned(), "No".to_owned()],
+        },
+        Kind::Choice { options }
+            if options.len() <= MOST_BUTTONS
+                && options.iter().all(|option| option.chars().count() <= LONGEST_BUTTON) =>
+        {
+            Offer::Choose {
+                question: title.clone(),
+                answers: options.clone(),
+            }
+        }
+        Kind::Choice { options } if options.len() <= MOST_LISTED => {
+            lines.extend(
+                options
+                    .iter()
+                    .enumerate()
+                    .map(|(at, option)| format!("{}. {option}", at + 1)),
+            );
+            typed("The number of an answer")
+        }
+        Kind::Choice { options } => {
+            lines.push(format!(
+                "The form lists {} answers. Type the start of one.",
+                options.len()
+            ));
+            typed("The start of an answer")
+        }
+        Kind::Date => typed("2027-01-31"),
+        _ => typed("Your answer"),
+    };
+    Ask {
+        heading: "Needs you",
+        body: lines.join("\n"),
+        offer: Some(offer),
     }
 }
 
@@ -97,6 +186,7 @@ impl Notices {
     pub fn follow(&mut self, runs: &[Run], now: Instant) -> Vec<Change> {
         let mut changes = Vec::new();
         for run in runs {
+            let ask = asks(run);
             let before = self.steps.insert(run.address.clone(), run.step.clone());
             // The user knows how a form they finished or closed themselves ended.
             let by_the_user = matches!(before, Some(Step::Ready | Step::NeedsYou(_)));
@@ -111,8 +201,8 @@ impl Notices {
                     self.resting = None;
                 }
             }
-            match asks(run) {
-                Some((heading, body)) => self.ask(run, (format!("{heading}: {}", run.title), body), now, &mut changes),
+            match ask {
+                Some(ask) => self.ask(run, ask, now, &mut changes),
                 None => {
                     if self.waiting.remove(&run.address).is_some() {
                         changes.push(Change::Clear(form_name(&run.address)));
@@ -128,23 +218,26 @@ impl Notices {
         changes
     }
 
-    fn ask(&mut self, run: &Run, said: (String, String), now: Instant, changes: &mut Vec<Change>) {
+    fn ask(&mut self, run: &Run, said: Ask, now: Instant, changes: &mut Vec<Change>) {
         let known = self.waiting.get_mut(&run.address);
         if known.as_ref().is_some_and(|waiting| waiting.said == said) {
             return;
         }
-        let rings = self
-            .last_ring
-            .is_none_or(|last| now.saturating_duration_since(last) >= RING_GAP);
+        // The next question comes right after the user answered one, so it needs no sound.
+        let rings = known.is_none()
+            && self
+                .last_ring
+                .is_none_or(|last| now.saturating_duration_since(last) >= RING_GAP);
         if rings {
             self.last_ring = Some(now);
         }
         changes.push(Change::Show(Notice {
             name: form_name(&run.address),
-            title: said.0.clone(),
-            body: said.1.clone(),
+            title: format!("{}: {}", said.heading, run.title),
+            body: said.body.clone(),
             rings,
             opens: Opens::Form(run.address.clone()),
+            offer: said.offer.clone(),
         }));
         match known {
             Some(waiting) => waiting.said = said,
@@ -174,16 +267,21 @@ impl Notices {
             .iter()
             .filter(|run| self.waiting.get(&run.address).is_some_and(|waiting| waiting.reminded))
             .collect();
-        let (title, body, opens) = match late.as_slice() {
-            [run] => (
-                format!("Still waits on you: {}", run.title),
-                asks(run)?.1,
-                Opens::Form(run.address.clone()),
-            ),
+        let (title, body, opens, offer) = match late.as_slice() {
+            [run] => {
+                let ask = asks(run)?;
+                (
+                    format!("Still waits on you: {}", run.title),
+                    ask.body,
+                    Opens::Form(run.address.clone()),
+                    ask.offer,
+                )
+            }
             runs => (
                 format!("{} forms still wait on you", runs.len()),
                 runs.iter().map(|run| run.title.as_str()).collect::<Vec<_>>().join("\n"),
                 Opens::Jobs,
+                None,
             ),
         };
         self.last_ring = Some(now);
@@ -193,6 +291,7 @@ impl Notices {
             body,
             rings: true,
             opens,
+            offer,
         })
     }
 
@@ -249,6 +348,7 @@ impl Notices {
             body: body.trim_end().to_owned(),
             rings: false,
             opens: Opens::Jobs,
+            offer: None,
         })
     }
 }
@@ -267,6 +367,7 @@ mod tests {
             step,
             tab: None,
             report: None,
+            asked: None,
             system: None,
             recoverable: false,
         }
@@ -301,6 +402,7 @@ mod tests {
                 body: "1 required field needs your answer.".into(),
                 rings: true,
                 opens: Opens::Form("https://jobs.example.com/A".into()),
+                offer: None,
             })]
         );
         assert_eq!(notices.follow(&waits, start + MINUTE), []);
@@ -418,5 +520,72 @@ mod tests {
         ];
         notices.follow(&done, start + MINUTE);
         assert_eq!(notices.follow(&done, start + 3 * MINUTE), []);
+    }
+
+    fn asking(kinds: &[(&str, Kind)]) -> Run {
+        let mut run = run("A", needs("required fields need your answer."));
+        run.asked = Some(crate::queue::Asked {
+            open: kinds
+                .iter()
+                .map(|(title, kind)| Question {
+                    title: (*title).to_owned(),
+                    kind: kind.clone(),
+                    role: None,
+                })
+                .collect(),
+            given: Vec::new(),
+            problem: None,
+        });
+        run
+    }
+
+    fn only(changes: Vec<Change>) -> Notice {
+        match changes.as_slice() {
+            [Change::Show(notice)] => notice.clone(),
+            changes => panic!("one notice was due, not {changes:?}"),
+        }
+    }
+
+    #[test]
+    fn a_question_is_asked_in_the_notice_and_the_next_one_follows_silently() {
+        let (mut notices, start) = (Notices::default(), Instant::now());
+        let mut run = asking(&[("Own a car?", Kind::YesNo), ("Desired pay", Kind::Text)]);
+        let first = only(notices.follow(std::slice::from_ref(&run), start));
+        assert_eq!((first.body.as_str(), first.rings), ("1 of 2: Own a car?", true));
+        assert_eq!(
+            first.offer,
+            Some(Offer::Choose {
+                question: "Own a car?".into(),
+                answers: vec!["Yes".into(), "No".into()]
+            })
+        );
+        let asked = run.asked.as_mut().unwrap();
+        asked.open.remove(0);
+        asked.given.push(maverick_core::answers::Given {
+            question: "Own a car?".into(),
+            answer: "Yes".into(),
+        });
+        asked.problem = Some("The answer was empty.".into());
+        let second = only(notices.follow(std::slice::from_ref(&run), start + 30 * MINUTE));
+        assert_eq!(second.body, "The answer was empty.\n2 of 2: Desired pay");
+        assert_eq!((second.name, second.rings), (first.name, false));
+        assert!(matches!(second.offer, Some(Offer::Type { .. })));
+    }
+
+    #[test]
+    fn a_short_list_gets_buttons_and_a_longer_one_gets_numbers() {
+        let offer = |options: usize| {
+            let options = (1..=options).map(|at| format!("Option {at}")).collect();
+            let run = asking(&[("Pick", Kind::Choice { options })]);
+            only(Notices::default().follow(&[run], Instant::now()))
+        };
+        assert!(matches!(offer(4).offer, Some(Offer::Choose { answers, .. }) if answers.len() == 4));
+        let listed = offer(5);
+        assert!(matches!(listed.offer, Some(Offer::Type { .. })));
+        assert!(listed.body.ends_with("5. Option 5"));
+        assert_eq!(
+            offer(50).body,
+            "Pick\nThe form lists 50 answers. Type the start of one."
+        );
     }
 }

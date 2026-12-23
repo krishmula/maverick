@@ -1672,6 +1672,9 @@ mod tests {
                 ..Default::default()
             },
             handed_back: false,
+            given: Vec::new(),
+            settled: Vec::new(),
+            remembered: Vec::new(),
             voice: Default::default(),
         };
 

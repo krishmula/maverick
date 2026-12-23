@@ -715,7 +715,8 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job, key: &str) -> Resu
     };
     let mut report = apply::fill_form(page, answers, form, &Amazon).await?;
     report.outcomes.extend(held.into_iter().map(|field| Outcome {
-        title: field.question.title,
+        title: field.question.title.clone(),
+        question: Some(field.question),
         required: field.required,
         result: FieldResult::Left(Unanswered::Held),
     }));

@@ -3471,6 +3471,7 @@ mod tests {
         let whole = Report {
             outcomes: vec![apply::Outcome {
                 title: "Email".into(),
+                question: None,
                 required: true,
                 result: FieldResult::Filled {
                     shown: "ada@example.com".into(),
