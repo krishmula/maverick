@@ -1,4 +1,4 @@
-//! The limits the user sets on which postings Maverick takes in and how many tabs wait on them.
+//! The limits the user sets on which postings Maverick takes in and how many application tabs run at once.
 
 use std::path::{Path, PathBuf};
 
@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
-    /// The most application tabs open at once, filling or waiting on the user. Past it no new form
-    /// opens until the user submits or closes one, so a long queue cannot swamp Chrome.
+    /// The most application tabs working at once. Needs You uses no slot.
     pub open_tabs: usize,
     /// How many days back intake looks for listings.
     pub listing_days: i64,

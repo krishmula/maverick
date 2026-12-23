@@ -21,8 +21,11 @@ _Avoid_: approvals, decision board, jobs list
 Maverick's application filler. It uses what it knows about a platform when it recognizes one and can also work through unfamiliar forms.
 
 **Queue**:
-Postings the user set aside in the Jobs tab to apply to together, plus those Maverick is applying to or waits on the user for. Run queue applies to the set-aside ones at once.
+Postings the user set aside in the Jobs tab to apply to together, plus those Maverick is applying to. Run queue applies to the set-aside ones at once.
 _Avoid_: batch
+
+**Needs You**:
+The Jobs tab section for applications that need the user's input or review. Other applications keep moving through the queue.
 
 **Errors**:
 The Jobs tab list of approved postings Maverick could not apply to, such as a closed posting or a site it cannot fill. Approving one again tries again.
@@ -49,7 +52,7 @@ A hiring post or post draft the user took out of Found or Drafted for good. It s
 _Avoid_: skipped (for hiring posts)
 
 **Settings**:
-The tab where the user connects Google, TickTick, the models and Chrome, keeps their resumes, turns auto-apply on, and sees today's stats. Its panels are Connections, Models, Resumes, Auto-apply and Stats.
+The tab where the user connects Google, TickTick, the models and Chrome, says what goes on applications and how they write, keeps their resumes, turns auto-apply on, and sees today's stats. Its panels are Connections, Models, Answers, Voice, Resumes, Auto-apply and Stats.
 _Avoid_: Connections tab
 
 **Auto-apply**:

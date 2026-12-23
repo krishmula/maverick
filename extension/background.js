@@ -145,7 +145,7 @@ async function sendTabs() {
   const listed = tabs
     .filter((tab) => tab.id !== undefined && tab.id !== chrome.tabs.TAB_ID_NONE)
     .map((tab) => ({
-      id: tab.id,
+      id: applicationId(tab.id),
       windowId: tab.windowId,
       title: withoutSpinner(tab.title ?? ""),
       url: tab.url ?? "",
@@ -198,7 +198,294 @@ async function groupApplicationTab({ id: tabIds, windowId }) {
   await chrome.tabGroups.update(created, { title: "Maverick", color: "blue" });
 }
 
+// Runs in the extension's isolated world, only on an application Maverick filled.
+// Never listen on sign-in pages, forward untrusted events, or copy file inputs.
+function applicationEdits(edits, expected) {
+  if (location.href !== expected) return false;
+  globalThis.maverickEdits?.abort();
+  const controller = new AbortController();
+  globalThis.maverickEdits = controller;
+  const formPath = location.origin + location.pathname;
+  const identify = el => {
+    if (location.href !== expected || !el.matches("input, textarea, select") || el.disabled ||
+        el.multiple || !el.id && !el.name || el.form?.querySelector('input[type=password]')) return;
+    if (!["text", "textarea", "email", "tel", "url", "number", "date", "checkbox", "radio", "select-one"].includes(el.type)) return;
+    const labelled = el.getAttribute("aria-labelledby")?.split(/\s+/)
+      .map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" ");
+    const question = (el.labels?.[0]?.innerText || el.getAttribute("aria-label") || labelled ||
+      el.getAttribute("placeholder") || el.title || "").trim();
+    const identity = [el.id, el.name, question, el.autocomplete].join(" ");
+    const sensitive = /password|passcode|one.?time|token|secret|captcha|cc-|verification.?code|security.?code|auth.?code|confirmation.?code|otp|2fa|mfa|cvv|\bpin\b/i;
+    if (!question || sensitive.test(identity)) return;
+    const toggle = el.type === "checkbox" || el.type === "radio";
+    const choices = el.type === "select-one" ? Array.from(el.options, o => [o.value, o.text]) : null;
+    const field = JSON.stringify([formPath, el.type, el.id, el.name, toggle ? el.value : "", choices]);
+    return { field, question, prop: toggle ? "checked" : "value" };
+  };
+  const controls = new Map();
+  const original = new WeakMap();
+  for (const el of document.querySelectorAll("input, textarea, select")) {
+    const identity = identify(el);
+    if (!identity) continue;
+    const { field, prop } = identity;
+    controls.set(field, controls.has(field) ? null : el);
+    original.set(el, el[prop]);
+  }
+  let complete = true;
+  for (const { field, question, value } of edits) {
+    const el = controls.get(field);
+    const identity = el && identify(el);
+    if (!identity || identity.question !== question || typeof el[identity.prop] !== typeof value ||
+        !el.isConnected || (el.type === "select-one" && !Array.from(el.options).some(o => o.value === value))) {
+      complete = false;
+      continue;
+    }
+    const { prop } = identity;
+    if (el[prop] === value) continue;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop).set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    if (el[prop] !== value) complete = false;
+  }
+  const changed = event => {
+    const el = event.target;
+    if (!event.isTrusted || !(el instanceof Element)) return;
+    const identity = identify(el);
+    if (!identity || controls.get(identity.field) !== el) return;
+    // Only the newly checked radio emits input. Save the others as unchecked too.
+    const group = el.type === "radio" && el.name
+      ? Array.from(document.getElementsByName(el.name)).filter(item => item.type === "radio" && item.form === el.form)
+      : [el];
+    for (const item of group) {
+      const match = identify(item);
+      if (!match || controls.get(match.field) !== item) continue;
+      const { field, question, prop } = match;
+      const edit = { field, question, value: item[prop], edited: Boolean(original.get(item)) };
+      chrome.runtime.sendMessage({ kind: "applicationEdit", edit }).catch(() => {});
+    }
+  };
+  for (const event of ["input", "change"]) {
+    document.addEventListener(event, changed, { signal: controller.signal, capture: true });
+  }
+  return complete;
+}
+
+const tracked = new Map();
+async function trackAnswers(tabId, draftId, edits) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.discarded || tab.pendingUrl) return false;
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId }, func: applicationEdits, args: [edits, tab.url],
+  });
+  tracked.set(tabId, { draftId, documentId: frame.documentId });
+  return frame.result === true;
+}
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message.kind !== "applicationEdit" || !port || sender.frameId !== 0) return;
+  const binding = tracked.get(sender.tab?.id);
+  if (!binding || debugged.has(sender.tab.id) || binding.documentId !== sender.documentId) return;
+  post(port, { kind: "edit", draftId: binding.draftId, edit: message.edit });
+});
+
+// Only the app can nominate a waiting tab. The native port keeps this map alive.
+// Store answers separately in extension-only session memory across worker restarts.
+// Helium replaces the tab on discard. Keep the ID the app uses for its
+// submission watch, activation and debugger events until the tab closes.
+const replacements = new Map();
+function applicationId(tabId) {
+  for (const [original, current] of replacements) {
+    if (current === tabId) return original;
+  }
+  return tabId;
+}
+const waiting = new Map();
+let configuredMinutes;
+const draftKey = (id) => "needs-you:" + id;
+const busy = new Set();
+
+async function waitForInput({ tabId, minutes, signIn }) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.discarded || tab.pendingUrl || debugged.has(tabId)) return;
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      // An active tab always stays loaded. Start a fresh interval when the user leaves.
+      if (!globalThis.maverickIdle) {
+        const reset = () => { globalThis.maverickIdle = Date.now(); };
+        for (const event of ["visibilitychange", "input", "keydown", "pointerdown"]) {
+          document.addEventListener(event, reset, true);
+        }
+      }
+      globalThis.maverickIdle = Date.now();
+      return location.href;
+    },
+  });
+  if (frame.result !== tab.url) return;
+  waiting.set(tabId, { url: tab.url, documentId: frame.documentId, minutes, signIn, since: Date.now() });
+}
+
+// Runs in the isolated world. Only replay stable native fields in a single form.
+// Never capture credentials, upload contents, hidden tokens or custom widget state.
+async function applicationFields(signIn, minutes, draft, url) {
+  if (draft && location.href !== url) return false;
+  const inspect = () => {
+    const widgets = 'iframe, [contenteditable], [role="combobox"], [role="listbox"], [role="checkbox"], [role="radio"], [role="switch"]';
+    if (document.querySelector(widgets)) return null;
+    if (document.forms.length !== 1) return null;
+    const fields = new Map();
+    for (const el of document.querySelectorAll("input, textarea, select")) {
+      if (["submit", "button", "reset", "image", "hidden"].includes(el.type)) continue;
+      if (signIn) {
+        if (el.value || el.checked) return null;
+        continue;
+      }
+      if (/password|passcode|one.?time|otp|captcha|secret|token|verification.?code|security.?code|auth.?code|confirmation.?code|\bpin\b/i
+          .test([el.id, el.name, el.labels?.[0]?.innerText, el.getAttribute("aria-label"), el.placeholder].join(" "))) return null;
+      if (el.form !== document.forms[0] || el.disabled || el.multiple || el.type === "file" ||
+          el.type === "password" || /password|one-time-code|cc-/.test(el.autocomplete)) return null;
+      if (!el.id && !el.name) return null;
+      const toggle = ["checkbox", "radio"].includes(el.type);
+      const key = JSON.stringify([el.type, el.id, el.name, toggle ? el.value : "", el.labels?.[0]?.innerText]);
+      if (fields.has(key)) return null;
+      fields.set(key, { el, prop: toggle ? "checked" : "value" });
+    }
+    return fields;
+  };
+  if (!draft) {
+    if (!globalThis.maverickIdle || Date.now() - globalThis.maverickIdle < minutes * 60000) return null;
+    const fields = inspect();
+    if (!fields || (!signIn && !fields.size)) return null;
+    return Array.from(fields, ([key, { el, prop }]) => [key, el[prop]]);
+  }
+  // A client-rendered form may appear well after the load event.
+  let touched = false;
+  const stop = () => { touched = true; };
+  document.addEventListener("beforeinput", stop, true);
+  document.addEventListener("pointerdown", stop, true);
+  try {
+    for (let i = 0; i < 40 && !touched; i++) {
+      const fields = inspect();
+      if (fields?.size === draft.length && draft.every(([key]) => fields.has(key))) {
+        for (const [key, value] of draft) {
+          const { el, prop } = fields.get(key);
+          if (el[prop] === value) continue;
+          if (!el.isConnected || (prop === "value" && el.value && el.value !== el.defaultValue && el.tagName !== "SELECT")) return false;
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop).set.call(el, value);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const restored = inspect();
+        return draft.every(([key, value]) => {
+          const field = restored?.get(key);
+          return field && field.el[field.prop] === value;
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return false;
+  } finally {
+    document.removeEventListener("beforeinput", stop, true);
+    document.removeEventListener("pointerdown", stop, true);
+  }
+}
+
+async function unloadIdle(tabId, entry) {
+  if (!entry.minutes || busy.has(tabId) || debugged.has(tabId) ||
+      Date.now() - entry.since < entry.minutes * 60000) return;
+  busy.add(tabId);
+  const key = draftKey(tabId);
+  try {
+    const safe = async () => {
+      const tab = await chrome.tabs.get(tabId);
+      return waiting.get(tabId) === entry && !debugged.has(tabId) && !tab.active && !tab.discarded &&
+        !tab.pendingUrl && tab.status === "complete" && tab.url === entry.url;
+    };
+    if (!await safe()) return;
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId, documentIds: [entry.documentId] },
+      func: applicationFields,
+      args: [entry.signIn, entry.minutes, null],
+    });
+    if (!frame.result || !await safe()) return;
+    const draft = { url: entry.url, minutes: entry.minutes, fields: frame.result, draftId: tracked.get(tabId)?.draftId };
+    await chrome.storage.session.set({ [key]: draft });
+    let discarded = false;
+    try {
+      if (await safe()) {
+        const original = applicationId(tabId);
+        const unloaded = await chrome.tabs.discard(tabId);
+        discarded = unloaded?.discarded;
+        if (discarded && unloaded.id !== tabId) {
+          replacements.set(original, unloaded.id);
+          // Keep the draft under the original ID until the replacement is known.
+          await chrome.storage.session.set({ [draftKey(unloaded.id)]: draft });
+          await chrome.storage.session.remove(key);
+          tabsChanged();
+        }
+      }
+    } finally {
+      if (discarded) waiting.delete(tabId);
+      else await chrome.storage.session.remove(key);
+    }
+  } finally {
+    busy.delete(tabId);
+  }
+}
+
+async function restoreDraft(tabId, tab) {
+  const key = draftKey(tabId);
+  const draft = (await chrome.storage.session.get(key))[key];
+  if (!draft || busy.has(tabId) || tab.discarded) return;
+  if (draft.url !== tab.url || !draft.fields.length) {
+    await chrome.storage.session.remove(key);
+    return;
+  }
+  busy.add(tabId);
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: applicationFields,
+      args: [false, 0, draft.fields, draft.url],
+    });
+    if (frame.result) {
+      await chrome.storage.session.remove(key);
+      if (draft.draftId) await trackAnswers(tabId, draft.draftId, []);
+      await waitForInput({ tabId, minutes: configuredMinutes ?? draft.minutes, signIn: false });
+    } else {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => alert("Maverick could not restore every answer. Review this application before submitting."),
+      });
+    }
+  } finally {
+    busy.delete(tabId);
+  }
+}
+
+chrome.tabs.onRemoved.addListener(id => {
+  tracked.delete(id);
+  waiting.delete(id);
+  if (!busy.has(id)) {
+    replacements.delete(applicationId(id));
+    void chrome.storage.session.remove(draftKey(id));
+  }
+});
+chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (change.url || change.status === "loading") {
+    waiting.delete(id);
+    tracked.delete(id);
+  }
+  if (change.status === "complete") void restoreDraft(id, tab).catch(() => {});
+});
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name !== "connect") return;
+  for (const [id, entry] of waiting) void unloadIdle(id, entry).catch(() => {});
+});
+
 async function run(request) {
+  if (replacements.has(request.tabId)) request = { ...request, tabId: replacements.get(request.tabId) };
   switch (request.method) {
     case "ping":
       return null;
@@ -221,7 +508,23 @@ async function run(request) {
       if (request.active) await chrome.windows.update(tab.windowId, { focused: true });
       return { id: tab.id, windowId: tab.windowId };
     }
+    case "tabs.forget":
+      tracked.delete(request.tabId);
+      waiting.delete(request.tabId);
+      await chrome.storage.session.remove(draftKey(request.tabId));
+      return null;
+    case "tabs.track":
+      return trackAnswers(request.tabId, request.draftId, request.edits);
+    case "tabs.wait":
+      await waitForInput(request);
+      return null;
+    case "tabs.timeout":
+      configuredMinutes = request.minutes;
+      for (const [id, entry] of waiting) waiting.set(id, { ...entry, minutes: request.minutes });
+      return null;
     case "tabs.has": {
+      const tab = await chrome.tabs.get(request.tabId);
+      if (tab.discarded || tab.status === "loading" || busy.has(request.tabId)) return false;
       // Looks at a page without the debugger, so no debugging bar shows while the app only watches.
       const [frame] = await chrome.scripting.executeScript({
         target: { tabId: request.tabId },
@@ -235,6 +538,11 @@ async function run(request) {
       setTimeout(() => chrome.runtime.reload(), 100);
       return null;
     case "debugger.attach":
+      if (busy.has(request.tabId) ||
+          (await chrome.storage.session.get(draftKey(request.tabId)))[draftKey(request.tabId)]) {
+        throw new Error("Open the application and review the restored answers before continuing.");
+      }
+      waiting.delete(request.tabId);
       if (!debugged.has(request.tabId)) {
         await chrome.debugger.attach({ tabId: request.tabId }, DEVTOOLS_PROTOCOL);
         debugged.add(request.tabId);
@@ -297,7 +605,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === "Runtime.executionContextCreated") keepFramesOut(source, params.context);
   // The app reads no event of this kind, and a page that logs a lot would flood it.
   if (method.startsWith("Runtime.")) return;
-  if (port) post(port, { kind: "event", tabId: source.tabId, method, params: params ?? null });
+  if (port) post(port, { kind: "event", tabId: applicationId(source.tabId), method, params: params ?? null });
 });
 // Fires when the tab closes or the user dismisses the debugging bar.
 chrome.debugger.onDetach.addListener((source) => {

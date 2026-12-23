@@ -321,6 +321,7 @@ const MIGRATIONS: &[&str] = &[
         scored_at TEXT NOT NULL
     ) STRICT;
 ",
+    include_str!("application_answers.sql"),
 ];
 
 pub struct Store {
@@ -491,6 +492,9 @@ impl Store {
     /// and lose any error recorded for them, and the application is added unless one with the same link is already recorded.
     pub fn record_application(&mut self, posting_links: &[String], sent: &Application) -> Result<(), StoreError> {
         let write = self.db.transaction()?;
+        if let Some(address) = &sent.link {
+            write.execute("DELETE FROM application_drafts WHERE address = ?1", [address])?;
+        }
         for link in posting_links {
             write.execute(
                 "UPDATE postings SET stage = ?1 WHERE link = ?2",
@@ -516,15 +520,25 @@ impl Store {
 
     /// Records the user's decision on the posting at `link`. `None` takes the decision back.
     pub fn decide(&mut self, link: &str, decision: Option<Decision>) -> Result<(), StoreError> {
+        let write = self.db.transaction()?;
         match decision {
-            Some(decision) => self.db.execute(
+            Some(decision) => write.execute(
                 "INSERT INTO decisions (link, decision, decided_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT (link) DO UPDATE SET decision = excluded.decision, decided_at = excluded.decided_at",
                 params![link, decision.as_str(), Timestamp::now().to_string()],
             )?,
-            None => self.db.execute("DELETE FROM decisions WHERE link = ?1", [link])?,
+            None => write.execute("DELETE FROM decisions WHERE link = ?1", [link])?,
         };
-        Ok(())
+        if decision == Some(Decision::Skipped) {
+            let address: Option<String> =
+                write.query_row("SELECT (SELECT address FROM postings WHERE link = ?1)", [link], |row| {
+                    row.get(0)
+                })?;
+            let address = crate::jobs::posting_address(address.as_deref().unwrap_or(link));
+            let own = crate::apply::posting_address(&address).unwrap_or(address);
+            write.execute("DELETE FROM application_drafts WHERE address = ?1", [own])?;
+        }
+        write.commit()
     }
 
     /// Records why Maverick could not apply to the posting at `link`, in place of any earlier reason.

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Task};
 use maverick_core::answers::Answers;
+use maverick_core::application_answers::Draft;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
 use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
 use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
@@ -67,6 +68,7 @@ pub struct Browser {
     measures: u64,
     extension_is_outdated: bool,
     queue: Queue,
+    pub idle_minutes: usize,
     state: BrowserState,
     latency: Latency,
     failure: Option<String>,
@@ -95,7 +97,20 @@ impl Browser {
             }
         });
         let limits = database.as_deref().map(Limits::load).unwrap_or_default();
-        let queue = Queue::new(saved_parallel(database.as_deref()), limits.open_tabs);
+        let mut queue = Queue::new(saved_parallel(database.as_deref()), limits.open_tabs);
+        if let Some(file) = database.clone() {
+            let mut edits = bridge.application_edits();
+            // Serialize edits so an older keystroke can never replace a newer one.
+            background.spawn(async move {
+                while let Some((id, edit)) = edits.recv().await {
+                    let file = file.clone();
+                    let saved = tokio::task::spawn_blocking(move || Store::open(&file)?.save_edit(id, &edit)).await;
+                    if let Ok(Err(error)) = saved {
+                        eprintln!("maverick: could not save an application edit: {error}");
+                    }
+                }
+            });
+        }
         let activity = database
             .as_deref()
             .and_then(|database| Store::open(database).ok()?.activity(ACTIVITY_SHOWN).ok())
@@ -117,11 +132,31 @@ impl Browser {
             keeper
         });
         let unwatched = database.as_deref().map(unsubmitted).unwrap_or_default();
+        if let Some(addresses) = database
+            .as_deref()
+            .and_then(|path| Store::open(path).ok()?.draft_addresses().ok())
+        {
+            for address in addresses {
+                if let Some((title, _)) = form_key(&address).and_then(|key| unwatched.get(&key)) {
+                    queue.adopt(queue::Run {
+                        auto_company: None,
+                        system: None,
+                        recoverable: true,
+                        address,
+                        title: title.clone(),
+                        tab: None,
+                        report: None,
+                        step: Step::NeedsYou(REOPEN.into()),
+                    });
+                }
+            }
+        }
         let mut browser = Self {
             state: bridge.state(),
             bridge,
             background,
             extension_dir,
+            idle_minutes: saved_idle_minutes(database.as_deref()),
             answers_file,
             database,
             applied: Vec::new(),
@@ -315,17 +350,18 @@ impl Browser {
         .detach();
     }
 
-    /// A tab that waited on the user closed without the application going through. Its run lets
-    /// go of its place among the open tabs, so the queue moves on.
+    /// Closing a tab leaves the application available to reopen for review.
     fn note_closed(&mut self, address: &str, cx: &mut Context<Self>) {
         if let Some(run) = self.queue.get_mut(address)
             && matches!(run.step, Step::Ready | Step::NeedsYou(_))
         {
-            run.step = Step::Failed(
-                Failure::Failed,
-                "The tab closed before the application went through.".into(),
-            );
+            run.step = Step::NeedsYou(REOPEN.into());
+            run.recoverable = true;
             run.tab = None;
+            run.report = None;
+            if let Some(key) = form_key(address) {
+                self.unwatched.insert(key, (run.title.clone(), address.to_owned()));
+            }
             self.log_step(address, cx);
         }
         self.pump(cx);
@@ -344,6 +380,7 @@ impl Browser {
         {
             return;
         }
+        self.forget_tab_answers(&applied.address);
         if let Some(run) = self.queue.get_mut(&applied.address) {
             run.step = Step::Applied;
             run.tab = None;
@@ -378,6 +415,13 @@ impl Browser {
             }
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub fn set_run_step(&mut self, index: usize, step: Step, cx: &mut Context<Self>) {
+        let address = self.queue.runs()[index].address.clone();
+        self.queue.get_mut(&address).unwrap().step = step;
+        cx.notify();
     }
 
     /// The approved postings and where each one is.
@@ -435,6 +479,26 @@ impl Browser {
         cx.notify();
     }
 
+    fn forget_tab_answers(&self, address: &str) {
+        if let Some(tab) = self.queue.get(address).and_then(|run| run.tab.clone()) {
+            let bridge = self.bridge.clone();
+            self.background.spawn(async move {
+                let _ = bridge
+                    .request(tab.connection, &Command::ForgetAnswers { tab_id: tab.tab.id })
+                    .await;
+            });
+        }
+    }
+
+    pub fn skip_application(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.withdraw(address, cx);
+        self.forget_tab_answers(address);
+        self.queue.skip(address);
+        if let Some(key) = form_key(address) {
+            self.unwatched.remove(&key);
+        }
+    }
+
     /// How many forms fill at once. The number is kept next to the database.
     /// Sets how many tabs may be open at once, and starts what now fits.
     pub fn set_open_tabs(&mut self, open_tabs: usize, cx: &mut Context<Self>) {
@@ -454,11 +518,65 @@ impl Browser {
         cx.notify();
     }
 
+    pub fn set_idle_minutes(&mut self, minutes: usize, cx: &mut Context<Self>) {
+        if let Some(database) = &self.database
+            && let Err(error) = std::fs::write(database.with_file_name("needs-you-minutes"), minutes.to_string())
+        {
+            self.failure = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.idle_minutes = minutes;
+        for connection in self.bridge.connections() {
+            let bridge = self.bridge.clone();
+            self.background.spawn(async move {
+                let _ = bridge.request(connection, &Command::SetTimeout { minutes }).await;
+            });
+        }
+        cx.notify();
+    }
+
     /// Brings a queued posting's tab forward.
     pub fn show_run(&mut self, address: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.queue.get(address).and_then(|run| run.tab.clone()) {
+        let Some(run) = self.queue.get(address) else { return };
+        if let Some(tab) = run.tab.clone() {
             self.activate(&tab, cx);
+        } else if matches!(run.step, Step::NeedsYou(_) | Step::Ready) && self.is_connected() {
+            let title = run.title.clone();
+            if let Some(key) = form_key(address) {
+                self.unwatched.remove(&key);
+            }
+            self.queue.get_mut(address).unwrap().step = Step::Opening;
+            let target = Target::Posting {
+                address: address.to_owned(),
+                restore: true,
+            };
+            self.run_fill(address.to_owned(), title, target, false, cx);
+            cx.notify();
         }
+    }
+
+    /// A browser may reopen a blank form or keep all of its state. Leave the live
+    /// form alone until the user explicitly asks to restore the saved answers.
+    pub fn restore_tab(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get(address) else { return };
+        let (true, Some(tab), Step::NeedsYou(_)) = (run.recoverable, run.tab.clone(), &run.step) else {
+            return;
+        };
+        let BrowserState::Connected { tabs } = &self.state else {
+            return;
+        };
+        if !tabs.iter().any(|current| {
+            current.connection == tab.connection
+                && current.tab.id == tab.tab.id
+                && form_key(&current.tab.url) == form_key(address)
+        }) {
+            return;
+        }
+        let title = run.title.clone();
+        self.queue.get_mut(address).unwrap().step = Step::Filling;
+        self.run_fill(address.to_owned(), title, Target::Restore(tab), false, cx);
+        cx.notify();
     }
 
     /// Starts queued runs while slots are free. Runs wait while Chrome is not connected.
@@ -479,7 +597,7 @@ impl Browser {
             .unwrap_or_default();
         let target = Target::Posting {
             address: address.clone(),
-            active: false,
+            restore: false,
         };
         let ask_if_closed = self.asks_if_closed;
         self.run_fill(address, title, target, ask_if_closed, cx);
@@ -517,6 +635,7 @@ impl Browser {
                 tab.tab.url = address.to_owned();
             }
             if let Some(run) = self.queue.get_mut(address) {
+                run.recoverable = false;
                 run.step = Step::Filling;
             }
             cx.notify();
@@ -559,7 +678,7 @@ impl Browser {
     }
 
     /// Fills the form at `target` for the queued posting at `address`, and follows the run to its end.
-    /// A form the user `handed_back` stays with the user when the fill fails, since its tab is open.
+    /// Recovery can reopen a tab or reuse a browser-restored tab. Neither authorizes submission.
     fn run_fill(
         &mut self,
         address: String,
@@ -569,9 +688,11 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        let restoring = matches!(target, Target::Restore(_) | Target::Posting { restore: true, .. });
         let handed_back = matches!(target, Target::HandedBack(_));
+        let keep_for_review = restoring || handed_back;
         let may_submit = Arc::new(AtomicBool::new(
-            handed_back || self.queue.get(&address).is_some_and(|run| run.auto_company.is_some()),
+            !restoring && (handed_back || self.queue.get(&address).is_some_and(|run| run.auto_company.is_some())),
         ));
         self.may_submit.insert(address.clone(), may_submit.clone());
         let filled = self.background.spawn(fill_form(
@@ -579,6 +700,7 @@ impl Browser {
             target,
             self.answers_file.clone(),
             may_submit,
+            self.database.clone().map(|db| (db, address.clone(), restoring)),
             ask_if_closed,
             move |step| {
                 // The receiver goes away only with the window.
@@ -612,6 +734,13 @@ impl Browser {
             }
             let ended = filled.await;
             this.update(cx, |this, cx| {
+                // Never reload a multi-page application or a possibly submitted form.
+                let eligible = match &ended {
+                    Ok(Ok(fill)) => fill.sent.is_none() && matches!(fill.report.end, apply::End::Page),
+                    Ok(Err(stop)) => stop.needs_you && !keep_for_review,
+                    Err(_) => false,
+                };
+                let sign_in = matches!(ended, Ok(Err(_)));
                 let watch = match ended {
                     Ok(Ok(filled)) => {
                         let (what, detail) = crate::report::logged(&filled.report);
@@ -622,6 +751,7 @@ impl Browser {
                         if let Some(run) = this.queue.get_mut(&address) {
                             run.step = queue::after_fill(&filled.report, filled.sent.as_ref());
                             run.report = Some(filled.report);
+                            run.recoverable = false;
                             run.system = Some(filled.system);
                         }
                         // A confirmed submit is logged once it is recorded.
@@ -640,7 +770,7 @@ impl Browser {
                         let run = this.queue.get_mut(&address);
                         let tab = run.as_ref().and_then(|run| run.tab.clone());
                         if let Some(run) = run {
-                            run.step = if stopped.needs_you || handed_back {
+                            run.step = if stopped.needs_you || keep_for_review {
                                 Step::NeedsYou(stopped.reason)
                             } else {
                                 Step::Failed(stopped.failure, stopped.reason)
@@ -652,9 +782,9 @@ impl Browser {
                     }
                     Err(stopped) => {
                         let run = this.queue.get_mut(&address);
-                        let tab = run.as_ref().and_then(|run| run.tab.clone()).filter(|_| handed_back);
+                        let tab = run.as_ref().and_then(|run| run.tab.clone()).filter(|_| keep_for_review);
                         if let Some(run) = run {
-                            run.step = match handed_back {
+                            run.step = match keep_for_review {
                                 true => Step::NeedsYou(stopped.to_string()),
                                 false => Step::Failed(Failure::Failed, stopped.to_string()),
                             };
@@ -675,6 +805,18 @@ impl Browser {
                     .get(&address)
                     .is_some_and(|run| matches!(run.step, Step::Ready | Step::NeedsYou(_)));
                 if let Some((system, tab)) = watch.filter(|_| waits) {
+                    if eligible {
+                        let bridge = this.bridge.clone();
+                        let command = Command::WaitForInput {
+                            tab_id: tab.tab.id,
+                            minutes: this.idle_minutes,
+                            sign_in,
+                        };
+                        let connection = tab.connection;
+                        this.background.spawn(async move {
+                            let _ = bridge.request(connection, &command).await;
+                        });
+                    }
                     this.watch_for_submit(system, tab, title, address, cx);
                 }
                 this.pump(cx);
@@ -744,16 +886,46 @@ impl Browser {
                 continue;
             };
             let why = "Maverick restarted while this form was open. Submit it in the tab, and Maverick records it.";
-            let adopted = self.queue.adopt(queue::Run {
-                auto_company: None,
-                title: title.clone(),
-                address: address.clone(),
-                step: Step::NeedsYou(why.to_owned()),
-                tab: Some(tab.clone()),
-                report: None,
-                system: None,
-            });
+            let adopted = if let Some(run) = self.queue.get_mut(&address) {
+                if run.tab.is_some() || !matches!(run.step, Step::NeedsYou(_)) {
+                    continue;
+                }
+                run.tab = Some(tab.clone());
+                run.step = Step::NeedsYou(
+                    "Review the open tab. If the browser lost your progress, choose Restore answers.".into(),
+                );
+                true
+            } else {
+                self.queue.adopt(queue::Run {
+                    auto_company: None,
+                    system: None,
+                    recoverable: false,
+                    title: title.clone(),
+                    address: address.clone(),
+                    step: Step::NeedsYou(why.to_owned()),
+                    tab: Some(tab.clone()),
+                    report: None,
+                })
+            };
             if adopted {
+                // Rebind edits to a tab left open across a Maverick restart.
+                // Do not overwrite anything already in that live form.
+                if let Some(database) = self.database.clone() {
+                    let held = tab.clone();
+                    let posting = address.clone();
+                    let bridge = self.bridge.clone();
+                    self.background.spawn(async move {
+                        let id = tokio::task::spawn_blocking(move || Store::open(&database)?.draft_id(&posting)).await;
+                        if let Ok(Ok(draft_id)) = id {
+                            let command = Command::TrackAnswers {
+                                tab_id: held.tab.id,
+                                draft_id,
+                                edits: Vec::new(),
+                            };
+                            let _ = bridge.request(held.connection, &command).await;
+                        }
+                    });
+                }
                 self.log_step(&address, cx);
                 self.watch_for_submit(system, tab, title, address, cx);
             }
@@ -785,8 +957,10 @@ fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
         .filter_map(|sent| sent.link.as_deref())
         .map(application_key)
         .collect();
+    let failures = store.failures().unwrap_or_default();
     postings
         .iter()
+        .filter(|posting| !failures.contains_key(&posting.link))
         .filter(|posting| posting.stage != Stage::Applied && decisions.get(&posting.link) == Some(&Decision::Approved))
         .filter_map(|posting| {
             let address = address_of(posting);
@@ -799,12 +973,18 @@ fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
         .collect()
 }
 
+const REOPEN: &str = "Open the application to restore your answers and review it. Maverick will not submit it.";
+
 /// Where the form to fill is.
 enum Target {
     /// Let Maverick finish after the user completed the missing answers.
     HandedBack(Tab),
-    /// A posting's address, to open in a new tab. `active` brings the tab forward.
-    Posting { address: String, active: bool },
+    Restore(Tab),
+    /// A new tab. Reopen for review in the foreground, with submission disabled.
+    Posting {
+        address: String,
+        restore: bool,
+    },
 }
 
 /// A form that was filled and now waits for the user to submit it.
@@ -934,6 +1114,16 @@ async fn applied(database: Option<PathBuf>, title: String, address: String) -> A
     }
 }
 
+pub const IDLE_MINUTES: [usize; 5] = [5, 15, 30, 60, 0];
+
+fn saved_idle_minutes(database: Option<&Path>) -> usize {
+    database
+        .and_then(|path| std::fs::read_to_string(path.with_file_name("needs-you-minutes")).ok())
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|value| IDLE_MINUTES.contains(value))
+        .unwrap_or(15)
+}
+
 /// Where the number of parallel fills is kept.
 fn parallel_file(database: Option<&Path>) -> Option<PathBuf> {
     Some(database?.parent()?.join("parallel-applies"))
@@ -1044,6 +1234,7 @@ async fn fill_form(
     target: Target,
     answers_file: Option<PathBuf>,
     may_submit: Arc<AtomicBool>,
+    application: Option<(PathBuf, String, bool)>,
     ask_if_closed: bool,
     progress: impl Fn(Progress),
 ) -> Result<Filled, Stopped> {
@@ -1074,7 +1265,7 @@ async fn fill_form(
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let handed_back = matches!(target, Target::HandedBack(_));
     let (mut tab, form, source) = match target {
-        Target::HandedBack(tab) => {
+        Target::HandedBack(tab) | Target::Restore(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
                 window_id: tab.tab.window_id,
@@ -1083,7 +1274,8 @@ async fn fill_form(
             let source = tab.tab.url.clone();
             (tab, None, source)
         }
-        Target::Posting { address, active } => {
+        Target::Posting { address, restore } => {
+            let active = restore;
             let form = System::of(&address)
                 .and_then(|system| system.form_address(&address))
                 .ok_or_else(|| format!("{address} is not a posting Maverick can fill"))?;
@@ -1123,10 +1315,42 @@ async fn fill_form(
         .and_then(|system| system.posting_address(&source))
         .or_else(|| system.posting_address(on))
         .ok_or(not_fillable)?;
-    let mut answers = answers_for(&answers_file, &address, answers).await?;
-    let page = Page::attach(bridge.clone(), &tab)
+    let restoring = application.as_ref().is_some_and(|(_, _, restoring)| *restoring);
+    // A different default resume must not change an application already in progress.
+    let mut answers = if restoring {
+        answers
+    } else {
+        answers_for(&answers_file, &address, answers).await?
+    };
+    let draft = if let Some((database, posting, restoring)) = application {
+        let (loaded, prepared) = tokio::task::spawn_blocking(move || {
+            let original = answers.resume.clone();
+            let draft = Draft::load(&database, &posting, &mut answers, restoring)
+                .map_err(|error| format!("Could not open saved application answers: {error}"))?;
+            if restoring {
+                let chosen = std::mem::replace(&mut answers.resume, original);
+                answers = maverick_core::resumes::with_resume(answers, chosen)?;
+            }
+            Ok::<_, String>((draft, answers))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        answers = prepared;
+        Some(loaded)
+    } else {
+        None
+    };
+    let mut page = Page::attach(bridge.clone(), &tab)
         .await
         .map_err(|error| error.to_string())?;
+    page.draft = draft;
+    if page
+        .draft
+        .as_ref()
+        .is_some_and(|draft| draft.restoring || !draft.edits.is_empty())
+    {
+        may_submit.store(false, Ordering::SeqCst);
+    }
     answers.handed_back = handed_back;
     answers.facts.extend(applied_before(&answers_file).await);
     let filled = match form {
@@ -1214,7 +1438,23 @@ async fn fill_form(
         let _ = page.send("Page.close", serde_json::json!({})).await;
     }
     // Chrome's debugging bar goes away with the detach, whether or not the fill worked.
+    let draft = page.draft.take();
     let detached = page.detach().await;
+    if sent.is_none()
+        && report.is_ok()
+        && let Some(draft) = draft
+    {
+        let has_edits = !draft.edits.is_empty();
+        let track = Command::TrackAnswers {
+            tab_id: tab.tab.id,
+            draft_id: draft.id,
+            edits: draft.edits,
+        };
+        let tracked = bridge.request(tab.connection, &track).await;
+        if has_edits && !matches!(tracked, Ok(serde_json::Value::Bool(true))) {
+            return Err("Some saved edits no longer match the form. Review your answers in the tab.".into());
+        }
+    }
     let report = report.map_err(|error| Stopped {
         needs_you: matches!(
             error,
@@ -1265,6 +1505,32 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[gpui_kit::test]
+    fn idle_timeout_defaults_to_fifteen_and_persists_even_when_disabled(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    Bridge::new(),
+                    runtime.handle().clone(),
+                    Ok(scratch.path().into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        assert_eq!(browser.read_with(cx, |browser, _| browser.idle_minutes), 15);
+        for minutes in [30, 0] {
+            browser.update(cx, |browser, cx| browser.set_idle_minutes(minutes, cx));
+            assert_eq!(saved_idle_minutes(Some(&database)), minutes);
+        }
+    }
 
     /// Answers each page check from `answers`, in order, as the extension would.
     fn fake_chrome(socket: &Path, answers: Vec<Value>) -> std::thread::JoinHandle<Vec<Value>> {
@@ -1624,6 +1890,82 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn saved_application_without_a_tab_restarts_in_needs_you(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let address = "https://jobs.ashbyhq.com/example/1a2b3c4d-1111-4222-8333-444455556666";
+        let mut store = Store::open(&database).unwrap();
+        store
+            .add_found(&[maverick_core::jobs::Posting {
+                link: address.into(),
+                found_at: "2026-11-20T12:00:00Z".parse().unwrap(),
+                source: "Simplify".into(),
+                company: "Example Co".into(),
+                title: "Engineer".into(),
+                location: None,
+                email_subject: None,
+                stage: Stage::Review,
+                score: None,
+                variant: None,
+                flags: None,
+                notes: None,
+                address: None,
+                sponsorship: None,
+            }])
+            .unwrap();
+        store.decide(address, Some(Decision::Approved)).unwrap();
+        let draft = Draft::load(&database, address, &mut Answers::default(), false).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let socket = scratch.path().join("edits.sock");
+        let bridge = Bridge::new();
+        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                Browser::new(
+                    bridge,
+                    runtime.handle().clone(),
+                    Err("none".into()),
+                    None,
+                    Some(database.clone()),
+                    cx,
+                )
+            })
+        });
+        // The extension forwards ordered edits, including an intentional clear.
+        let mut chrome = UnixStream::connect(&socket).unwrap();
+        for value in ["First", "Second", ""] {
+            let message = json!({"kind":"edit","draftId":draft.id,"edit":{
+                "field":"why","question":"Why us?","value":value,"edited":true
+            }});
+            let bytes = serde_json::to_vec(&message).unwrap();
+            chrome.write_all(&(bytes.len() as u32).to_ne_bytes()).unwrap();
+            chrome.write_all(&bytes).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stored = Draft::load(&database, address, &mut Answers::default(), true).unwrap();
+            if stored.edits.first().is_some_and(|edit| edit.value == "") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the latest edit reaches SQLite");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        browser.update(cx, |browser, cx| {
+            let run = browser.queue.get(address).unwrap();
+            assert!(matches!(run.step, Step::NeedsYou(_)));
+            assert!(run.tab.is_none());
+            browser.finish(address, cx);
+            assert_eq!(browser.queue.running(), 0);
+            assert!(browser.queue.start_next().is_empty());
+        });
+    }
+
     /// After a restart, an open tab on an approved posting's form is watched again, and a submit there is recorded.
     #[gpui_kit::test]
     fn an_open_form_is_watched_again_after_a_restart(cx: &mut gpui_kit::TestAppContext) {
@@ -1825,6 +2167,7 @@ mod tests {
         };
         browser.update(cx, |browser, _| {
             browser.queue.adopt(queue::Run {
+                recoverable: false,
                 auto_company: None,
                 title: "Backend Engineer at Example Co".into(),
                 address: address.clone(),
@@ -1962,6 +2305,7 @@ mod tests {
         };
         browser.update(cx, |browser, _| {
             browser.queue.adopt(queue::Run {
+                recoverable: false,
                 auto_company: None,
                 title: "Backend Engineer at Example Co".into(),
                 address: address.clone(),

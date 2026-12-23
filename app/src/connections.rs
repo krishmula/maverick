@@ -568,14 +568,14 @@ impl Connections {
             .child(ui::caps("open tabs").text_color(palette.muted))
             .child(stepper(
                 "limit-open-tabs",
-                "most open tabs",
+                "active application tabs",
                 self.limits.open_tabs.to_string(),
                 palette,
                 cx,
                 |this, up, cx| this.change_limits(|limits| limits.step_open_tabs(up), cx),
             ))
             .child(said(
-                "Maverick opens no new form while this many are open, those waiting for you included.",
+                "This limits tabs Maverick is working on. Tabs in Needs You do not count.",
             ))
             .child(ui::caps("listing age").text_color(palette.muted))
             .child(stepper(
@@ -1294,6 +1294,10 @@ impl Render for Connections {
                 .gap(px(22.))
         };
         // The first-run guide shows one section at a time, with no panels around it.
+        // The answers editor scrolls by itself, so its save bar stays in view.
+        if self.only == Some(Section::Answers) {
+            return self.answers.clone().into_any_element();
+        }
         if let Some(only) = self.only {
             return h_flex()
                 .size_full()
@@ -1326,10 +1330,22 @@ impl Render for Connections {
             Panel::Models => content("models-page")
                 .child(status)
                 .child(self.section(Section::Models, &palette, cx)),
-            Panel::Answers => content("answers-page")
-                .child(status)
-                .child(self.section(Section::Answers, &palette, cx)),
-            Panel::Voice => content("voice-page").child(status).child(self.voice.clone()),
+            Panel::Answers => editor_page(
+                "answers-page",
+                "Your answers",
+                "What Maverick fills in on applications, and what it scores jobs against.",
+                status,
+                self.answers.clone(),
+                &palette,
+            ),
+            Panel::Voice => editor_page(
+                "voice-page",
+                "Your voice",
+                "How you write, so that what Maverick drafts sounds like you.",
+                status,
+                self.voice.clone(),
+                &palette,
+            ),
             Panel::Resumes => content("resumes-page")
                 .child(status)
                 .child(Library::shared(self.browser.read(cx).database(), cx)),
@@ -1359,6 +1375,33 @@ impl Render for Connections {
     }
 }
 
+/// A panel whose editor scrolls by itself, under a title that stays in view.
+fn editor_page(
+    id: &'static str,
+    title: &'static str,
+    says: &'static str,
+    status: Div,
+    editor: impl IntoElement,
+    palette: &Palette,
+) -> gpui_kit::Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .child(
+            v_flex()
+                .flex_none()
+                .px(px(28.))
+                .pt(px(20.))
+                .gap(px(2.))
+                .child(ui::serif(title).text_size(px(22.)).line_height(px(28.)))
+                .child(ui::serif(says).text_color(palette.muted))
+                .child(status),
+        )
+        .child(div().flex_1().min_h_0().child(editor))
+}
+
 impl Connections {
     fn section(&self, section: Section, palette: &Palette, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         match section {
@@ -1374,6 +1417,11 @@ impl Connections {
     fn rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let panels = Panel::ALL.map(|shows| {
             let on = self.panel == shows;
+            let unsaved = match shows {
+                Panel::Answers => self.answers.read(cx).has_unsaved(cx),
+                Panel::Voice => self.voice.read(cx).has_unsaved(cx),
+                _ => false,
+            };
             let ink = palette.ink;
             let accent = palette.accent;
             let base = h_flex()
@@ -1382,7 +1430,9 @@ impl Connections {
                 .py(px(6.))
                 .rounded(px(2.))
                 .border_1()
-                .child(ui::square(if on {
+                .child(ui::square(if unsaved {
+                    palette.signal(Signal::Yours)
+                } else if on {
                     palette.signal(Signal::Done)
                 } else {
                     gpui_kit::transparent_black()
@@ -1400,7 +1450,11 @@ impl Connections {
             };
             ui::button(
                 SharedString::from(format!("settings-{}", shows.id())),
-                format!("Show {}", shows.name()),
+                format!(
+                    "Show {}{}",
+                    shows.name(),
+                    if unsaved { ", unsaved changes" } else { "" }
+                ),
                 face,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.show_panel(shows, cx)))
@@ -1711,7 +1765,32 @@ impl Connections {
                     );
             }
         }
+        let minutes = self.browser.read(cx).idle_minutes;
+        let mut choices = h_flex().gap_2();
+        for value in crate::browser::IDLE_MINUTES {
+            let label = if value == 0 {
+                "Never".to_owned()
+            } else {
+                format!("{value} min")
+            };
+            let face = if value == minutes {
+                ui::primary_face(&label, None, palette)
+            } else {
+                ui::quiet_face(&label, palette)
+            };
+            choices = choices.child(
+                ui::button(("needs-you-timeout", value), label, face).on_click(cx.listener(move |this, _, _, cx| {
+                    this.browser
+                        .update(cx, |browser, cx| browser.set_idle_minutes(value, cx));
+                })),
+            );
+        }
         section
+            .child(ui::caps("Needs You · unload inactive tabs after").text_color(palette.muted))
+            .child(choices)
+            .child(
+                ui::serif("Maverick keeps active tabs and forms it cannot restore loaded.").text_color(palette.muted),
+            )
     }
 
     /// The auto-apply switch. Without a data directory there is nothing to switch.
@@ -2376,7 +2455,11 @@ mod tests {
             assert_eq!(window.find("auto-apply-score").label(), Some("lowest score 80"));
             assert_eq!(maverick_core::auto::Scope::load(&database).min_score, 80);
             for (limit, before, after) in [
-                ("limit-open-tabs", "most open tabs 8", "most open tabs 10"),
+                (
+                    "limit-open-tabs",
+                    "active application tabs 8",
+                    "active application tabs 10",
+                ),
                 ("limit-listing-days", "oldest listing 3 days", "oldest listing 5 days"),
                 (
                     "limit-skip-years",

@@ -213,7 +213,7 @@ async fn a_second_app_cannot_take_the_socket_from_a_running_one() {
 async fn an_out_of_date_extension_is_asked_to_reload_once() {
     let scratch = tempfile::tempdir().unwrap();
     let socket = scratch.path().join("bridge.sock");
-    let (bridge, _states) = serve(&socket);
+    let (bridge, mut states) = serve(&socket);
     let connected = async |count: usize| {
         timeout(WAIT, async {
             while bridge.connections().len() < count {
@@ -237,7 +237,11 @@ async fn an_out_of_date_extension_is_asked_to_reload_once() {
         json!({ "kind": "hello", "version": maverick_core::extension::version() }),
     );
     let first = connected(1).await;
+    // The outgoing ping can race the incoming hello. Wait for the first tab
+    // report so the bridge has actually read the extension version.
+    states.borrow_and_update();
     send(&mut current, json!({ "kind": "tabs", "tabs": [] }));
+    timeout(WAIT, states.changed()).await.unwrap().unwrap();
     assert_eq!(hears_first(&mut current, first).await, "ping");
     assert!(!bridge.extension_is_outdated());
 

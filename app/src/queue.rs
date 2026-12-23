@@ -110,6 +110,8 @@ pub struct Run {
     /// The tab the run opened, once it has one.
     pub tab: Option<Tab>,
     pub report: Option<Report>,
+    /// Can be reconstructed after the tab or Maverick closed.
+    pub recoverable: bool,
     /// The system whose form the fill ended on. A company page can hand off to one, such as Greenhouse.
     pub system: Option<System>,
 }
@@ -166,6 +168,7 @@ impl Queue {
                 step: Step::Queued,
                 tab: None,
                 report: None,
+                recoverable: false,
                 system: None,
             }),
         }
@@ -187,12 +190,13 @@ impl Queue {
             .retain(|run| !(run.address == address && run.step == Step::Queued));
     }
 
+    pub fn skip(&mut self, address: &str) {
+        self.runs.retain(|run| run.address != address || run.step.is_running());
+    }
+
     /// How many forms could open now.
     fn free(&self) -> usize {
-        let open = self.running() + self.waiting_on_you();
-        self.parallel
-            .saturating_sub(self.running())
-            .min(self.open_tabs.saturating_sub(open))
+        self.parallel.min(self.open_tabs).saturating_sub(self.running())
     }
 
     /// How many more postings could start right away, past those already in line.
@@ -201,8 +205,7 @@ impl Queue {
         self.free().saturating_sub(in_line)
     }
 
-    /// Moves waiting runs to `Opening` while slots are free and fewer than `open_tabs`
-    /// tabs are open, and returns their addresses.
+    /// Start as many fills as the active limits allow. Needs You uses no slot.
     pub fn start_next(&mut self) -> Vec<String> {
         let mut free = self.free();
         let mut started = Vec::new();
@@ -219,8 +222,8 @@ impl Queue {
         started
     }
 
-    /// Runs whose tab waits on the user.
-    pub fn waiting_on_you(&self) -> usize {
+    #[cfg(test)]
+    fn waiting_on_you(&self) -> usize {
         self.runs
             .iter()
             .filter(|run| matches!(run.step, Step::Ready | Step::NeedsYou(_)))
@@ -311,28 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn no_new_form_opens_while_too_many_tabs_wait_on_the_user() {
-        let most = 8;
-        let mut queue = Queue::new(3, most);
-        for id in 0..most + 2 {
+    fn waiting_forms_never_hold_up_the_queue() {
+        let mut queue = Queue::new(3, 8);
+        for id in 0..50 {
             queue.add(format!("Job {id}"), id.to_string());
         }
-        for _ in 0..most {
-            for address in queue.start_next() {
-                queue.get_mut(&address).unwrap().step = Step::Ready;
-            }
+        for id in 0..50 {
+            queue.start_next();
+            assert_eq!(queue.running(), 3.min(50 - id));
+            let run = queue.get_mut(&id.to_string()).unwrap();
+            assert_eq!(run.step, Step::Opening);
+            run.step = if id % 2 == 0 {
+                Step::Ready
+            } else {
+                Step::NeedsYou("Sign in".into())
+            };
         }
-        assert_eq!(queue.waiting_on_you(), most);
-        assert!(queue.start_next().is_empty());
-        assert_eq!(queue.room(), 0);
-
-        queue.get_mut("0").unwrap().step = Step::Applied;
-        assert_eq!(queue.start_next(), [most.to_string()]);
-        assert!(queue.start_next().is_empty());
-
-        // The user makes room for one more tab.
-        queue.set_open_tabs(most + 1);
-        assert_eq!(queue.start_next(), [(most + 1).to_string()]);
+        assert_eq!(queue.running(), 0);
+        assert_eq!(queue.room(), 3);
+        assert_eq!(queue.waiting_on_you(), 50);
     }
 
     #[test]
