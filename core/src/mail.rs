@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::google::{self, Account, Client, GMAIL_COMPOSE, GMAIL_READ};
 
-const MESSAGES: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+pub(crate) const MESSAGES: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
 const DRAFTS: &str = "https://gmail.googleapis.com/gmail/v1/users/me/drafts";
 /// How long a site may take to send the code.
 const CODE_WAIT: Duration = Duration::from_secs(90);
@@ -72,7 +72,7 @@ fn addressed_link(message: &Value, email: &str, wanted: impl Fn(&str) -> bool) -
     links.all(|link| link == first).then_some(first)
 }
 
-async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>, String> {
+pub(crate) async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>, String> {
     let file = google::accounts_path().ok_or("this system has no application data directory")?;
     let connected = google::accounts(&file)?
         .iter()
@@ -498,6 +498,38 @@ fn body(part: &Value) -> String {
     std::iter::once(own).chain(parts).collect::<Vec<_>>().join(" ")
 }
 
+/// A message payload as one plain text: its plain text parts, or its HTML without tags when it has none.
+pub(crate) fn readable(payload: &Value) -> String {
+    let text = parts_of(payload, "text/plain").join("\n");
+    if !text.trim().is_empty() {
+        return text;
+    }
+    crate::apply::plain_text(&without_styles(&parts_of(payload, "text/html").join("\n")))
+}
+
+/// The decoded parts of one kind, in order.
+fn parts_of(part: &Value, kind: &str) -> Vec<String> {
+    if part["mimeType"] == kind {
+        return vec![body(part)];
+    }
+    let inner = part["parts"].as_array().into_iter().flatten();
+    inner.flat_map(|part| parts_of(part, kind)).collect()
+}
+
+/// HTML without its `style` blocks, whose rules would read as text.
+fn without_styles(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let (mut kept, mut at) = (String::new(), 0);
+    while let Some(open) = lower[at..].find("<style") {
+        kept.push_str(&html[at..at + open]);
+        match lower[at + open..].find("</style>") {
+            Some(close) => at += open + close + "</style>".len(),
+            None => return kept,
+        }
+    }
+    kept + &html[at..]
+}
+
 /// Every web address in a text or an HTML body, in order, with HTML's `&amp;` read as `&`.
 fn links_in(text: &str) -> Vec<String> {
     let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']');
@@ -524,6 +556,18 @@ fn code_in(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn readable_text_prefers_plain_parts_and_drops_html_styles() {
+        let part = |kind: &str, text: &str| {
+            let data = base64::engine::general_purpose::URL_SAFE.encode(text);
+            json!({ "mimeType": kind, "body": { "data": data } })
+        };
+        let html = part("text/html", "<STYLE>p { color: red }</STYLE><p>We got it \u{2019}</p>");
+        let both = json!({ "mimeType": "multipart/alternative", "parts": [part("text/plain", "Got it"), html] });
+        assert_eq!(readable(&both), "Got it");
+        assert_eq!(readable(&html).trim(), "We got it \u{2019}");
+    }
 
     #[test]
     fn activation_mail_must_be_fresh_unambiguous_and_addressed_to_the_applicant() {

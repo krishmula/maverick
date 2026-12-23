@@ -492,6 +492,47 @@ pub fn ticktick(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Shows where each application mail of the last `days` days belongs. Changes nothing in Gmail.
+pub fn application_mail(days: u32) -> Result<(), Box<dyn Error>> {
+    use maverick_core::application_mail::{self, Place};
+
+    let answers = maverick_core::answers_path().ok_or("this system has no application data directory")?;
+    let email = maverick_core::answers::Answers::load(&answers)?.email;
+    let applications = open_store()?.applications()?;
+    let preview = runtime()?.block_on(application_mail::preview(&email, days, &applications))?;
+
+    let mut groups: std::collections::BTreeMap<String, Vec<_>> = std::collections::BTreeMap::new();
+    for sorted in &preview.sorted {
+        let group = match sorted.place {
+            Place::Label(label) => format!("Archive under \"{label}\""),
+            Place::Inbox(why) => format!("Leave in the inbox: {why}"),
+        };
+        groups.entry(group).or_default().push(sorted);
+    }
+    for (group, mails) in &groups {
+        println!("{group} ({})", mails.len());
+        for sorted in mails {
+            let mail = &sorted.mail;
+            let day = mail.arrived.in_tz("America/Los_Angeles")?.strftime("%b %-d");
+            let read = if mail.in_inbox { "" } else { " (already archived)" };
+            println!("  {day} | {} | {}{read}", mail.from, mail.subject);
+            if let Some(application) = &sorted.application {
+                println!("      for {application}");
+            }
+        }
+        println!();
+    }
+    println!(
+        "Gmail's search gave {} mails from the last {days} days; {} are about applications or are sign-in codes. Nothing was changed.",
+        preview.searched,
+        preview.sorted.len()
+    );
+    for problem in &preview.problems {
+        println!("The model could not read some mails: {problem}");
+    }
+    Ok(())
+}
+
 /// `maverick google <client|add|list|check|remove>`: manages the connected Google accounts.
 pub fn google(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use maverick_core::google::{self, Client};

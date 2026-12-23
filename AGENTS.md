@@ -58,3 +58,9 @@ _Avoid_: auto-reach
 
 **Backlog**:
 The postings Auto-apply covers that were found before it was turned on. Apply to backlog in the Jobs tab has Maverick apply to them, a few at a time, until the user stops it.
+
+**Application Confirmation**:
+The Gmail label for mail that only says an application was received. Maverick archives such mail under it.
+
+**Application Rejections**:
+The Gmail label for mail that says the user will not move forward for a job. Maverick notes the rejection and archives the mail under it.
