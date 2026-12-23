@@ -3505,8 +3505,9 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
                 if (!box) continue;
                 box.oninput = () => setTimeout(() => {
                     box.setAttribute('aria-expanded', 'true');
+                    const kind = name === 'country' ? 'option' : 'gridcell';
                     grid.innerHTML = texts.filter((t) => t.toLowerCase().includes(box.value.toLowerCase()))
-                        .map((t) => `<div role=gridcell>${t}</div>`).join('');
+                        .map((t) => `<div role=${kind}>${t}</div>`).join('');
                     grid.querySelectorAll('div').forEach((cell) => cell.onclick = () => {
                         picks.push(cell.textContent);
                         box.value = cell.textContent.split(name === 'country' ? '\n' : /, | \(/)[0];

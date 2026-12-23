@@ -627,6 +627,13 @@ async fn fill_steps(
                             button.text
                         ));
                     }
+                    if after.captcha && !snapshot.captcha && screen_key(&after) == screen_key(&snapshot) {
+                        break 'screens End::Stopped(
+                            "The site shows a check that you are human. Solve it in the tab, then click Let Maverick \
+                             finish."
+                                .into(),
+                        );
+                    }
                     // A field error can change the fingerprint without advancing the form.
                     if screen_key(&after) == screen_key(&snapshot) && !opening {
                         let key = screen_key(&snapshot);
@@ -1405,6 +1412,9 @@ impl Snapshot {
         for error in &self.errors {
             let _ = write!(out, "{error},");
         }
+        if self.captcha {
+            out.push_str("|captcha");
+        }
         out
     }
 }
@@ -1844,8 +1854,15 @@ impl Enter for GenericEnter {
                 let wanted = if *yes { "Yes" } else { "No" };
                 enter_combobox(page, &locator, wanted).await
             }
-            ("combobox", Answer::Choice(choice)) => enter_combobox(page, &locator, choice).await,
-            ("combobox", Answer::Text(query)) => enter_combobox(page, &locator, query).await,
+            ("combobox", Answer::Choice(choice) | Answer::Text(choice)) => {
+                match enter_combobox(page, &locator, choice).await {
+                    // A list of known employers leaves the rest to "Other".
+                    Err(Problem::Shows(_)) if has_word(&field.question.title, "employer") => {
+                        enter_combobox(page, &locator, "Other").await
+                    }
+                    entered => entered,
+                }
+            }
             ("date" | "month", Answer::Date(date)) => {
                 let formatted = if meta.widget == "month" {
                     date.strftime("%Y-%m").to_string()
@@ -3263,6 +3280,8 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         if (el.getAttribute("aria-haspopup") === "listbox") continue;
         const text = clean(el.value || el.textContent || el.getAttribute("aria-label"));
         if (!text || text.length > 80) continue;
+        // Oracle's history forms are optional, and the resume already tells what they ask.
+        if (/^add\b/i.test(text) && el.closest(".apply-flow-block")) continue;
         if (isActionLink && !ACTION_LINK.test(text)) continue;
         // Some forms keep the buttons that move between their steps in the page's footer.
         // A whole form inside the footer is the site's own, such as a newsletter's.
@@ -3334,6 +3353,10 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         field.htmlId = el.id || "";
         // Oracle marks a required question on its label alone, and signs with a plain name field.
         if (el.closest(".input-row")?.querySelector(".input-row__label--required")) field.required = true;
+        if (/^please provide a response$/i.test(field.label)) {
+            const above = (el.closest(".apply-flow-block")?.innerText ?? "").split(/please provide a response/i)[0];
+            field.label = clean(above).slice(0, 600) || field.label;
+        }
         if (el.closest(".apply-flow-esign")) field.label = "Electronic signature: " + field.label;
         field.formId = el.form ? register("form", el.form) : "";
         field.constraints = ["placeholder", "pattern", "min", "max", "maxlength", "step"]
@@ -3387,8 +3410,11 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
     const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
     const captcha = !solvedCaptcha && [...document.querySelectorAll(challenges)].some((frame) => {
         const src = frame.getAttribute("src") ?? "";
-        if (src.includes("size=invisible") || frame.closest(".grecaptcha-badge")) return false;
+        // An invisible hCaptcha keeps that word when it opens a puzzle for the user, in a frame of its own.
+        const puzzle = src.includes("frame=challenge");
+        if ((src.includes("size=invisible") && !puzzle) || frame.closest(".grecaptcha-badge")) return false;
         const box = frame.getBoundingClientRect();
+        if (puzzle && (box.right <= 0 || box.bottom <= 0)) return false;
         return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
     });
 

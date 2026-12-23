@@ -7,7 +7,6 @@
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
-use serde_json::Value;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::answers::Answers;
@@ -20,8 +19,8 @@ use crate::page::{Key, Locator, Page};
 pub(crate) const STEP_WAIT: Duration = Duration::from_secs(45);
 const ROW_WAIT: Duration = Duration::from_secs(8);
 const LOOK_GAP: Duration = Duration::from_millis(300);
-/// Employers send this mail from addresses of their own, so only its words tell it apart.
-const CODE_MAIL: &str = r#"subject:"Confirm your identity" "pass code""#;
+/// Employers send this mail from their own addresses under their own subjects. All keep these words.
+const CODE_MAIL: &str = r#""confirm your identity using""#;
 const CODE_BOX: &str = r#"input[id^="pin-code-"]"#;
 
 /// Oracle's mail names no posting. One application at a time asks for a code, so the code that
@@ -73,14 +72,19 @@ pub(crate) fn asks_for_code(snapshot: &Snapshot) -> bool {
             == 6
 }
 
-/// A step draws its fields first and its Next or Submit button last.
+/// A step draws its Next or Submit button after most of its fields, and names a list it still
+/// loads "Loading screen".
 pub(crate) fn still_drawing(snapshot: &Snapshot) -> bool {
     is_apply_step(&snapshot.url)
         && !is_email_step(&snapshot.url)
-        && !snapshot.buttons.iter().any(|button| {
-            let text = button.text.to_lowercase();
-            text == "next" || text == "submit"
-        })
+        && (snapshot
+            .fields
+            .iter()
+            .any(|field| field.label.ends_with("Loading screen"))
+            || !snapshot.buttons.iter().any(|button| {
+                let text = button.text.to_lowercase();
+                text == "next" || text == "submit"
+            }))
 }
 
 /// Types the code Oracle emailed and presses Verify. The error says what the user has to do.
@@ -118,12 +122,18 @@ pub(crate) async fn enter_code(
             .map_err(during("typing the emailed code"))?;
     }
     page.click(&button("Verify")).await.map_err(during("pressing Verify"))?;
-    let gone = format!("!document.querySelector({})", quoted(CODE_BOX));
+    // The boxes go and come back while the site checks the code, whatever it finds.
+    let refused = format!(
+        "[...document.querySelectorAll({})].some((box) => box.getAttribute('aria-invalid') === 'true')",
+        quoted(CODE_BOX)
+    );
     let deadline = Instant::now() + STEP_WAIT;
     while Instant::now() < deadline {
         tokio::time::sleep(LOOK_GAP).await;
-        match page.evaluate(&gone).await {
-            Ok(Value::Bool(true)) => return Ok(Ok(())),
+        let look = format!("[location.href, {refused}]");
+        match page.evaluate(&look).await {
+            Ok(seen) if !seen[0].as_str().is_none_or(is_email_step) => return Ok(Ok(())),
+            Ok(seen) if seen[1] == true => break,
             Err(error) if error.ends_the_work() => return Err(during("checking the emailed code")(error)),
             _ => {}
         }
@@ -240,16 +250,30 @@ async fn type_into(page: &Page, css: &str, text: &str) -> Result<bool, FillError
     settles(page, &same).await.map_err(typing())
 }
 
+/// Picks a row, and tries once more: a step that has just been drawn can redraw a list under the pick.
+async fn pick(page: &Page, css: &str, query: &str, fits: &impl Fn(&str) -> bool) -> Result<Option<String>, FillError> {
+    match pick_once(page, css, query, fits).await? {
+        None => pick_once(page, css, query, fits).await,
+        taken => Ok(taken),
+    }
+}
+
+/// Oracle's newer sites draw a list as options, the older ones as the cells of a grid.
 /// Types `query` into a list and clicks the only row that `fits`. Returns the row's text once the
 /// list has closed on a value.
-async fn pick(page: &Page, css: &str, query: &str, fits: &impl Fn(&str) -> bool) -> Result<Option<String>, FillError> {
+async fn pick_once(
+    page: &Page,
+    css: &str,
+    query: &str,
+    fits: &impl Fn(&str) -> bool,
+) -> Result<Option<String>, FillError> {
     let picking = || during("choosing from a list in the address");
     let list = Locator::css(css);
     page.click(&list).await.map_err(picking())?;
     page.fill(&list, query).await.map_err(picking())?;
     let rows = format!(
         "[...(document.getElementById(document.querySelector({})?.getAttribute('aria-controls'))\
-         ?.querySelectorAll('[role=gridcell]') ?? [])]",
+         ?.querySelectorAll('[role=gridcell], [role=option]') ?? [])]",
         quoted(css)
     );
     let deadline = Instant::now() + ROW_WAIT;
@@ -307,6 +331,12 @@ mod tests {
         assert!(still_drawing(&step("/apply/section/1", &["Add Experience"])));
         assert!(!still_drawing(&step("/apply/section/1", &["Next"])));
         assert!(!still_drawing(&step("/apply/section/4", &["Submit"])));
+        let mut loading = step("/apply/section/1", &["Next"]);
+        loading.fields.push(ScannedField {
+            label: "Country Loading screen".into(),
+            ..Default::default()
+        });
+        assert!(still_drawing(&loading));
         assert!(!still_drawing(&step("/apply/email", &[])));
         assert!(!still_drawing(&step("", &[])));
     }
