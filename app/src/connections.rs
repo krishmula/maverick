@@ -510,6 +510,8 @@ impl Connections {
         if let Err(error) = self.scope.save(&database) {
             self.problem = Some(format!("Could not save what auto-apply covers: {error}"));
         }
+        // The Jobs tab approves and counts by the scope.
+        self.browser.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -571,6 +573,35 @@ impl Connections {
         };
         v_flex()
             .gap(px(10.))
+            .child(ui::caps("lowest score").text_color(palette.muted))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("auto-apply-score-down", "Lower the lowest score", ui::quiet_face("-", palette))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_scope(|scope| scope.step_min_score(false), cx)
+                            })),
+                    )
+                    .child(
+                        ui::caps(self.scope.min_score.to_string())
+                            .id("auto-apply-score")
+                            .test_support()
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(format!("lowest score {}", self.scope.min_score)),
+                    )
+                    .child(
+                        ui::button("auto-apply-score-up", "Raise the lowest score", ui::quiet_face("+", palette))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_scope(|scope| scope.step_min_score(true), cx)
+                            })),
+                    ),
+            )
+            .child(
+                ui::serif("Maverick approves postings at this score or higher by itself, unless scoring found something that blocks you. The rest wait for you in the Jobs tab.")
+                    .text_color(palette.muted)
+                    .max_w(px(620.)),
+            )
             .child(ui::caps("platforms").text_color(palette.muted))
             .child(h_flex().w_full().gap(px(4.)).flex_wrap().children(platforms))
             .child(
@@ -1703,8 +1734,8 @@ impl Connections {
         let database = self.browser.read(cx).database();
         let on = database.as_deref().is_some_and(maverick_core::auto::is_on);
         let state = if on { "on" } else { "off" };
-        let explained = "With Auto-apply on, Maverick applies on its own to each new posting it finds that is \
-             ready to apply, on the platforms and at the companies below. It fills the form and presses Submit, \
+        let explained = "With Auto-apply on, Maverick applies on its own to each new posting it finds that \
+             scores high enough with nothing blocking it, on the platforms and at the companies below. It fills the form and presses Submit, \
              and leaves the tab for you when something needs your answer. Postings found before you turned it on \
              wait until you press Apply to backlog in the Jobs tab, or approve them yourself. LinkedIn messages \
              always need your approval.";
@@ -2247,6 +2278,11 @@ mod tests {
                 window.find("auto-apply-platform-Oracle Cloud").label(),
                 Some("auto-apply on Oracle Cloud off")
             );
+            assert_eq!(window.find("auto-apply-score").label(), Some("lowest score 75"));
+            window.click("auto-apply-score-up", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("auto-apply-score").label(), Some("lowest score 80"));
+            assert_eq!(maverick_core::auto::Scope::load(&database).min_score, 80);
             window.click("auto-apply-platform-Oracle Cloud", cx);
             window.click("auto-apply-platform-Workday", cx);
             window.render_frame(cx);

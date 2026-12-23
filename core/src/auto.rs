@@ -2,7 +2,7 @@
 //! of approved applications there.
 use crate::jobs::{Decision, Posting, Stage};
 use crate::platform::Platform;
-use crate::score::APPLY_SCORE;
+use crate::score::{APPLY_SCORE, REVIEW_SCORE};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -54,12 +54,25 @@ pub fn set_on(database: &Path, on: bool) -> std::io::Result<()> {
     std::fs::write(file, saved)
 }
 
-/// Which postings auto-apply acts on: those on a chosen platform, at a company not left out.
+/// How far one press moves the lowest score.
+const SCORE_STEP: u8 = 5;
+/// The highest the user can set the lowest score.
+const MOST_MIN_SCORE: u8 = 95;
+
+/// Which postings auto-apply acts on: those scored high enough, on a chosen platform, at a
+/// company not left out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
     pub platforms: BTreeSet<Platform>,
     /// Companies auto-apply leaves alone, as the postings name them.
     pub left_out: BTreeSet<String>,
+    /// The lowest score Auto-apply approves without the user.
+    #[serde(default = "default_min_score")]
+    pub min_score: u8,
+}
+
+fn default_min_score() -> u8 {
+    APPLY_SCORE
 }
 
 /// Until the user chooses, auto-apply covers the platforms Maverick can fill, at every company.
@@ -71,6 +84,7 @@ impl Default for Scope {
                 .filter(|platform| platform.fillable())
                 .collect(),
             left_out: BTreeSet::new(),
+            min_score: APPLY_SCORE,
         }
     }
 }
@@ -96,6 +110,7 @@ impl Scope {
         Self {
             platforms: BTreeSet::new(),
             left_out: BTreeSet::new(),
+            min_score: APPLY_SCORE,
         }
     }
 
@@ -111,6 +126,17 @@ impl Scope {
 
     pub fn covers(&self, address: &str, company: &str) -> bool {
         self.platforms.contains(&Platform::of(address)) && self.includes_company(company)
+    }
+
+    /// Moves the lowest score one step. Postings under `REVIEW_SCORE` are skipped when they are
+    /// scored, so it goes no lower.
+    pub fn step_min_score(&mut self, up: bool) {
+        let to = if up {
+            self.min_score.saturating_add(SCORE_STEP)
+        } else {
+            self.min_score.saturating_sub(SCORE_STEP)
+        };
+        self.min_score = to.clamp(REVIEW_SCORE, MOST_MIN_SCORE);
     }
 
     pub fn toggle_platform(&mut self, platform: Platform) {
@@ -129,12 +155,15 @@ impl Scope {
     }
 }
 
-/// The companies with postings scored 75 or more still waiting for a decision, with how many each,
+/// The companies with postings scored high enough still waiting for a decision, with how many each,
 /// most first, then by name. Companies left out are listed too, so they can be brought back.
 pub fn companies(postings: &[Posting], decisions: &HashMap<String, Decision>, scope: &Scope) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, (String, usize)> = HashMap::new();
     for posting in postings {
-        if scored_enough(posting) && posting.stage == Stage::Review && !decisions.contains_key(&posting.link) {
+        if posting.score.is_some_and(|score| score >= scope.min_score)
+            && posting.stage == Stage::Review
+            && !decisions.contains_key(&posting.link)
+        {
             let name = posting.company.trim();
             counts
                 .entry(name.to_lowercase())
@@ -148,10 +177,6 @@ pub fn companies(postings: &[Posting], decisions: &HashMap<String, Decision>, sc
     let mut listed: Vec<(String, usize)> = counts.into_values().collect();
     listed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     listed
-}
-
-fn scored_enough(posting: &Posting) -> bool {
-    posting.score.is_some_and(|score| score >= APPLY_SCORE)
 }
 
 #[cfg(test)]
@@ -236,8 +261,15 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let database = scratch.path().join("maverick.db");
         assert_eq!(Scope::load(&database), Scope::default());
+        for _ in 0..9 {
+            scope.step_min_score(false);
+        }
+        assert_eq!(scope.min_score, REVIEW_SCORE);
         scope.save(&database).unwrap();
         assert_eq!(Scope::load(&database), scope);
+        // A scope saved before the score could be set keeps the old one.
+        std::fs::write(Scope::file(&database).unwrap(), r#"{"platforms":[],"left_out":[]}"#).unwrap();
+        assert_eq!(Scope::load(&database).min_score, APPLY_SCORE);
         std::fs::write(Scope::file(&database).unwrap(), "{").unwrap();
         assert!(Scope::load(&database).platforms.is_empty());
     }

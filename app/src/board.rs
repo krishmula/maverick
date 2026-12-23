@@ -74,6 +74,16 @@ impl Entry {
         Platform::of(&self.address).name()
     }
 
+    /// Scoring found something that blocks an application, such as no sponsorship.
+    pub fn is_blocked(&self) -> bool {
+        !self.apply_ready
+            && (self.sponsorship == Sponsorship::NoSponsorship
+                || self
+                    .flags
+                    .as_deref()
+                    .is_some_and(|flags| flags.to_lowercase().contains("blocking:")))
+    }
+
     /// The name an application is recorded under.
     pub fn role(&self) -> String {
         format!("{} at {}", self.title, self.company)
@@ -1307,7 +1317,8 @@ impl Board {
             .all()
             .filter(|entry| {
                 entry.decision.is_none()
-                    && entry.apply_ready
+                    && entry.score.is_some_and(|score| score >= scope.min_score)
+                    && !entry.is_blocked()
                     && scope.covers(&entry.address, &entry.company)
                     && System::of(&entry.address).is_some()
                     && !self.filter.hides(&entry.company)
@@ -2317,7 +2328,7 @@ impl Board {
             } else {
                 (
                     "Apply to backlog",
-                    "Apply to every ready posting found before you turned Auto-apply on, a few at a time.",
+                    "Apply to every posting it covers that was found before you turned Auto-apply on, a few at a time.",
                 )
             };
             controls.push(
@@ -3732,7 +3743,8 @@ mod tests {
             ready(2, "Example Co", new),
             ready(3, "Left Out Co", new),
             Posting {
-                notes: Some("Review - 80, Backend/Infra: needs a clearance".into()),
+                notes: Some("Review - 80, Backend/Infra: fits".into()),
+                flags: Some("Blocking: no sponsorship".into()),
                 ..ready(4, "Example Co", new)
             },
             Posting {
@@ -3740,6 +3752,11 @@ mod tests {
                 ..ready(5, "Amazon", new)
             },
             ready(6, "Example Co", new),
+            Posting {
+                score: Some(70),
+                notes: Some("Review - 70, Backend/Infra: close".into()),
+                ..ready(7, "Example Co", new)
+            },
         ];
         let mut scope = auto::Scope::default();
         scope.toggle_company("Left Out Co");
@@ -3808,6 +3825,13 @@ mod tests {
             assert_eq!(browser.queue().runs()[0].auto_company.as_deref(), Some("Example Co"));
         });
 
+        // A lower score lets in the posting at 70, but never the blocked one.
+        scope.step_min_score(false);
+        scope.save(&database).unwrap();
+        show(cx);
+        wait_until("the posting at 70 is approved", || decisions().len() == 2);
+        assert_eq!(decisions()[&link(7)], Decision::Approved);
+
         // The backlog waits for its button, which goes once the last of it is approved.
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -3818,7 +3842,7 @@ mod tests {
         })
         .unwrap();
         assert!(auto::on_backlog(&database));
-        wait_until("the backlog is approved", || decisions().len() == 2);
+        wait_until("the backlog is approved", || decisions().len() == 3);
         assert_eq!(decisions()[&link(1)], Decision::Approved);
     }
 
