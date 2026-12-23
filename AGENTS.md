@@ -49,7 +49,7 @@ A hiring post or post draft the user took out of Found or Drafted for good. It s
 _Avoid_: skipped (for hiring posts)
 
 **Settings**:
-The tab where the user connects Google, TickTick, the models and Chrome, keeps their resumes, turns auto-apply on, and sees today's stats. Its panels are Connections, Models, Resumes, Auto-apply and Stats.
+The tab where the user connects Google, TickTick, the models and Chrome, says what goes on applications and how they write, keeps their resumes, turns auto-apply on, and sees today's stats. Its panels are Connections, Models, Answers, Voice, Resumes, Auto-apply and Stats.
 _Avoid_: Connections tab
 
 **Auto-apply**:

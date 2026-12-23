@@ -2,22 +2,63 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div, px,
+    App, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use maverick_core::linkedin::Slot;
 use maverick_core::voice::{AnswerExample, Example, Voice};
 
-use crate::ui::{self, Palette, Signal};
+use crate::editing::{self, Entry, Mark, Saving, line, lines_of, non_empty, text, typed, written};
+use crate::ui::{self, Palette};
 
-const SLOTS: [(Slot, &str); 3] = [
-    (Slot::Note, "note"),
-    (Slot::Message, "message"),
-    (Slot::InMail, "inmail"),
+/// The kinds of message, with what an example of each teaches Maverick.
+const SLOTS: [(Slot, &str, &str); 4] = [
+    (
+        Slot::Note,
+        "connection note",
+        "The short text sent with a connection request. New notes copy only your notes.",
+    ),
+    (
+        Slot::Message,
+        "message",
+        "A LinkedIn message to someone you know. Messages, InMails and emails all copy it.",
+    ),
+    (
+        Slot::InMail,
+        "inmail",
+        "A LinkedIn InMail to someone outside your network. Messages, InMails and emails all copy it.",
+    ),
+    (
+        Slot::Email,
+        "email",
+        "An email to someone about a job. Messages, InMails and emails all copy it.",
+    ),
 ];
+
+/// Rules to start from, for a user who has written few.
+const MESSAGE_RULES: &[&str] = &[
+    "Keep it under 80 words.",
+    "End on one question.",
+    "Name the job I am writing about.",
+    "No exclamation marks.",
+    "Skip buzzwords.",
+];
+const ESSAY_RULES: &[&str] = &[
+    "Keep answers under 100 words.",
+    "Open with a concrete example.",
+    "Use short, plain sentences.",
+    "Skip buzzwords.",
+];
+
+/// Which part of the voice shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Messages,
+    Essays,
+}
 
 struct ExampleRow {
     id: usize,
@@ -28,51 +69,32 @@ struct ExampleRow {
 }
 
 impl ExampleRow {
-    fn new(id: usize, example: Option<&Example>, window: &mut Window, cx: &mut Context<VoiceEditor>) -> Self {
-        let slot = example.map_or(Slot::Note, |example| example.slot);
-        let about = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Who it went to, e.g. a recruiter; got a reply");
-            if let Some(about) = example.and_then(|example| example.about.as_deref()) {
-                input.set_value(about.to_owned(), window, cx);
-            }
-            input
-        });
-        let subject = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("InMail subject (optional)");
-            if let Some(subject) = example.and_then(|example| example.subject.as_deref()) {
-                input.set_value(subject.to_owned(), window, cx);
-            }
-            input
-        });
-        let text = cx.new(|cx| {
-            let mut input = TextareaState::new(window, cx)
-                .auto_grow(2, 8)
-                .placeholder("Message text you wrote and sent");
-            if let Some(example) = example {
-                input.set_value(example.text.clone(), window, cx);
-            }
-            input
-        });
+    fn new(id: usize, example: &Example, window: &mut Window, cx: &mut App) -> Self {
+        let about = example.about.as_deref().unwrap_or_default();
+        let subject = example.subject.as_deref().unwrap_or_default();
         Self {
             id,
-            slot,
-            about,
-            subject,
-            text,
+            slot: example.slot,
+            about: line("A recruiter; got a reply", about, window, cx),
+            subject: line("Applied: Backend Engineer", subject, window, cx),
+            text: text("Paste a message you sent", (4, 12), &example.text, window, cx),
         }
     }
 
-    fn to_example(&self, cx: &App) -> Option<Example> {
-        let text = self.text.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return None;
-        }
-        Some(Example {
+    /// The example as typed, even when it is not enough to save.
+    fn typed(&self, cx: &App) -> Example {
+        Example {
             slot: self.slot,
-            about: non_empty(self.about.read(cx).value().as_ref()),
-            subject: non_empty(self.subject.read(cx).value().as_ref()),
-            text,
-        })
+            about: non_empty(typed(&self.about, cx)),
+            subject: non_empty(typed(&self.subject, cx)),
+            text: written(&self.text, cx),
+        }
+    }
+
+    fn missing(&self, cx: &App) -> Option<&'static str> {
+        let example = self.typed(cx);
+        let started = example.about.is_some() || example.subject.is_some();
+        (started && example.text.is_empty()).then_some("needs the message")
     }
 }
 
@@ -83,85 +105,70 @@ struct AnswerRow {
 }
 
 impl AnswerRow {
-    fn new(id: usize, example: Option<&AnswerExample>, window: &mut Window, cx: &mut Context<VoiceEditor>) -> Self {
-        let question = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Why do you want to work here?");
-            if let Some(example) = example {
-                input.set_value(example.question.clone(), window, cx);
-            }
-            input
-        });
-        let answer = cx.new(|cx| {
-            let mut input = TextareaState::new(window, cx)
-                .auto_grow(2, 8)
-                .placeholder("Your answer in your own words");
-            if let Some(example) = example {
-                input.set_value(example.answer.clone(), window, cx);
-            }
-            input
-        });
-        Self { id, question, answer }
+    fn new(id: usize, example: Option<&AnswerExample>, window: &mut Window, cx: &mut App) -> Self {
+        let (question, answer) = example.map_or(("", ""), |example| (&example.question, &example.answer));
+        Self {
+            id,
+            question: line("Why do you want to work here?", question, window, cx),
+            answer: text("Paste an answer you wrote", (4, 12), answer, window, cx),
+        }
     }
 
-    fn to_answer(&self, cx: &App) -> Option<AnswerExample> {
-        let question = self.question.read(cx).value().trim().to_owned();
-        let answer = self.answer.read(cx).value().trim().to_owned();
-        if question.is_empty() && answer.is_empty() {
-            return None;
+    fn typed(&self, cx: &App) -> AnswerExample {
+        AnswerExample {
+            question: typed(&self.question, cx),
+            answer: written(&self.answer, cx),
         }
-        Some(AnswerExample { question, answer })
     }
 }
 
 pub struct VoiceEditor {
     file: Option<PathBuf>,
+    part: Part,
     rules: Entity<TextareaState>,
     examples: Vec<ExampleRow>,
     answer_rules: Entity<TextareaState>,
     answers: Vec<AnswerRow>,
+    /// The example whose fields show.
+    open: Option<usize>,
     next_id: usize,
-    dirty: bool,
+    /// What the fields held when they last matched the file. Any difference is an unsaved change.
+    untouched: Voice,
     saved: bool,
     load_failed: bool,
     problem: Option<String>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl VoiceEditor {
     pub fn new(file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let rules = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 10)
-                .placeholder("One rule per line, e.g. End on one ask.")
-        });
-        let answer_rules = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 10)
-                .placeholder("One rule per line, e.g. Keep answers under 100 words.")
-        });
         let mut editor = Self {
             file,
-            rules,
+            part: Part::Messages,
+            rules: text("End on one ask.", (4, 12), "", window, cx),
             examples: Vec::new(),
-            answer_rules,
+            answer_rules: text("Keep answers under 100 words.", (4, 12), "", window, cx),
             answers: Vec::new(),
+            open: None,
             next_id: 0,
-            dirty: false,
+            untouched: Voice::default(),
             saved: false,
             load_failed: false,
             problem: None,
-            _subscriptions: Vec::new(),
         };
-        editor.watch_text(&editor.rules.clone(), window, cx);
-        editor.watch_text(&editor.answer_rules.clone(), window, cx);
-        editor.refresh(window, cx);
+        editor.reload(window, cx);
         editor
     }
 
+    /// Reads `voice.json` again, unless that would drop unsaved changes.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            return;
+        if !self.has_unsaved(cx) {
+            self.reload(window, cx);
         }
+    }
+
+    /// Fills every field from `voice.json`, whatever the fields held.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved = false;
         let Some(file) = self.file.clone() else {
             return;
         };
@@ -169,37 +176,32 @@ impl VoiceEditor {
             Ok(voice) => {
                 self.load_failed = false;
                 self.problem = None;
-                self.populate(&voice, window, cx);
+                self.fill_fields(&voice, window, cx);
             }
             Err(error) => {
                 self.load_failed = true;
                 self.problem = Some(error);
             }
         }
-        self.dirty = false;
         cx.notify();
     }
 
-    fn populate(&mut self, voice: &Voice, window: &mut Window, cx: &mut Context<Self>) {
-        self.rules
-            .update(cx, |input, cx| input.set_value(voice.rules.join("\n"), window, cx));
-        self.answer_rules.update(cx, |input, cx| {
-            input.set_value(voice.answer_rules.join("\n"), window, cx)
-        });
-        self.examples.clear();
-        for example in &voice.examples {
-            let id = self.alloc_id();
-            let row = ExampleRow::new(id, Some(example), window, cx);
-            self.watch_example(&row, window, cx);
-            self.examples.push(row);
+    fn fill_fields(&mut self, voice: &Voice, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, rules) in [(&self.rules, &voice.rules), (&self.answer_rules, &voice.answer_rules)] {
+            input.update(cx, |input, cx| input.set_value(rules.join("\n"), window, cx));
         }
-        self.answers.clear();
-        for example in &voice.answers {
-            let id = self.alloc_id();
-            let row = AnswerRow::new(id, Some(example), window, cx);
-            self.watch_answer(&row, window, cx);
-            self.answers.push(row);
-        }
+        self.open = None;
+        self.examples = voice
+            .examples
+            .iter()
+            .map(|example| ExampleRow::new(self.alloc_id(), example, window, cx))
+            .collect();
+        self.answers = voice
+            .answers
+            .iter()
+            .map(|example| AnswerRow::new(self.alloc_id(), Some(example), window, cx))
+            .collect();
+        self.untouched = self.typed_voice(cx);
     }
 
     fn alloc_id(&mut self) -> usize {
@@ -208,310 +210,376 @@ impl VoiceEditor {
         id
     }
 
-    fn watch_input(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
-        self._subscriptions
-            .push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.mark_dirty(cx);
-                }
-            }));
-    }
-
-    fn watch_text(&mut self, input: &Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) {
-        self._subscriptions
-            .push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.mark_dirty(cx);
-                }
-            }));
-    }
-
-    fn watch_example(&mut self, row: &ExampleRow, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch_input(&row.about, window, cx);
-        self.watch_input(&row.subject, window, cx);
-        self.watch_text(&row.text, window, cx);
-    }
-
-    fn watch_answer(&mut self, row: &AnswerRow, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch_input(&row.question, window, cx);
-        self.watch_text(&row.answer, window, cx);
-    }
-
-    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        self.dirty = true;
-        self.saved = false;
-        cx.notify();
-    }
-
-    fn add_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.alloc_id();
-        let row = ExampleRow::new(id, None, window, cx);
-        self.watch_example(&row, window, cx);
-        self.examples.push(row);
-        self.mark_dirty(cx);
-    }
-
-    fn remove_example(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.examples.retain(|row| row.id != id);
-        self.mark_dirty(cx);
-    }
-
-    fn set_slot(&mut self, id: usize, slot: Slot, cx: &mut Context<Self>) {
-        if let Some(row) = self.examples.iter_mut().find(|row| row.id == id) {
-            row.slot = slot;
-            self.mark_dirty(cx);
+    /// The voice the fields hold now. An example without its text is left out.
+    fn typed_voice(&self, cx: &App) -> Voice {
+        Voice {
+            rules: lines_of(&written(&self.rules, cx)),
+            examples: self
+                .examples
+                .iter()
+                .map(|row| row.typed(cx))
+                .filter(|example| !example.text.is_empty())
+                .collect(),
+            answer_rules: lines_of(&written(&self.answer_rules, cx)),
+            answers: self
+                .answers
+                .iter()
+                .map(|row| row.typed(cx))
+                .filter(|example| !example.question.is_empty() || !example.answer.is_empty())
+                .collect(),
         }
     }
 
-    fn add_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.alloc_id();
-        let row = AnswerRow::new(id, None, window, cx);
-        self.watch_answer(&row, window, cx);
-        self.answers.push(row);
-        self.mark_dirty(cx);
+    /// True while the fields hold something the file does not.
+    pub fn has_unsaved(&self, cx: &App) -> bool {
+        self.typed_voice(cx) != self.untouched || self.unfinished(cx) > 0
     }
 
-    fn remove_answer(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.answers.retain(|row| row.id != id);
-        self.mark_dirty(cx);
+    fn unfinished(&self, cx: &App) -> usize {
+        self.examples.iter().filter(|row| row.missing(cx).is_some()).count()
     }
 
-    fn collect(&self, cx: &App) -> Voice {
-        Voice {
-            rules: lines_of(self.rules.read(cx).value().as_ref()),
-            examples: self.examples.iter().filter_map(|row| row.to_example(cx)).collect(),
-            answer_rules: lines_of(self.answer_rules.read(cx).value().as_ref()),
-            answers: self.answers.iter().filter_map(|row| row.to_answer(cx)).collect(),
+    fn saving(&self, cx: &App) -> Saving {
+        if let Some(problem) = &self.problem {
+            Saving::Failed(problem.clone())
+        } else if self.typed_voice(cx) != self.untouched {
+            Saving::Unsaved
+        } else if self.unfinished(cx) > 0 {
+            Saving::Unfinished(self.unfinished(cx))
+        } else if self.saved {
+            Saving::Saved
+        } else {
+            Saving::Untouched
         }
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if self.load_failed {
-            self.saved = false;
-            self.problem = Some("Fix or remove the unreadable voice.json before saving.".to_owned());
-            cx.notify();
-            return;
-        }
-        let Some(file) = self.file.clone() else {
-            self.problem = Some("This system has no application data directory.".to_owned());
-            cx.notify();
-            return;
-        };
-        let voice = self.collect(cx);
-        match voice.save(&file) {
-            Ok(()) => {
-                self.dirty = false;
-                self.saved = true;
-                self.problem = None;
-            }
-            Err(error) => {
-                self.saved = false;
-                self.problem = Some(error);
-            }
-        }
+        self.problem = self.try_save(cx).err();
+        self.saved = self.problem.is_none();
         cx.notify();
     }
 
-    fn example_card(&self, row: &ExampleRow, palette: &Palette, cx: &mut Context<Self>) -> Div {
+    fn try_save(&mut self, cx: &App) -> Result<(), String> {
+        if self.load_failed {
+            return Err("Fix or remove the unreadable voice.json before saving.".to_owned());
+        }
+        let file = self
+            .file
+            .as_deref()
+            .ok_or("This system has no application data directory.")?;
+        let voice = self.typed_voice(cx);
+        voice.save(file)?;
+        self.untouched = voice;
+        Ok(())
+    }
+
+    fn toggle_open(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.open = (self.open != Some(id)).then_some(id);
+        cx.notify();
+    }
+
+    fn example_form(&self, row: &ExampleRow, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let id = row.id;
-        let chips = SLOTS.into_iter().map(|(slot, label)| {
-            let active = row.slot == slot;
-            let face = if active {
-                ui::primary_face(label, None, palette)
-            } else {
-                ui::quiet_face(label, palette)
-            };
+        let kinds = SLOTS.into_iter().map(|(slot, label, _)| {
             ui::button(
                 SharedString::from(format!("voice-slot-{id}-{label}")),
                 format!("Set message kind to {label}"),
-                face,
+                ui::tab_face(label, row.slot == slot, palette),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.set_slot(id, slot, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(row) = this.examples.iter_mut().find(|row| row.id == id) {
+                    row.slot = slot;
+                    cx.notify();
+                }
+            }))
         });
+        let teaches = SLOTS
+            .into_iter()
+            .find(|(slot, ..)| *slot == row.slot)
+            .map_or("", |(.., teaches)| teaches);
         v_flex()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(px(2.))
-            .border_1()
-            .border_color(palette.line)
-            .bg(palette.surface)
             .child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(h_flex().gap(px(6.)).children(chips))
-                    .child(
-                        ui::button(
-                            SharedString::from(format!("voice-remove-example-{id}")),
-                            "Remove message example",
-                            ui::quiet_face("remove", palette),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_example(id, cx))),
-                    ),
+                v_flex()
+                    .gap(px(5.))
+                    .child(h_flex().flex_wrap().gap(px(4.)).children(kinds))
+                    .child(ui::serif(teaches).text_size(px(13.)).text_color(palette.muted)),
             )
-            .child(Input::new(&row.about).id(SharedString::from(format!("voice-about-{id}"))))
-            .children(
-                (row.slot == Slot::InMail)
-                    .then(|| Input::new(&row.subject).id(SharedString::from(format!("voice-subject-{id}")))),
+            .children(matches!(row.slot, Slot::InMail | Slot::Email).then(|| {
+                editing::side_by_side().child(editing::field(
+                    "subject",
+                    format!("voice-subject-{id}"),
+                    "Subject",
+                    &row.subject,
+                    palette,
+                ))
+            }))
+            .child(
+                editing::labelled(
+                    "what you sent",
+                    false,
+                    palette,
+                    editing::area(format!("voice-text-{id}"), "Message", &row.text),
+                )
+                .flex_none(),
             )
-            .child(Textarea::new(&row.text))
+            .child(editing::side_by_side().child(editing::field(
+                "who it went to and how it went, optional",
+                format!("voice-about-{id}"),
+                "Who it went to",
+                &row.about,
+                palette,
+            )))
+            .child(
+                ui::button(
+                    SharedString::from(format!("voice-remove-example-{id}")),
+                    "Remove message example",
+                    ui::quiet_face("remove this message", palette).self_start(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.examples.retain(|row| row.id != id);
+                    cx.notify();
+                })),
+            )
     }
 
-    fn answer_card(&self, row: &AnswerRow, palette: &Palette, cx: &mut Context<Self>) -> Div {
+    fn answer_form(&self, row: &AnswerRow, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let id = row.id;
         v_flex()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(px(2.))
-            .border_1()
-            .border_color(palette.line)
-            .bg(palette.surface)
+            .child(editing::side_by_side().child(editing::field(
+                "the question",
+                format!("voice-question-{id}"),
+                "Question",
+                &row.question,
+                palette,
+            )))
             .child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&row.question).id(SharedString::from(format!("voice-question-{id}")))),
-                    )
-                    .child(
-                        ui::button(
-                            SharedString::from(format!("voice-remove-answer-{id}")),
-                            "Remove answer example",
-                            ui::quiet_face("remove", palette),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_answer(id, cx))),
-                    ),
+                editing::labelled(
+                    "your answer",
+                    false,
+                    palette,
+                    editing::area(format!("voice-answer-{id}"), "Your answer", &row.answer),
+                )
+                .flex_none(),
             )
-            .child(Textarea::new(&row.answer))
+            .child(
+                ui::button(
+                    SharedString::from(format!("voice-remove-answer-{id}")),
+                    "Remove answer example",
+                    ui::quiet_face("remove this answer", palette).self_start(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answers.retain(|row| row.id != id);
+                    cx.notify();
+                })),
+            )
+    }
+
+    fn messages(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let rows = self
+            .examples
+            .iter()
+            .map(|row| {
+                let example = row.typed(cx);
+                let id = row.id;
+                let kind = SLOTS
+                    .into_iter()
+                    .find(|(slot, ..)| *slot == example.slot)
+                    .map_or("", |(_, label, _)| label);
+                let detail = match &example.about {
+                    Some(about) => format!("{kind} · {about}"),
+                    None => kind.to_owned(),
+                };
+                let form = (self.open == Some(id)).then(|| self.example_form(row, palette, cx));
+                editing::entry(
+                    format!("voice-example-{id}"),
+                    Entry {
+                        title: on_one_line(&example.text),
+                        detail,
+                        missing: row.missing(cx),
+                    },
+                    form,
+                    palette,
+                    cx.listener(move |this, _, _, cx| this.toggle_open(id, cx)),
+                )
+            })
+            .collect();
+        let examples = editing::group(
+            "Messages you sent",
+            "Paste a few you liked. Drafts copy their greeting, length, wording and sign-off.",
+            palette,
+        )
+        .child(editing::entries(
+            rows,
+            "No messages yet. One or two are enough for drafts to start sounding like you.",
+            palette,
+        ))
+        .child(
+            ui::button(
+                "voice-add-example",
+                "Add message example",
+                ui::quiet_face("+ add a message", palette).self_start(),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                let id = this.alloc_id();
+                let blank = Example {
+                    slot: Slot::Message,
+                    about: None,
+                    subject: None,
+                    text: String::new(),
+                };
+                this.examples.push(ExampleRow::new(id, &blank, window, cx));
+                this.open = Some(id);
+                cx.notify();
+            })),
+        );
+        let rules = rules_group(
+            "Rules for every message",
+            "What a draft must always or never do, one rule per line.",
+            ("voice-rules", "voice-rule", MESSAGE_RULES),
+            &self.rules,
+            palette,
+            cx,
+        );
+        v_flex().gap(px(30.)).child(examples).child(rules)
+    }
+
+    fn essays(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let rows = self
+            .answers
+            .iter()
+            .map(|row| {
+                let example = row.typed(cx);
+                let id = row.id;
+                let form = (self.open == Some(id)).then(|| self.answer_form(row, palette, cx));
+                editing::entry(
+                    format!("voice-essay-{id}"),
+                    Entry {
+                        title: example.question,
+                        detail: on_one_line(&example.answer),
+                        missing: None,
+                    },
+                    form,
+                    palette,
+                    cx.listener(move |this, _, _, cx| this.toggle_open(id, cx)),
+                )
+            })
+            .collect();
+        let examples = editing::group(
+            "Answers you wrote",
+            "Paste a question from an application and the answer you gave. Drafts copy your tone, length and phrasing.",
+            palette,
+        )
+        .child(editing::entries(
+            rows,
+            "No answers yet. One or two are enough for essays to start sounding like you.",
+            palette,
+        ))
+        .child(
+            ui::button(
+                "voice-add-answer",
+                "Add answer example",
+                ui::quiet_face("+ add an answer", palette).self_start(),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                let id = this.alloc_id();
+                this.answers.push(AnswerRow::new(id, None, window, cx));
+                this.open = Some(id);
+                cx.notify();
+            })),
+        );
+        let rules = rules_group(
+            "Rules for every essay",
+            "What an answer must always or never do, one rule per line.",
+            ("voice-essay-rules", "voice-essay-rule", ESSAY_RULES),
+            &self.answer_rules,
+            palette,
+            cx,
+        );
+        v_flex().gap(px(30.)).child(examples).child(rules)
     }
 }
 
 impl Render for VoiceEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let status = if let Some(problem) = &self.problem {
-            Some((problem.clone(), Signal::Failed))
-        } else if self.saved {
-            Some(("saved".to_owned(), Signal::Done))
-        } else if self.dirty {
-            Some(("unsaved changes".to_owned(), Signal::Yours))
-        } else {
-            None
+        let tabs = [
+            (Part::Messages, "voice-part-messages", "messages to people"),
+            (Part::Essays, "voice-part-essays", "application essays"),
+        ]
+        .into_iter()
+        .map(|(part, id, name)| {
+            let (examples, rules) = match part {
+                Part::Messages => (self.examples.len(), &self.rules),
+                Part::Essays => (self.answers.len(), &self.answer_rules),
+            };
+            let mark = if part == Part::Messages && self.unfinished(cx) > 0 {
+                Mark::Needed
+            } else if examples > 0 || !written(rules, cx).is_empty() {
+                Mark::Filled
+            } else {
+                Mark::Empty
+            };
+            let count = (examples > 0).then_some(examples);
+            let face = editing::tab(name, count, mark, part == self.part, &palette);
+            ui::button(id, format!("Show {name}"), face)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.part = part;
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
+        let body = match self.part {
+            Part::Messages => self.messages(&palette, cx),
+            Part::Essays => self.essays(&palette, cx),
         };
-        let examples: Vec<Div> = self
-            .examples
-            .iter()
-            .map(|row| self.example_card(row, &palette, cx))
-            .collect();
-        let answers: Vec<Div> = self
-            .answers
-            .iter()
-            .map(|row| self.answer_card(row, &palette, cx))
-            .collect();
-
-        v_flex()
-            .id("voice-editor")
-            .max_w(px(660.))
-            .gap(px(18.))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(ui::caps("voice").text_color(palette.muted))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .children(status.map(|(text, signal)| {
-                                div()
-                                    .id("voice-status")
-                                    .test_support()
-                                    .aria_label(text.clone())
-                                    .child(ui::caps(text).text_color(palette.signal(signal)))
-                            }))
-                            .child(
-                                ui::button("voice-save", "Save voice", ui::primary_face("save", None, &palette))
-                                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                            ),
-                    ),
-            )
-            .child(
-                ui::serif(
-                    "Rules and past messages that make outreach drafts and application essays sound like you. \
-                     Saved to voice.json.",
-                )
-                .text_color(palette.muted),
-            )
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(ui::caps("outreach message rules").text_color(palette.muted))
-                    .child(Textarea::new(&self.rules)),
-            )
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(ui::caps("sent message examples").text_color(palette.muted))
-                            .child(
-                                ui::button(
-                                    "voice-add-example",
-                                    "Add message example",
-                                    ui::quiet_face("+ add example", &palette),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| this.add_example(window, cx))),
-                            ),
-                    )
-                    .children(examples),
-            )
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(ui::caps("application essay rules").text_color(palette.muted))
-                    .child(Textarea::new(&self.answer_rules)),
-            )
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(ui::caps("application essay examples").text_color(palette.muted))
-                            .child(
-                                ui::button(
-                                    "voice-add-answer",
-                                    "Add answer example",
-                                    ui::quiet_face("+ add answer", &palette),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| this.add_answer(window, cx))),
-                            ),
-                    )
-                    .children(answers),
-            )
+        let bar = editing::save_bar(
+            "voice",
+            &self.saving(cx),
+            self.has_unsaved(cx),
+            self.file.as_deref(),
+            &palette,
+            cx.listener(|this, _, window, cx| this.reload(window, cx)),
+            cx.listener(|this, _, _, cx| this.save(cx)),
+        );
+        // Each part keeps its own place when the user comes back to it.
+        let body = div()
+            .id(("voice-editor", self.part as usize))
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(28.))
+            .py(px(20.))
+            .child(body);
+        editing::layout(tabs, body, bar, &palette)
     }
 }
 
-fn lines_of(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// The rules box, with how many it holds and some to start from. `ids` names the box and the
+/// rules offered.
+fn rules_group(
+    title: &'static str,
+    says: &'static str,
+    ids: (&'static str, &'static str, &'static [&'static str]),
+    rules: &Entity<TextareaState>,
+    palette: &Palette,
+    cx: &App,
+) -> Div {
+    let (id, offer_id, offered) = ids;
+    let count = lines_of(&written(rules, cx)).len();
+    editing::group(title, says, palette)
+        .child(editing::area(id, title, rules))
+        .child(ui::caps(editing::counted(count, "rule", "rules")).text_color(palette.faint))
+        .children(editing::starters(offer_id, offered, rules, palette, cx))
 }
 
-fn non_empty(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+fn on_one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{TestAppContext, WindowOptions};
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
     use super::*;
 
@@ -554,7 +622,7 @@ mod tests {
                 editor.save(cx);
             });
             window.render_frame(cx);
-            assert_eq!(window.find("voice-status").label(), Some("saved"));
+            assert_eq!(window.find("voice-status").label(), Some("Saved"));
         })
         .unwrap();
 
@@ -602,11 +670,42 @@ mod tests {
                 editor.rules.update(cx, |input, cx| {
                     input.set_value("Edited".to_owned(), window, cx);
                 });
-                editor.dirty = true;
                 editor.refresh(window, cx);
                 assert_eq!(editor.rules.read(cx).value().as_ref(), "Edited");
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_offered_rule_is_added_with_a_click_and_not_offered_again(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("voice.json");
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| VoiceEditor::new(Some(file.clone()), window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("voice-part-essays", cx);
+            window.render_frame(cx);
+            window.click("voice-essay-rule-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("voice-essay-rule-1").is_none());
+            assert_eq!(window.find("voice-status").label(), Some("You have unsaved changes"));
+            window.click("voice-save", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("voice-status").label(), Some("Saved"));
+        })
+        .unwrap();
+        let saved = Voice::load(&file).unwrap();
+        assert_eq!(saved.answer_rules, vec![ESSAY_RULES[1]]);
+        assert!(saved.rules.is_empty());
     }
 }
