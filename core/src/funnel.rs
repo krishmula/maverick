@@ -103,7 +103,7 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     };
 
     let known = Store::open(database).and_then(|store| store.postings()).map_err(said)?;
-    let pulled = intake::pull(&known, Timestamp::now()).await;
+    let pulled = intake::pull(&known, Timestamp::now(), profile.limits).await;
     let added = match pulled {
         Ok(found) => Ok(Store::open(database)
             .and_then(|mut store| store.add_found(&found))

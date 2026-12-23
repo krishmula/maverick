@@ -9,15 +9,13 @@ use serde::Deserialize;
 use crate::apply;
 use crate::description;
 use crate::jobs::{Posting, Stage, posting_address};
+use crate::limits::Limits;
 
 pub const SIMPLIFY_NEW_GRAD: &str =
     "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/.github/scripts/listings.json";
 
 /// The `source` of a posting this module found.
 pub const SOURCE: &str = "Simplify";
-
-/// How far back a pull looks. Older listings were seen by an earlier pull or by the SWE List email.
-const WINDOW: SignedDuration = SignedDuration::from_hours(72);
 
 /// The list's categories that hold software jobs. Hardware, Quant and Product are left out.
 const CATEGORIES: &[&str] = &[
@@ -63,9 +61,9 @@ fn comparable(address: &str) -> String {
     apply::posting_address(address).unwrap_or_else(|| address.split(['?', '#']).next().unwrap_or("").to_owned())
 }
 
-/// The listings in `list` that are open, software jobs, posted in the window before `now`,
+/// The listings in `list` that are open, software jobs, posted in the last `days` before `now`,
 /// and not yet in `known`, as found postings.
-pub fn new_postings(list: &str, known: &[Posting], now: Timestamp) -> Result<Vec<Posting>, String> {
+pub fn new_postings(list: &str, known: &[Posting], now: Timestamp, days: i64) -> Result<Vec<Posting>, String> {
     let listings: Vec<Listing> =
         serde_json::from_str(list).map_err(|error| format!("the Simplify list did not parse: {error}"))?;
     let mut seen_ids: HashSet<String> = known
@@ -79,7 +77,7 @@ pub fn new_postings(list: &str, known: &[Posting], now: Timestamp) -> Result<Vec
         .flatten()
         .map(|address| comparable(&address))
         .collect();
-    let since = now.as_second() - WINDOW.as_secs();
+    let since = now.as_second() - SignedDuration::from_hours(24 * days).as_secs();
     let mut found = Vec::new();
     for listing in listings {
         let wanted = listing.active
@@ -119,12 +117,12 @@ pub fn new_postings(list: &str, known: &[Posting], now: Timestamp) -> Result<Vec
 }
 
 /// Downloads the list and returns the postings in it that `known` does not hold.
-pub async fn pull(known: &[Posting], now: Timestamp) -> Result<Vec<Posting>, String> {
+pub async fn pull(known: &[Posting], now: Timestamp, limits: Limits) -> Result<Vec<Posting>, String> {
     let (status, list) = description::get(SIMPLIFY_NEW_GRAD).await?;
     if status != 200 {
         return Err(format!("GitHub answered the Simplify list with status {status}"));
     }
-    new_postings(&list, known, now)
+    new_postings(&list, known, now, limits.listing_days)
 }
 
 #[cfg(test)]
@@ -217,7 +215,12 @@ mod tests {
             ),
         ];
         let now = Timestamp::from_second(NOW).unwrap();
-        let found = new_postings(&list.to_string(), &known, now).unwrap();
+        // The 100-hour-old listing comes in only when intake looks back further.
+        assert_eq!(
+            new_postings(&list.to_string(), &known, now, 5).unwrap().len(),
+            1 + new_postings(&list.to_string(), &known, now, 3).unwrap().len()
+        );
+        let found = new_postings(&list.to_string(), &known, now, 3).unwrap();
 
         let got: Vec<(&str, &str, Option<&str>)> = found
             .iter()
@@ -244,6 +247,6 @@ mod tests {
     #[test]
     fn a_list_that_is_not_the_expected_json_is_an_error() {
         let now = Timestamp::from_second(NOW).unwrap();
-        assert!(new_postings("{\"listings\": []}", &[], now).is_err());
+        assert!(new_postings("{\"listings\": []}", &[], now, 3).is_err());
     }
 }

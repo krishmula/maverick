@@ -31,6 +31,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 use maverick_core::apply::{self, System};
+use maverick_core::auto;
 use maverick_core::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
 };
@@ -71,6 +72,16 @@ impl Entry {
     /// The application system the posting is on, as the user knows it.
     pub fn system(&self) -> &'static str {
         Platform::of(&self.address).name()
+    }
+
+    /// Scoring found something that blocks an application, such as no sponsorship.
+    pub fn is_blocked(&self) -> bool {
+        !self.apply_ready
+            && (self.sponsorship == Sponsorship::NoSponsorship
+                || self
+                    .flags
+                    .as_deref()
+                    .is_some_and(|flags| flags.to_lowercase().contains("blocking:")))
     }
 
     /// The name an application is recorded under.
@@ -243,8 +254,14 @@ impl CompanyFilter {
         let same = |name: &String| name.trim().eq_ignore_ascii_case(company.trim());
         match &self.only {
             Some(only) => same(only),
-            None => !self.hidden.iter().any(same),
+            None => !self.hides(company),
         }
+    }
+
+    pub fn hides(&self, company: &str) -> bool {
+        self.hidden
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(company.trim()))
     }
 
     pub fn is_active(&self) -> bool {
@@ -822,6 +839,7 @@ impl Board {
             cx.observe_in(&browser, window, |this, _, window, cx| {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
+                this.auto_approve(window, cx);
             }),
             cx.observe(&resumes, |_, _, cx| cx.notify()),
             // A check or a draft changes what the cards say about outreach.
@@ -1016,6 +1034,7 @@ impl Board {
             sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
+        self.auto_approve(window, cx);
         cx.notify();
     }
 
@@ -1275,6 +1294,89 @@ impl Board {
             .map(|entry| entry.link.clone())
             .collect();
         self.decide_links(&links, Decision::Approved, window, cx);
+    }
+
+    /// The pending postings Auto-apply covers, new ones and then the backlog, each the best first.
+    /// Both are empty while Auto-apply is off. A posting anyone decided before, even one taken
+    /// back with undo, stays with the user.
+    fn auto_apply_covers<'a>(&self, cx: &'a App) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+        let Some((database, since)) = self
+            .database
+            .as_deref()
+            .and_then(|database| Some((database, auto::on_since(database)?)))
+        else {
+            return Default::default();
+        };
+        let browser = self.browser.read(cx);
+        let decided = browser.decided_before();
+        let scope = auto::Scope::load(database);
+        let mut covered: Vec<&Entry> = self
+            .list
+            .read(cx)
+            .delegate()
+            .all()
+            .filter(|entry| {
+                entry.decision.is_none()
+                    && entry.score.is_some_and(|score| score >= scope.min_score)
+                    && !entry.is_blocked()
+                    && scope.covers(&entry.address, &entry.company)
+                    && System::of(&entry.address).is_some()
+                    && !self.filter.hides(&entry.company)
+                    && browser.queue().get(&entry.address).is_none()
+                    && !decided.contains(entry.address.as_str())
+            })
+            .collect();
+        covered.sort_by_key(|entry| std::cmp::Reverse(entry.score));
+        covered.into_iter().partition(|entry| entry.found_at >= since)
+    }
+
+    /// With Auto-apply on, approves the postings it covers, as many as can start right away: new
+    /// ones first, then the backlog when the user started on it. The rest stay in Pending until a
+    /// form is done, so nothing is lost when Maverick quits.
+    fn auto_approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let room = self.browser.read(cx).room();
+        if room == 0 {
+            return;
+        }
+        let (mut covered, backlog) = self.auto_apply_covers(cx);
+        if self.database.as_deref().is_some_and(auto::on_backlog) {
+            covered.extend(backlog);
+        }
+        let links: Vec<String> = covered.iter().take(room).map(|entry| entry.link.clone()).collect();
+        if links.is_empty() {
+            return;
+        }
+        self.list.update(cx, |list, _| {
+            let rows = list.delegate_mut();
+            for entry in rows.entries.iter_mut().chain(&mut rows.filtered_out) {
+                if links.contains(&entry.link) {
+                    entry.decision = Some(Decision::Approved);
+                }
+            }
+        });
+        let saves = links
+            .iter()
+            .map(|link| (link.clone(), Some(Decision::Approved)))
+            .collect();
+        self.save(saves, cx);
+        for link in &links {
+            self.log_decision(link, "Auto-apply approved it.", cx);
+            self.sync_queue(link, Some(Decision::Approved), cx);
+        }
+        self.follow_runs(window, cx);
+        self.regroup(window, cx);
+    }
+
+    /// Starts applying to the backlog, or stops before the next posting in it.
+    fn switch_backlog(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(database) = self.database.as_deref() else {
+            return;
+        };
+        if let Err(error) = auto::set_on_backlog(database, on) {
+            self.problem = Some(format!("Could not save the backlog choice: {error}"));
+        }
+        self.auto_approve(window, cx);
+        cx.notify();
     }
 
     /// Records that the user submitted the selected posting's application themselves.
@@ -2212,6 +2314,31 @@ impl Board {
                 )
                 .tip("Fill every application in the queue. Auto-apply controls automatic submission.")
                 .on_click(cx.listener(|this, _, window, cx| this.run_queue(window, cx)))
+                .into_any_element(),
+            );
+        }
+        let backlog = self.auto_apply_covers(cx).1.len();
+        if backlog > 0 {
+            let on = self.database.as_deref().is_some_and(auto::on_backlog);
+            let (name, tip) = if on {
+                (
+                    "Stop backlog",
+                    "Start no more postings from the backlog. Forms already open go on.",
+                )
+            } else {
+                (
+                    "Apply to backlog",
+                    "Apply to every posting it covers that was found before you turned Auto-apply on, a few at a time.",
+                )
+            };
+            controls.push(
+                ui::button(
+                    "apply-backlog",
+                    format!("{name} · {backlog}"),
+                    ui::quiet_face(format!("{} {backlog}", name.to_lowercase()), palette),
+                )
+                .tip(tip)
+                .on_click(cx.listener(move |this, _, window, cx| this.switch_backlog(!on, window, cx)))
                 .into_any_element(),
             );
         }
@@ -3588,6 +3715,135 @@ mod tests {
             .find(|posting| posting.link == "https://simplify.jobs/p/2")
             .unwrap();
         assert_eq!(ready.stage, Stage::Applied);
+    }
+
+    #[gpui_kit::test]
+    fn auto_apply_approves_only_new_ready_postings_it_covers_and_leaves_undone_ones(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let database = scratch.path().join("maverick.db");
+        let ready = |id: u8, company: &str, found: Timestamp| Posting {
+            company: company.into(),
+            found_at: found,
+            notes: Some(format!("{APPLY_READY} 80, Backend/Infra: fits")),
+            ..posting(
+                &format!("https://jobs.lever.co/example/{id}"),
+                "Engineer",
+                Stage::Review,
+                Some(80),
+                "10",
+            )
+        };
+        let (old, new) = (
+            "2026-11-10T12:00:00Z".parse().unwrap(),
+            Timestamp::now() + jiff::SignedDuration::from_mins(1),
+        );
+        let postings = vec![
+            ready(1, "Example Co", old),
+            ready(2, "Example Co", new),
+            ready(3, "Left Out Co", new),
+            Posting {
+                notes: Some("Review - 80, Backend/Infra: fits".into()),
+                flags: Some("Blocking: no sponsorship".into()),
+                ..ready(4, "Example Co", new)
+            },
+            Posting {
+                link: "https://www.amazon.jobs/en/jobs/5/engineer".into(),
+                ..ready(5, "Amazon", new)
+            },
+            ready(6, "Example Co", new),
+            Posting {
+                score: Some(70),
+                notes: Some("Review - 70, Backend/Infra: close".into()),
+                ..ready(7, "Example Co", new)
+            },
+        ];
+        let mut scope = auto::Scope::default();
+        scope.toggle_company("Left Out Co");
+        scope.save(&database).unwrap();
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, Some(database.clone()), cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(640.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        let link = |id: u8| format!("https://jobs.lever.co/example/{id}");
+        let decisions = || Store::open(&database).unwrap().decisions().unwrap();
+        let show = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                let data = BoardData::new(&postings, Vec::new(), &decisions());
+                board.update(cx, |board, cx| board.replace(data, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        browser.update(cx, |browser, cx| {
+            // The user approved 6 and took it back.
+            browser.log(
+                Activity::now(&link(6), "Engineer", ActivityKind::Decided, "You pressed undo."),
+                cx,
+            );
+            browser.connect();
+        });
+
+        show(cx);
+        assert!(decisions().is_empty(), "nothing is approved while Auto-apply is off");
+
+        auto::set_on(&database, true).unwrap();
+        show(cx);
+        wait_until("the new posting is approved", || !decisions().is_empty());
+        show(cx);
+        assert_eq!(decisions(), HashMap::from([(link(2), Decision::Approved)]));
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.queue().runs().len(), 1);
+            assert_eq!(browser.queue().runs()[0].auto_company.as_deref(), Some("Example Co"));
+        });
+
+        // A lower score lets in the posting at 70, but never the blocked one.
+        scope.step_min_score(false);
+        scope.save(&database).unwrap();
+        show(cx);
+        wait_until("the posting at 70 is approved", || decisions().len() == 2);
+        assert_eq!(decisions()[&link(7)], Decision::Approved);
+
+        // The backlog waits for its button, which goes once the last of it is approved.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("apply-backlog").label(), Some("Apply to backlog · 1"));
+            window.click("apply-backlog", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("apply-backlog").is_none());
+        })
+        .unwrap();
+        assert!(auto::on_backlog(&database));
+        wait_until("the backlog is approved", || decisions().len() == 3);
+        assert_eq!(decisions()[&link(1)], Decision::Approved);
     }
 
     #[gpui_kit::test]

@@ -53,5 +53,8 @@ The tab where the user connects Google, TickTick, the models and Chrome, keeps t
 _Avoid_: Connections tab
 
 **Auto-apply**:
-The switch in Settings that lets Maverick submit completed job applications for postings the user approves within the selected platforms and companies. It never authorizes LinkedIn outreach.
+The switch in Settings that lets Maverick approve each new posting itself and submit its completed application, when nothing blocks it and it meets the user's lowest score, platforms and companies. It leaves the Backlog alone until the user starts on it. It never authorizes LinkedIn outreach.
 _Avoid_: auto-reach
+
+**Backlog**:
+The postings Auto-apply covers that were found before it was turned on. Apply to backlog in the Jobs tab has Maverick apply to them, a few at a time, until the user stops it.
