@@ -19,6 +19,7 @@ use crate::bridge::Bridge;
 use crate::description::{self, Fetched};
 use crate::email::{self, CompanyDomain, EmailRecord, EmailSource, EmailStatus};
 use crate::jobs::{Application, HiringPost, Outreach, Posting, Stage, posting_address, stored_enum};
+use crate::limits::Limits;
 use crate::linkedin::{
     self, Connection, First, INMAIL_BODY_LIMIT, INMAIL_SUBJECT_LIMIT, InMailCost, NOTE_LIMIT, Person, Post,
     PosterCheck, Reader, Slot, Stop, Typed, company_key, company_slug, people_address, people_page,
@@ -1398,7 +1399,7 @@ pub struct PostReading {
 }
 
 /// Why a post gets no draft, or `None` when it is worth one. The scoring rules apply as for a posting.
-pub fn post_skip(reading: &PostReading) -> Option<String> {
+pub fn post_skip(reading: &PostReading, limits: Limits) -> Option<String> {
     if !reading.hiring {
         return Some("not a hiring post".into());
     }
@@ -1408,7 +1409,7 @@ pub fn post_skip(reading: &PostReading) -> Option<String> {
     if reading.senior_only {
         return Some("senior roles only".into());
     }
-    match score::decide(&reading.fit).0 {
+    match score::decide(&reading.fit, limits).0 {
         Decision::Skip(reason) => Some(reason),
         Decision::Review | Decision::ApplyReady => None,
     }
@@ -1810,7 +1811,7 @@ pub async fn sweep(database: &Path, profile: &Profile, bridge: Arc<Bridge>) -> R
             outreach: Outreach::NotStarted,
             notes: None,
         };
-        let skip = post_skip(&reading);
+        let skip = post_skip(&reading, profile.limits);
         let draft = if let Some(reason) = &skip {
             run.skipped += 1;
             kept.outreach = Outreach::Skipped;
@@ -2229,7 +2230,7 @@ pub async fn add_post(
     }
     let reading = read_post(&post, profile).await?;
     let mut notes = vec!["Added by you".to_owned()];
-    if let Some(reason) = post_skip(&reading) {
+    if let Some(reason) = post_skip(&reading, profile.limits) {
         notes.push(format!("the sweep would skip it: {reason}"));
     }
     if post.poster_url.is_none() {
@@ -3158,9 +3159,9 @@ mod tests {
 
     #[test]
     fn posts_follow_the_scoring_rules_and_the_post_rules() {
-        assert_eq!(post_skip(&reading(80)), None);
-        assert_eq!(post_skip(&reading(65)), None);
-        assert!(post_skip(&reading(55)).unwrap().starts_with("55"));
+        assert_eq!(post_skip(&reading(80), Limits::default()), None);
+        assert_eq!(post_skip(&reading(65), Limits::default()), None);
+        assert!(post_skip(&reading(55), Limits::default()).unwrap().starts_with("55"));
         let gated = PostReading {
             fit: Reading {
                 citizenship_required: true,
@@ -3168,17 +3169,23 @@ mod tests {
             },
             ..reading(90)
         };
-        assert_eq!(post_skip(&gated).unwrap(), "US citizenship or clearance required");
+        assert_eq!(
+            post_skip(&gated, Limits::default()).unwrap(),
+            "US citizenship or clearance required"
+        );
         let senior = PostReading {
             senior_only: true,
             ..reading(90)
         };
-        assert_eq!(post_skip(&senior).unwrap(), "senior roles only");
+        assert_eq!(post_skip(&senior, Limits::default()).unwrap(), "senior roles only");
         let sales = PostReading {
             software_engineering: false,
             ..reading(90)
         };
-        assert_eq!(post_skip(&sales).unwrap(), "not a software engineering role");
+        assert_eq!(
+            post_skip(&sales, Limits::default()).unwrap(),
+            "not a software engineering role"
+        );
         let schema = post_schema();
         assert!(schema["required"].as_array().unwrap().contains(&json!("senior_only")));
         assert!(

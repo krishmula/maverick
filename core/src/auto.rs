@@ -1,34 +1,78 @@
-//! Auto-apply permits submission of approved applications within the user's scope.
+//! Auto-apply approves new apply-ready postings within the user's scope and permits submission
+//! of approved applications there.
 use crate::jobs::{Decision, Posting, Stage};
 use crate::platform::Platform;
-use crate::score::APPLY_SCORE;
+use crate::score::{APPLY_SCORE, REVIEW_SCORE};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Where the switch is kept: a file next to the database that says `on` or `off`.
+/// Where the switch is kept: a file next to the database that says `off`, or `on`, since
+/// when, and `backlog` while Maverick also applies to the backlog.
 fn switch_file(database: &Path) -> Option<PathBuf> {
     Some(database.parent()?.join("auto-apply-jobs"))
 }
 
 /// Whether auto-apply is on. It is off until the user turns it on.
 pub fn is_on(database: &Path) -> bool {
-    switch_file(database)
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .is_some_and(|saved| saved.trim() == "on")
+    saved_switch(database).is_some_and(|saved| saved.split_whitespace().next() == Some("on"))
+}
+
+/// When the user turned Auto-apply on, or `None` while it is off. Postings found before then are
+/// the backlog, which waits until the user starts on it.
+pub fn on_since(database: &Path) -> Option<Timestamp> {
+    let saved = saved_switch(database)?;
+    let mut words = saved.split_whitespace();
+    (words.next() == Some("on")).then(|| words.next()?.parse().ok())?
+}
+
+/// Whether Maverick also applies to the backlog. Turning Auto-apply off ends it.
+pub fn on_backlog(database: &Path) -> bool {
+    is_on(database) && saved_switch(database).is_some_and(|saved| saved.split_whitespace().nth(2) == Some("backlog"))
+}
+
+/// Starts or stops applying to the backlog. It does nothing while Auto-apply is off.
+pub fn set_on_backlog(database: &Path, on: bool) -> std::io::Result<()> {
+    let (Some(file), Some(since)) = (switch_file(database), on_since(database)) else {
+        return Ok(());
+    };
+    std::fs::write(file, format!("on {since}{}", if on { " backlog" } else { "" }))
+}
+
+fn saved_switch(database: &Path) -> Option<String> {
+    std::fs::read_to_string(switch_file(database)?).ok()
 }
 
 pub fn set_on(database: &Path, on: bool) -> std::io::Result<()> {
     let file = switch_file(database).ok_or_else(|| std::io::Error::other("the database has no directory"))?;
-    std::fs::write(file, if on { "on" } else { "off" })
+    let saved = if on {
+        format!("on {}", Timestamp::now())
+    } else {
+        "off".to_owned()
+    };
+    std::fs::write(file, saved)
 }
 
-/// Which postings auto-apply acts on: those on a chosen platform, at a company not left out.
+/// How far one press moves the lowest score.
+const SCORE_STEP: u8 = 5;
+/// The highest the user can set the lowest score.
+const MOST_MIN_SCORE: u8 = 95;
+
+/// Which postings auto-apply acts on: those scored high enough, on a chosen platform, at a
+/// company not left out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
     pub platforms: BTreeSet<Platform>,
     /// Companies auto-apply leaves alone, as the postings name them.
     pub left_out: BTreeSet<String>,
+    /// The lowest score Auto-apply approves without the user.
+    #[serde(default = "default_min_score")]
+    pub min_score: u8,
+}
+
+fn default_min_score() -> u8 {
+    APPLY_SCORE
 }
 
 /// Until the user chooses, auto-apply covers the platforms Maverick can fill, at every company.
@@ -40,6 +84,7 @@ impl Default for Scope {
                 .filter(|platform| platform.fillable())
                 .collect(),
             left_out: BTreeSet::new(),
+            min_score: APPLY_SCORE,
         }
     }
 }
@@ -65,6 +110,7 @@ impl Scope {
         Self {
             platforms: BTreeSet::new(),
             left_out: BTreeSet::new(),
+            min_score: APPLY_SCORE,
         }
     }
 
@@ -80,6 +126,17 @@ impl Scope {
 
     pub fn covers(&self, address: &str, company: &str) -> bool {
         self.platforms.contains(&Platform::of(address)) && self.includes_company(company)
+    }
+
+    /// Moves the lowest score one step. Postings under `REVIEW_SCORE` are skipped when they are
+    /// scored, so it goes no lower.
+    pub fn step_min_score(&mut self, up: bool) {
+        let to = if up {
+            self.min_score.saturating_add(SCORE_STEP)
+        } else {
+            self.min_score.saturating_sub(SCORE_STEP)
+        };
+        self.min_score = to.clamp(REVIEW_SCORE, MOST_MIN_SCORE);
     }
 
     pub fn toggle_platform(&mut self, platform: Platform) {
@@ -98,12 +155,15 @@ impl Scope {
     }
 }
 
-/// The companies with postings scored 75 or more still waiting for a decision, with how many each,
+/// The companies with postings scored high enough still waiting for a decision, with how many each,
 /// most first, then by name. Companies left out are listed too, so they can be brought back.
 pub fn companies(postings: &[Posting], decisions: &HashMap<String, Decision>, scope: &Scope) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, (String, usize)> = HashMap::new();
     for posting in postings {
-        if scored_enough(posting) && posting.stage == Stage::Review && !decisions.contains_key(&posting.link) {
+        if posting.score.is_some_and(|score| score >= scope.min_score)
+            && posting.stage == Stage::Review
+            && !decisions.contains_key(&posting.link)
+        {
             let name = posting.company.trim();
             counts
                 .entry(name.to_lowercase())
@@ -117,10 +177,6 @@ pub fn companies(postings: &[Posting], decisions: &HashMap<String, Decision>, sc
     let mut listed: Vec<(String, usize)> = counts.into_values().collect();
     listed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     listed
-}
-
-fn scored_enough(posting: &Posting) -> bool {
-    posting.score.is_some_and(|score| score >= APPLY_SCORE)
 }
 
 #[cfg(test)]
@@ -205,8 +261,15 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let database = scratch.path().join("maverick.db");
         assert_eq!(Scope::load(&database), Scope::default());
+        for _ in 0..9 {
+            scope.step_min_score(false);
+        }
+        assert_eq!(scope.min_score, REVIEW_SCORE);
         scope.save(&database).unwrap();
         assert_eq!(Scope::load(&database), scope);
+        // A scope saved before the score could be set keeps the old one.
+        std::fs::write(Scope::file(&database).unwrap(), r#"{"platforms":[],"left_out":[]}"#).unwrap();
+        assert_eq!(Scope::load(&database).min_score, APPLY_SCORE);
         std::fs::write(Scope::file(&database).unwrap(), "{").unwrap();
         assert!(Scope::load(&database).platforms.is_empty());
     }
@@ -217,9 +280,20 @@ mod tests {
         let database = scratch.path().join("maverick.db");
         std::fs::write(scratch.path().join("auto-apply"), "on").unwrap();
         assert!(!is_on(&database));
+        let before = Timestamp::now();
         set_on(&database, true).unwrap();
         assert!(is_on(&database));
+        let since = on_since(&database).unwrap();
+        assert!(since >= before);
+        assert!(!on_backlog(&database));
+        set_on_backlog(&database, true).unwrap();
+        assert!(on_backlog(&database));
+        assert_eq!(on_since(&database), Some(since));
         set_on(&database, false).unwrap();
+        assert!(!on_backlog(&database));
+        set_on_backlog(&database, true).unwrap();
         assert!(!is_on(&database));
+        assert!(!is_on(&database));
+        assert_eq!(on_since(&database), None);
     }
 }
