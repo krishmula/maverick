@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::answers::{Kind, Pay, Question, Standing};
+use crate::plan::{Asks, Saved};
 use crate::providers::{self, Job};
 use crate::voice::Voice;
 
@@ -35,11 +36,20 @@ optional. Where a fact says to give something only when it is required, an optio
 takes null. For a required conditional detail such as the name of a referring employee, use N/A \
 when the facts establish that the condition does not apply.";
 
-const NO_TERMS: &str = "Always answer null for agreements, acknowledgments and certifications.";
-const NO_TRANSCRIPT: &str = "The applicant has not said whether a school transcript or a record of grades may be \
-shared. Answer null when asked to allow that, whatever the facts say about willingness in general.";
-const SHARES_TRANSCRIPT: &str = "The applicant agrees to share a school transcript or a record of grades with the \
-employer that asks for it on an application. Nothing is known about sharing it with anyone else, so that takes null.";
+/// How a model shows what its answers rest on. `plan` checks what it says.
+const PLAN: &str = "Each saved entry has an id. In uses, list the ids of the entries the answer rests on: every \
+one it needs, and none that does not say it. An answer that rests on no entry is null. \
+In asks, say what the question wants. fact: how things are, even when it says confirm. preference: what the \
+applicant wants or is willing to do. permission: leave for the employer to do something with the applicant's data, \
+documents, image, voice or phone, or a term, consent or acknowledgment that binds the applicant. statement: \
+something the applicant certifies, swears to or signs, which always takes null. \
+A permission rests only on a P entry marked given, or on an entry where the applicant agrees to that same thing. \
+An entry about willingness in general, or about something else, settles no permission. \
+In missing, name in a few words any part or condition of the question, or of the option that fits best, that the \
+entries leave open, and then answer null. Otherwise missing is null. When a question asks for more than an entry \
+states, such as more days, another party or a later date, that part is missing. It is not a no. When entries \
+disagree on the question, that is missing too. \
+Answers already on the form are there so that yours agree with them. Do not answer those again.";
 const NO_PAY: &str = "Always answer null for pay or salary expectations.";
 const PAY_IS_POSTED_MIDPOINT: &str = "For a question about expected pay or salary, find the pay range the job \
 description states for this job and answer its midpoint: half of the sum of its two ends, as a plain \
@@ -60,21 +70,22 @@ fn instructions(standing: Standing) -> String {
         (Some(Pay::PostedMidpoint), None) => format!("{PAY_IS_POSTED_MIDPOINT} {NO_RANGE} the answer is null."),
         (None, _) => NO_PAY.to_owned(),
     };
-    let transcript = match standing.share_transcript {
-        true => SHARES_TRANSCRIPT,
-        false => NO_TRANSCRIPT,
-    };
-    format!("{INSTRUCTIONS} {REQUIRED} {NO_TERMS} {transcript} {pay}")
+    format!("{INSTRUCTIONS} {REQUIRED} {PLAN} {pay}")
 }
 
 /// What the model said about one question.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelAnswer {
     /// `None` when the facts do not settle the question.
     pub answer: Option<String>,
     /// The fact the model says it used.
     pub basis: String,
     pub written: bool,
+    pub asks: Asks,
+    /// The ids of the saved entries the answer rests on.
+    pub uses: Vec<String>,
+    /// The part of the question that no entry settles.
+    pub missing: Option<String>,
 }
 
 const ESSAY_INSTRUCTIONS: &str = "You draft answers to the written questions on a job application, \
@@ -174,52 +185,28 @@ pub fn check_essay(text: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Answers factual `questions` in order, from the user's facts. `job` says which posting the form
-/// belongs to, and `description` what that job requires. `required` says of each question whether
-/// the form requires it.
-pub async fn answer(
-    facts: &[String],
-    standing: Standing,
-    job: &str,
-    description: &str,
-    questions: &[&Question],
-    required: &[bool],
-) -> Result<Vec<ModelAnswer>, String> {
-    let mut asked = request(facts, job, questions);
-    asked.push_str(&required_line(required));
-    if !description.is_empty() {
-        let _ = write!(asked, "\nThe job description:\n{description}\n");
-    }
-    ask(
-        format!(
-            "{} Leave written questions unanswered during rehearsal.",
-            instructions(standing)
-        ),
-        asked,
-        questions.len(),
-    )
-    .await
-}
-
+/// Everything a model reads about one form: what the user saved, what the form already shows, and
+/// the questions left. `required` says of each question whether the form requires it.
 pub fn form_request(
-    background: &[String],
-    facts: &[String],
+    saved: &Saved,
     voice: &Voice,
     job: &str,
-    description: &str,
+    shown: &[(String, String)],
     questions: &[&Question],
+    required: &[bool],
 ) -> String {
-    let mut asked = String::from("The applicant's resume:\n");
-    for line in background {
-        let _ = writeln!(asked, "{line}");
+    let mut request = format!("What the applicant saved:\n{}", saved.told());
+    request.push_str(&voice.told_for_answers());
+    let _ = write!(request, "\nThe application is for: {job}\n");
+    if !shown.is_empty() {
+        request.push_str("\nAlready on the form:\n");
+        for (title, value) in shown {
+            let _ = writeln!(request, "- {title}: {value}");
+        }
     }
-    asked.push_str(&voice.told_for_answers());
-    let _ = write!(
-        asked,
-        "\n{}\nThe job description:\n{description}\n",
-        request(facts, job, questions)
-    );
-    asked
+    request.push_str(&asked(questions));
+    request.push_str(&required_line(required));
+    request
 }
 
 /// Use the question to decide what to write. A single-line input can ask for a narrative,
@@ -242,12 +229,8 @@ pub(crate) async fn ask(instructions: String, request: String, questions: usize)
     answers_in(&reply, questions)
 }
 
-fn request(facts: &[String], job: &str, questions: &[&Question]) -> String {
-    let mut request = String::from("Facts about the applicant:\n");
-    for fact in facts {
-        let _ = writeln!(request, "- {fact}");
-    }
-    let _ = write!(request, "\nThe application is for: {job}\n\nQuestions:\n");
+fn asked(questions: &[&Question]) -> String {
+    let mut request = String::from("\nQuestions:\n");
     for (index, question) in questions.iter().enumerate() {
         let kind = match &question.kind {
             Kind::YesNo => "yes or no".to_owned(),
@@ -267,7 +250,7 @@ fn request(facts: &[String], job: &str, questions: &[&Question]) -> String {
 }
 
 /// The line that tells the model which of the numbered questions the form requires.
-pub fn required_line(required: &[bool]) -> String {
+fn required_line(required: &[bool]) -> String {
     let numbers: Vec<String> = (1..)
         .zip(required)
         .filter(|(_, required)| **required)
@@ -289,11 +272,14 @@ pub fn reply_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "id": { "type": "integer" },
+                        "asks": { "type": "string", "enum": Asks::NAMES },
+                        "uses": { "type": "array", "items": { "type": "string" } },
+                        "missing": { "type": ["string", "null"] },
                         "answer": { "type": ["string", "null"] },
                         "basis": { "type": "string" },
                         "written": { "type": "boolean" },
                     },
-                    "required": ["id", "answer", "basis", "written"],
+                    "required": ["id", "asks", "uses", "missing", "answer", "basis", "written"],
                     "additionalProperties": false,
                 },
             },
@@ -312,23 +298,22 @@ pub fn answers_in(reply: &Value, questions: usize) -> Result<Vec<ModelAnswer>, S
         answer: Option<String>,
         basis: String,
         written: bool,
+        asks: Asks,
+        uses: Vec<String>,
+        missing: Option<String>,
     }
     let given: Vec<Given> = serde_json::from_value(reply["answers"].clone())
         .map_err(|error| format!("the model's reply was not in the agreed form: {error}"))?;
-    let mut answers = vec![
-        ModelAnswer {
-            answer: None,
-            basis: String::new(),
-            written: false,
-        };
-        questions
-    ];
+    let mut answers = vec![ModelAnswer::default(); questions];
     for given in given {
         if let Some(slot) = given.id.checked_sub(1).and_then(|index| answers.get_mut(index)) {
             *slot = ModelAnswer {
                 answer: given.answer.filter(|answer| !answer.trim().is_empty()),
                 basis: given.basis,
                 written: given.written,
+                asks: given.asks,
+                uses: given.uses,
+                missing: given.missing.filter(|missing| !missing.trim().is_empty()),
             };
         }
     }
@@ -338,6 +323,7 @@ pub fn answers_in(reply: &Value, questions: usize) -> Result<Vec<ModelAnswer>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answers::Answers;
 
     fn question(title: &str, kind: Kind) -> Question {
         Question {
@@ -348,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn the_request_lists_facts_the_job_and_each_question_with_its_kind() {
+    fn the_request_lists_what_is_saved_the_form_so_far_and_each_question_with_its_kind() {
         let timezone = question("Are you in a US timezone?", Kind::YesNo);
         let status = question(
             "Work status?",
@@ -357,41 +343,47 @@ mod tests {
             },
         );
         let country = question("What country are you based in?", Kind::Text);
-        let request = request(
-            &["Lives in Springfield, Illinois.".into(), "Citizen of Canada.".into()],
+        let saved = Saved::new(&Answers::default(), &["Lives in Springfield, Illinois.".into()], "");
+        let request = form_request(
+            &saved,
+            &Voice::default(),
             "Backend Engineer at Example Co, Remote (US)",
+            &[("State".into(), "Illinois".into())],
             &[&timezone, &status, &country],
+            &[true, false, true],
         );
-        assert_eq!(
-            request,
-            "Facts about the applicant:\n\
-             - Lives in Springfield, Illinois.\n\
-             - Citizen of Canada.\n\
-             \n\
-             The application is for: Backend Engineer at Example Co, Remote (US)\n\
-             \n\
-             Questions:\n\
-             1. (yes or no) Are you in a US timezone?\n\
-             2. (one of [\"Citizen\",\"Needs \\\"sponsorship\\\"\"]) Work status?\n\
-             3. (text) What country are you based in?\n"
+        assert!(
+            request.starts_with("What the applicant saved:\n- F1: Lives in Springfield, Illinois.\n- P-terms (not")
+        );
+        assert!(
+            request.ends_with(
+                "\nThe application is for: Backend Engineer at Example Co, Remote (US)\n\
+                 \n\
+                 Already on the form:\n\
+                 - State: Illinois\n\
+                 \n\
+                 Questions:\n\
+                 1. (yes or no) Are you in a US timezone?\n\
+                 2. (one of [\"Citizen\",\"Needs \\\"sponsorship\\\"\"]) Work status?\n\
+                 3. (text) What country are you based in?\n\
+                 \n\
+                 The form requires these questions: 1, 3.\n"
+            ),
+            "{request}"
         );
     }
 
     #[test]
     fn the_instructions_hold_back_terms_and_pay_until_the_user_decides_them() {
         let unset = instructions(Standing::default());
-        assert!(
-            [NO_TERMS, NO_PAY, NO_TRANSCRIPT]
-                .iter()
-                .all(|held| unset.contains(held))
-        );
+        assert!([PLAN, NO_PAY].iter().all(|held| unset.contains(held)));
         let set = instructions(Standing {
             agrees_to_terms: true,
             pay: Some(Pay::PostedMidpoint),
             pay_without_a_range: None,
             ..Default::default()
         });
-        assert!(set.contains(NO_TERMS) && set.contains(PAY_IS_POSTED_MIDPOINT));
+        assert!(set.contains(PLAN) && set.contains(PAY_IS_POSTED_MIDPOINT));
         assert!(!set.contains(NO_PAY));
         assert!(set.ends_with("the answer is null."));
         let with_fallback = instructions(Standing {
@@ -414,11 +406,11 @@ mod tests {
     fn answers_come_back_in_question_order_and_gaps_stay_unanswered() {
         let reply = json!({
             "answers": [
-                { "written": false, "id": 3, "answer": "United States", "basis": "Lives in Illinois." },
-                { "written": false, "id": 1, "answer": "yes", "basis": "Central time." },
-                { "written": false, "id": 2, "answer": null, "basis": "No fact covers pay." },
-                { "written": false, "id": 9, "answer": "stray", "basis": "" },
-                { "written": false, "id": 4, "answer": "  ", "basis": "blank" },
+                { "asks": "fact", "uses": ["F1"], "missing": null, "written": false, "id": 3, "answer": "United States", "basis": "Lives in Illinois." },
+                { "asks": "fact", "uses": ["F1"], "missing": null, "written": false, "id": 1, "answer": "yes", "basis": "Central time." },
+                { "asks": "fact", "uses": ["F1"], "missing": null, "written": false, "id": 2, "answer": null, "basis": "No fact covers pay." },
+                { "asks": "fact", "uses": ["F1"], "missing": null, "written": false, "id": 9, "answer": "stray", "basis": "" },
+                { "asks": "fact", "uses": ["F1"], "missing": null, "written": false, "id": 4, "answer": "  ", "basis": "blank" },
             ],
         });
         let answers = answers_in(&reply, 5).unwrap();
@@ -469,12 +461,12 @@ mod tests {
         .unwrap();
         let prompt = question("Which LLM platforms have you built with?", Kind::LongText);
         let asked = form_request(
-            &["Built self-hosted inference on vLLM.".into()],
-            &["Lives in SF.".into()],
+            &Saved::default(),
             &voice,
             "AI Engineer at Example Co",
-            "Build LLM workflows.",
+            &[],
             &[&prompt],
+            &[true],
         );
         assert!(asked.contains("The applicant's rules for application answers:\n- Lead with what you built."));
         assert!(asked.contains("Question: Favorite project?\nAnswer: A Rust job queue handling 50k jobs/min."));

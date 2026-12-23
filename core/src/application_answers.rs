@@ -29,7 +29,7 @@ pub struct Draft {
     pub restoring: bool,
 }
 
-fn sensitive(field: &str, question: &str) -> bool {
+pub(crate) fn sensitive(field: &str, question: &str) -> bool {
     let words = format!("{field} {question}").to_lowercase();
     let compact: String = words.chars().filter(char::is_ascii_alphanumeric).collect();
     [

@@ -399,7 +399,7 @@ pub enum Answer {
 pub enum Unanswered {
     NeedsUser,
     NoRule,
-    /// The model could not ground an answer after recovery.
+    /// What the user saved does not settle the question. The text says what is open.
     Unresolved(String),
     NotRehearsed,
     /// More than one rule covers the question, and they give different answers.
@@ -419,7 +419,7 @@ impl fmt::Display for Unanswered {
         match self {
             Self::NeedsUser => f.write_str("this question needs your decision"),
             Self::NotRehearsed => f.write_str("the rehearsal skips essay writing"),
-            Self::Unresolved(why) => write!(f, "after retrying, {why}"),
+            Self::Unresolved(why) => f.write_str(why),
             Self::NoRule => f.write_str("no saved answer matched this field"),
             Self::RulesDisagree => f.write_str("two of your standard answers cover this and they differ"),
             Self::NotYesOrNo(answer) => write!(f, "this needs yes or no, and your standard answer is {answer:?}"),
@@ -464,7 +464,6 @@ impl Kind {
 #[derive(Clone, Copy)]
 pub(crate) enum Decision {
     Personal,
-    ExactRule,
     Disability,
     Consent(bool),
 }
@@ -677,6 +676,50 @@ impl Question {
             )
     }
 
+    /// Whether the question sets a condition that a rule about a few of its words could miss, such
+    /// as a deadline or present residence. Only a rule with the whole question answers it, and
+    /// without one a model reads all of it against what the user saved.
+    fn needs_the_whole_question(&self) -> bool {
+        let selects = matches!(self.kind, Kind::YesNo | Kind::Choice { .. } | Kind::Choices { .. });
+        if selects && self.asks_about_residence() {
+            return true;
+        }
+        let title = normalized(own_words(&self.title));
+        if self.role.is_some() || self.asks_only_the_graduation_year(&title) {
+            return false;
+        }
+        let mut text = title.clone();
+        if let Kind::Choice { options } | Kind::Choices { options } = &self.kind {
+            text.push(' ');
+            text.push_str(&normalized(&options.join(" ")));
+        }
+        let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        let dated = has(&[
+            "before ",
+            "after ",
+            " by ",
+            "between ",
+            "until ",
+            "through ",
+            "within ",
+            "at least ",
+            "expire",
+            "valid for",
+        ]) || text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n.len() == 4 && n.starts_with("20"));
+        dated && !title.starts_with("how many years") && has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
+            || has(&[
+                "unrestricted",
+                "without restriction",
+                "without any restriction",
+                "permanent work authorization",
+                "indefinitely",
+                "without sponsorship",
+                "without visa sponsorship",
+            ])
+    }
+
     // A relocation rule cannot by itself establish present residence, especially when
     // a radio option adds a condition to an otherwise simple question.
     fn asks_about_residence(&self) -> bool {
@@ -858,35 +901,6 @@ impl Question {
         {
             return Some(Decision::Disability);
         }
-        let cutoff = !title.starts_with("how many years")
-            && has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
-            && (has(&[
-                "before ",
-                "after ",
-                "between ",
-                "until ",
-                "through ",
-                "within ",
-                "at least ",
-                "expire",
-                "valid for",
-            ]) || has_possible_deadline(&text)
-                || text
-                    .split(|c: char| !c.is_ascii_digit())
-                    .any(|n| n.len() == 4 && n.starts_with("20")));
-        if cutoff
-            || has(&[
-                "unrestricted",
-                "without restriction",
-                "without any restriction",
-                "permanent work authorization",
-                "indefinitely",
-                "without sponsorship",
-                "without visa sponsorship",
-            ])
-        {
-            return Some(Decision::ExactRule);
-        }
         let categories = [
             (
                 has(&[
@@ -1004,28 +1018,6 @@ impl Question {
     }
 }
 
-/// "By" can introduce a source or a deadline. Keep ambiguous uses protected,
-/// and check each occurrence so an explanation cannot hide a later deadline.
-fn has_possible_deadline(text: &str) -> bool {
-    text.match_indices(" by ").any(|(index, _)| {
-        let before = &text[..index];
-        let after = &text[index + " by ".len()..];
-        let source =
-            before.ends_with("as defined") || before.ends_with("as described") || before.ends_with("as specified");
-        let employer = matches!(
-            before.split_whitespace().next_back(),
-            Some("provided" | "sponsored" | "issued")
-        ) && ["the employer", "your employer", "our company", "us"]
-            .iter()
-            .any(|name| {
-                after
-                    .strip_prefix(name)
-                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
-            });
-        !source && !employer
-    })
-}
-
 /// True for a question that asks how things are, though it uses the words of an agreement. The
 /// user's facts answer it: whether an old employer binds the user, and whether tools may help
 /// review the application.
@@ -1128,11 +1120,7 @@ impl Answers {
         }
         let decision = question.decision(self.standing);
         let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
-        if decision.is_some()
-            || unshared && question.kind != Kind::File
-            || question.asks_about_residence()
-                && matches!(question.kind, Kind::YesNo | Kind::Choice { .. } | Kind::Choices { .. })
-        {
+        if decision.is_some() || unshared && question.kind != Kind::File || question.needs_the_whole_question() {
             // A rule that holds the whole question is the user's own decision on it.
             let title = normalized(own_words(&question.title));
             let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
@@ -1406,10 +1394,22 @@ impl Answers {
 
     /// The answer every matching rule agrees on, if any rule matches.
     fn rule_answer(&self, title: &str) -> Result<Option<&str>, Unanswered> {
+        let mut matching = self.rule_answers(title).into_iter();
+        let Some(first) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.all(|answer| answer == first) {
+            Ok(Some(first))
+        } else {
+            Err(Unanswered::RulesDisagree)
+        }
+    }
+
+    /// The answer of each rule that covers `title`.
+    pub(crate) fn rule_answers(&self, title: &str) -> Vec<&str> {
         let title = normalized(title);
         let holds = |phrases: &[String]| phrases.iter().any(|phrase| title.contains(&normalized(phrase)));
-        let mut matching = self
-            .rules
+        self.rules
             .iter()
             // Board-specific rules must never match by substring on another site.
             .filter(|rule| {
@@ -1419,15 +1419,8 @@ impl Answers {
                 })
             })
             .filter(|rule| holds(&rule.any) && !holds(&rule.not))
-            .map(|rule| rule.answer.as_str());
-        let Some(first) = matching.next() else {
-            return Ok(None);
-        };
-        if matching.all(|answer| answer == first) {
-            Ok(Some(first))
-        } else {
-            Err(Unanswered::RulesDisagree)
-        }
+            .map(|rule| rule.answer.as_str())
+            .collect()
     }
 }
 
@@ -2147,32 +2140,19 @@ mod tests {
     }
 
     #[test]
-    fn a_note_beside_a_sponsorship_question_is_no_deadline() {
-        let prompt =
-            "Will you now or in the future require employment visa sponsorship (e.g., H-1B, H-4, TN, OPT, CPT etc.)?";
+    fn a_question_with_a_condition_goes_past_a_rule_about_a_few_of_its_words() {
+        let prompt = "Will you now or in the future require employment visa sponsorship (e.g., H-1B, OPT, CPT etc.)?";
         let mut a = answers();
         a.rules[1].any = vec!["require employment visa sponsorship".into()];
+        assert_eq!(a.answer(&asked(prompt, Kind::YesNo)), Ok(Answer::YesNo(true)));
+        // Whether the condition matters takes reading, so a model gets each of these with the rule.
         for note in [
-            "**If you are currently on OPT, CPT, H-4 Visa you do NOT qualify as a U.S Person status as defined by ITAR**",
-            "As defined by federal law.",
-            "Visa sponsorship provided by the employer.",
-        ] {
-            let q = asked(
-                &format!("{prompt}\n\n{note}"),
-                Kind::Choice {
-                    options: options(&["Yes", "No"]),
-                },
-            );
-            assert_eq!(a.answer(&q), Ok(Answer::Choice("Yes".into())), "{note}");
-        }
-        for note in [
+            "**If you are on OPT you do NOT qualify as a U.S. Person as defined by ITAR**",
             "Will your visa be valid by your start date?",
-            "As defined by ITAR, will you qualify by graduation?",
-            "I certify that I am a U.S. person.",
             "Will your visa expire before June?",
         ] {
             let q = asked(&format!("{prompt} {note}"), Kind::YesNo);
-            assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser), "{note}");
+            assert_eq!(a.answer(&q), Err(Unanswered::NoRule), "{note}");
         }
         let q = asked(
             prompt,
@@ -2180,6 +2160,9 @@ mod tests {
                 options: options(&["Yes, by graduation", "No"]),
             },
         );
+        assert_eq!(a.answer(&q), Err(Unanswered::NoRule));
+        // A certification beside it is still the user's.
+        let q = asked(&format!("{prompt} I certify that I am a U.S. person."), Kind::YesNo);
         assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
     }
 
@@ -2242,7 +2225,7 @@ mod tests {
             not: vec![],
             answer: "yes".into(),
         });
-        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+        assert_eq!(a.answer(&q), Err(Unanswered::NoRule));
         a.rules.last_mut().unwrap().any = vec![title.into()];
         assert_eq!(a.answer(&q), Ok(Answer::YesNo(true)));
         a.rules.push(Rule {
@@ -2558,7 +2541,7 @@ mod tests {
             (title, ["Before 2026", "After 2026"]),
             ("Did you graduate after 2024?", ["Yes", "No"]),
         ] {
-            assert_eq!(a.answer(&ask(title, &options)), Err(Unanswered::NeedsUser), "{title}");
+            assert_eq!(a.answer(&ask(title, &options)), Err(Unanswered::NoRule), "{title}");
         }
     }
 
@@ -2790,7 +2773,7 @@ mod tests {
         // The `not` phrase keeps the sponsorship rule away from this one.
         assert_eq!(
             ask("Can you work in the US without sponsorship?", Kind::YesNo),
-            Err(Unanswered::NeedsUser)
+            Err(Unanswered::NoRule)
         );
     }
 

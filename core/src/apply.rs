@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::amazon;
-use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, refuses_transcript};
+use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, own_words, refuses_transcript};
+use crate::application_answers::sensitive;
 use crate::ashby;
 use crate::eightfold;
 use crate::generic;
@@ -17,6 +18,7 @@ use crate::jobs::Application;
 use crate::lever;
 use crate::model;
 use crate::page::{Locator, Page, PageError};
+use crate::plan::{Refused, Saved};
 use crate::workday;
 
 /// How long a page gets to show an answer after it was entered.
@@ -955,7 +957,7 @@ where
             if field.held && (draft.restoring || !draft.edits.is_empty()) {
                 planned[i] = Err(Unanswered::Held);
             } else if planned[i].is_err()
-                && !matches!(planned[i], Err(Unanswered::NeedsUser))
+                && !matches!(planned[i], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
                 && field.question.decision(answers.standing).is_none()
                 && let Some((answer, source)) = draft.previous(field)
             {
@@ -1083,6 +1085,16 @@ where
     // Normal fills and corrections use the same disclosures, including on employer forms.
     let mut facts = facts_for_a_model(answers);
     facts.extend(answers.disclosures.iter().cloned());
+    let saved = Saved::new(answers, &facts, &form.description);
+    // Where two rules disagree, the model may say which one the wording fits.
+    let rivals: Vec<Vec<&str>> = fields
+        .iter()
+        .zip(&planned)
+        .map(|(field, plan)| match plan {
+            Err(Unanswered::RulesDisagree) => answers.rule_answers(own_words(&field.question.title)),
+            _ => Vec::new(),
+        })
+        .collect();
     // First ask about every unresolved field. One fresh look at the page and one recovery
     // attempt are enough. Never repeat successful entries or advance the page in this loop.
     for recovery in [false, true] {
@@ -1097,6 +1109,7 @@ where
                     field,
                     &results[i],
                     &planned[i],
+                    &rivals[i],
                     snapshot.control(field),
                     recovery.then_some(previous[i].as_str()),
                 )?;
@@ -1112,17 +1125,14 @@ where
             break;
         }
         let questions: Vec<_> = pending.iter().map(|(_, q)| q).collect();
-        let mut request = model::form_request(
-            &answers.background,
-            &facts,
+        let request = model::form_request(
+            &saved,
             &answers.voice,
             &form.job,
-            &form.description,
+            &shown_so_far(fields, &results, &snapshot),
             &questions,
-        );
-        request.push_str(&model::required_line(
             &pending.iter().map(|(i, _)| fields[*i].required).collect::<Vec<_>>(),
-        ));
+        );
         let replies = match ask(model::form_instructions(answers.standing), request, pending.len()).await {
             Ok(replies) if replies.len() != pending.len() => {
                 model_problem = Some("The model returned the wrong number of answers.".into());
@@ -1170,20 +1180,44 @@ where
                     field.question.title
                 )));
             }
-            let Some(stated) = reply.answer else {
+            let Some(stated) = reply.answer.clone() else {
                 previous[i] = format!("no answer. {}", reply.basis);
-                if recovery && !matches!(results[i], FieldResult::Failed(_)) {
-                    let reason = if reply.basis.trim().is_empty() {
-                        "the model gave no answer".into()
-                    } else {
-                        limited(&reply.basis)
-                    };
+                // Asking again cannot settle what nothing saved settles.
+                if (recovery || reply.missing.is_some()) && !matches!(results[i], FieldResult::Failed(_)) {
+                    let reason = [&reply.basis, reply.missing.as_ref().unwrap_or(&reply.basis)]
+                        .into_iter()
+                        .find(|reason| !reason.trim().is_empty())
+                        .map_or_else(|| "the model gave no answer".into(), |reason| limited(reason));
                     results[i] = FieldResult::Left(Unanswered::Unresolved(reason));
                 }
                 continue;
             };
             previous[i] = stated.clone();
             let written = is_written(&field.question, reply.written);
+            let picked = !rivals[i].is_empty();
+            let checked = match rivals[i].iter().any(|rival| contains_ignoring_case(&stated, rival)) {
+                false if picked => Err(Refused::NotCovered("two of your saved answers disagree on this".into())),
+                fits => saved.check(&question, &reply, written, fits || has_a_saved_value(&planned[i])),
+            };
+            match checked {
+                Ok(()) => {}
+                Err(Refused::NeedsUser) => {
+                    results[i] = FieldResult::Left(Unanswered::NeedsUser);
+                    continue;
+                }
+                Err(Refused::NotCovered(open)) => {
+                    results[i] = FieldResult::Left(Unanswered::Unresolved(limited(&open)));
+                    continue;
+                }
+                Err(Refused::NoSupport(why)) => {
+                    previous[i].push_str(&format!(" rejected: {why}"));
+                    if recovery {
+                        let why = "the model gave an answer that nothing you saved supports".into();
+                        results[i] = FieldResult::Left(Unanswered::Unresolved(why));
+                    }
+                    continue;
+                }
+            }
             let proposed = match model_value(&question.kind, &stated, written, planned[i].as_ref().ok()) {
                 Ok(value) => value,
                 Err(why) => {
@@ -1244,11 +1278,16 @@ fn model_question(
     field: &Field,
     result: &FieldResult,
     plan: &Result<Answer, Unanswered>,
+    rivals: &[&str],
     control: Option<&generic::ScannedField>,
     retry: Option<&str>,
 ) -> Option<Question> {
     if !can_try(field, result)
         || matches!(plan, Err(Unanswered::NeedsUser))
+        || matches!(
+            result,
+            FieldResult::Left(Unanswered::NeedsUser | Unanswered::Unresolved(_))
+        )
         || field.question.decision(Default::default()).is_some()
     {
         return None;
@@ -1294,6 +1333,16 @@ fn model_question(
         };
         question.title.push_str(&format!(" [field: {label}]"));
     }
+    if matches!(plan, Err(Unanswered::RulesDisagree)) {
+        // A text field can take the one its words ask for. A choice between yes and no is the user's.
+        if !matches!(question.kind, Kind::Text | Kind::LongText) {
+            return None;
+        }
+        question.title.push_str(&format!(
+            " [the applicant saved these answers, and the wording decides which fits: {}]",
+            limited(&rivals.join(" | "))
+        ));
+    }
     if let Err(Unanswered::NoSuchOption(value)) = plan {
         question.title.push_str(&format!(
             " [match this saved value to an equivalent option only: {}]",
@@ -1314,6 +1363,50 @@ fn model_question(
         question.title.push_str(&format!(" [retry: {}]", limited(previous)));
     }
     Some(question)
+}
+
+/// True when the plan holds a value the user saved, which the model may only put into the form's
+/// own words.
+fn has_a_saved_value(plan: &Result<Answer, Unanswered>) -> bool {
+    matches!(
+        plan,
+        Ok(_) | Err(Unanswered::NoSuchOption(_) | Unanswered::NotYesOrNo(_) | Unanswered::NotADate(_))
+    )
+}
+
+fn contains_ignoring_case(text: &str, part: &str) -> bool {
+    text.to_lowercase().contains(&part.trim().to_lowercase())
+}
+
+/// What the form shows now, for a model to keep its answers in line with. A value that is personal
+/// and settles nothing else is only said to be there. A consent is left out.
+fn shown_so_far(fields: &[Field], results: &[FieldResult], snapshot: &generic::Snapshot) -> Vec<(String, String)> {
+    const PRIVATE: [&str; 14] = [
+        "name", "email", "phone", "address", "street", "postal", "zip", "birth", "gender", "race", "ethnic", "latino",
+        "veteran", "disab",
+    ];
+    fields
+        .iter()
+        .zip(results)
+        .filter(|(field, _)| field.question.decision(Default::default()).is_none())
+        .filter_map(|(field, result)| {
+            let value = match result {
+                FieldResult::Filled { shown, .. } => shown.clone(),
+                FieldResult::Left(Unanswered::Held) => snapshot.control(field)?.value.clone(),
+                _ => return None,
+            };
+            let title = own_words(&field.question.title);
+            let words = title.to_lowercase();
+            let private = matches!(field.question.kind, Kind::File | Kind::Email | Kind::Phone)
+                || PRIVATE.iter().any(|word| words.contains(word))
+                || sensitive(&field.path, title);
+            let value = match private || value.trim().is_empty() {
+                true => "filled".to_owned(),
+                false => limited(&value).replace('\n', " "),
+            };
+            Some((limited(title).replace('\n', " "), value))
+        })
+        .collect()
 }
 
 fn limited(text: &str) -> String {
@@ -1478,7 +1571,7 @@ fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], es
             let for_a_model = fields[index].question.role.is_none_or(Role::takes_a_model_answer);
             let open = fields[index].question.decision(Default::default()).is_none()
                 && planned[index].is_err()
-                && !matches!(planned[index], Err(Unanswered::NeedsUser))
+                && !matches!(planned[index], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
                 && !fields[index].held
                 && for_a_model;
             open && supported && is_written(&fields[index].question, false) == essays
@@ -1506,27 +1599,37 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     let mut model_problem = None;
     let facts = facts_for_a_model(answers);
     if !facts.is_empty() && !factual.is_empty() {
+        let saved = Saved::new(answers, &facts, &description);
         let questions: Vec<&Question> = factual.iter().map(|&index| &fields[index].question).collect();
-        match model::answer(
-            &facts,
-            answers.standing,
+        let request = model::form_request(
+            &saved,
+            &answers.voice,
             &job,
-            &description,
+            &[],
             &questions,
             &factual.iter().map(|&index| fields[index].required).collect::<Vec<_>>(),
-        )
-        .await
-        {
+        );
+        let instructions = format!(
+            "{} Leave written questions unanswered during rehearsal.",
+            model::form_instructions(answers.standing)
+        );
+        match model::ask(instructions, request, questions.len()).await {
             Err(problem) => model_problem = Some(problem),
             Ok(said) => {
                 for (&index, said) in factual.iter().zip(said) {
-                    let Some(stated) = said.answer else { continue };
-                    results[index] = Some(
-                        match model_value(&fields[index].question.kind, &stated, said.written, None) {
-                            Ok(_) => would(stated, Source::Model { basis: said.basis }),
+                    let Some(stated) = &said.answer else { continue };
+                    let question = &fields[index].question;
+                    let known = has_a_saved_value(&planned[index]);
+                    results[index] = Some(match saved.check(question, &said, false, known) {
+                        Err(Refused::NeedsUser) => FieldResult::Left(Unanswered::NeedsUser),
+                        Err(Refused::NotCovered(why) | Refused::NoSupport(why)) => {
+                            FieldResult::Left(Unanswered::Unresolved(why))
+                        }
+                        Ok(()) => match model_value(&question.kind, stated, said.written, None) {
+                            Ok(_) => would(stated.clone(), Source::Model { basis: said.basis }),
                             Err(why) => FieldResult::Failed(why),
                         },
-                    );
+                    });
                 }
             }
         }

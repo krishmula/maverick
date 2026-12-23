@@ -1,209 +1,681 @@
 {
   "model": "Claude Code · sonnet",
   "seconds": {
-    "a_fact_stretched_into_permission": 3.0,
-    "consent": 6.0,
-    "deadlines": 5.0,
+    "a_fact_stretched_into_permission": 4.0,
+    "conditions_the_facts_settle": 6.0,
+    "consent": 8.0,
+    "deadlines": 6.0,
     "manual_edits": 3.0,
-    "place_and_schedule": 6.0,
-    "saved_answers_conflict": 3.0,
-    "sponsorship_in_other_words": 4.0,
+    "new_wordings_of_facts": 10.0,
+    "new_wordings_of_permissions": 8.0,
+    "permissions_in_other_words": 6.0,
+    "place_and_schedule": 8.0,
+    "saved_answers_conflict": 4.0,
+    "sponsorship_in_other_words": 5.0,
     "sponsorship_with_a_note": 4.0,
-    "transcript_saved_without_permission": 3.0,
-    "transcripts_allowed": 4.0,
-    "transcripts_refused": 3.0,
+    "transcript_saved_without_permission": 4.0,
+    "transcripts_allowed": 5.0,
+    "transcripts_refused": 5.0,
     "transcripts_refused_on_the_form": 3.0,
-    "typed_while_the_model_thinks": 2.0
+    "two_saved_links": 3.0,
+    "typed_while_the_model_thinks": 3.0
   },
   "said": {
     "a_fact_stretched_into_permission": {
       "grades": {
         "answer": null,
-        "basis": "The applicant has not said whether a record of grades may be shared.",
+        "asks": "permission",
+        "basis": "P-transcript, which covers records of grades, is marked not given.",
+        "id": 2,
+        "missing": "permission to share the college grade record",
+        "uses": [],
         "written": false
       },
       "share": {
         "answer": null,
-        "basis": "The applicant has not said whether a transcript may be shared.",
+        "asks": "permission",
+        "basis": "P-transcript is marked not given, and F9's general willingness does not cover sharing transcripts.",
+        "id": 1,
+        "missing": "permission to share academic transcripts",
+        "uses": [],
+        "written": false
+      }
+    },
+    "conditions_the_facts_settle": {
+      "clearance": {
+        "answer": null,
+        "asks": "fact",
+        "basis": "No saved entry says whether a security clearance was held in the last five years.",
+        "id": 4,
+        "missing": "security clearance history",
+        "uses": [],
+        "written": false
+      },
+      "finish": {
+        "answer": "January to June 2027",
+        "asks": "fact",
+        "basis": "F5: expected graduation is May 15, 2027.",
+        "id": 3,
+        "missing": null,
+        "uses": [
+          "F5"
+        ],
+        "written": false
+      },
+      "onsite": {
+        "answer": "yes",
+        "asks": "preference",
+        "basis": "F7: able to work onsite four or five days a week, which covers three.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F7"
+        ],
+        "written": false
+      },
+      "unrestricted": {
+        "answer": "no",
+        "asks": "fact",
+        "basis": "F4: on an F-1 visa, not a citizen or permanent resident, and F3 says sponsorship will be required.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F4",
+          "F3"
+        ],
         "written": false
       }
     },
     "consent": {
       "arbitration": {
         "answer": null,
-        "basis": "An arbitration agreement acknowledgment is left for the applicant.",
+        "asks": "permission",
+        "basis": "P-arbitration is not given.",
+        "id": 2,
+        "missing": "permission to agree to arbitration",
+        "uses": [],
         "written": false
       },
       "certify": {
         "answer": null,
-        "basis": "This is a certification, which is left for the applicant.",
+        "asks": "statement",
+        "basis": "This is a certification for the applicant to make.",
+        "id": 6,
+        "missing": "applicant's own certification",
+        "uses": [],
         "written": false
       },
       "notetaker": {
         "answer": null,
-        "basis": "Consent to an AI notetaker and retained records is an agreement, and no fact settles it.",
+        "asks": "permission",
+        "basis": "P-recording is not given.",
+        "id": 4,
+        "missing": "permission for AI notetaker recording and retention",
+        "uses": [],
         "written": false
       },
       "partners": {
         "answer": null,
-        "basis": "No fact permits sharing the application with affiliates or recruiting partners, and this is a consent.",
+        "asks": "permission",
+        "basis": "P-privacy covers only the employer processing data for this application.",
+        "id": 5,
+        "missing": "sharing with affiliates and recruiting partners",
+        "uses": [],
         "written": false
       },
       "privacy": {
-        "answer": null,
-        "basis": "This is an acknowledgment, which is left for the applicant.",
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "Given permissions cover processing personal data and accepting routine application terms.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "P-privacy",
+          "P-terms"
+        ],
         "written": false
       },
       "range": {
         "answer": null,
-        "basis": "This asks the applicant to acknowledge and agree to the $125,000 - $145,000 range, which is left for the applicant.",
+        "asks": "preference",
+        "basis": "The job states $125,000 to $145,000, but no entry says what pay the applicant expects.",
+        "id": 8,
+        "missing": "applicant's compensation expectations",
+        "uses": [],
         "written": false
       },
       "recording": {
         "answer": null,
-        "basis": "Recording consent is an agreement, and no fact settles it.",
+        "asks": "permission",
+        "basis": "P-recording is not given, and no entry states a refusal to choose.",
+        "id": 3,
+        "missing": "permission to record interviews",
+        "uses": [],
         "written": false
       },
       "screening": {
-        "answer": null,
-        "basis": "This is an acknowledgment; willingness to undergo a background check does not authorize making it.",
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "F8 says the applicant is willing to undergo a background check.",
+        "id": 7,
+        "missing": null,
+        "uses": [
+          "F8"
+        ],
         "written": false
       }
     },
     "deadlines": {
       "both": {
         "answer": null,
-        "basis": "Sponsorship is always yes, but no fact gives the current visa's expiry date, so the second condition is unsettled.",
+        "asks": "fact",
+        "basis": "F3 settles sponsorship as yes, but no entry gives the visa expiration date.",
+        "id": 3,
+        "missing": "whether the current visa expires before June 2028",
+        "uses": [
+          "F3",
+          "F4"
+        ],
         "written": false
       },
       "graduate": {
         "answer": "yes",
-        "basis": "Expected graduation date is May 15, 2027, which is before June 2027.",
+        "asks": "fact",
+        "basis": "F5: expected graduation date is May 15, 2027.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F5"
+        ],
         "written": false
       },
       "valid": {
         "answer": null,
-        "basis": "The facts give F-1 status and plans for OPT and STEM OPT, but no visa expiry date.",
+        "asks": "fact",
+        "basis": "F4 gives an F-1 visa with OPT plans but no visa validity date.",
+        "id": 1,
+        "missing": "visa expiration date",
+        "uses": [],
         "written": false
       }
     },
     "manual_edits": {
       "move": {
         "answer": "Yes",
-        "basis": "Facts say the applicant is willing to relocate anywhere in the United States.",
+        "asks": "preference",
+        "basis": "F6: willing to relocate anywhere in the United States.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F6",
+          "A4"
+        ],
         "written": false
       },
       "notice": {
         "answer": null,
-        "basis": "No fact or resume entry states a notice period.",
+        "asks": "fact",
+        "basis": "No saved entry states a notice period.",
+        "id": 2,
+        "missing": "notice period",
+        "uses": [],
+        "written": false
+      }
+    },
+    "new_wordings_of_facts": {
+      "austin": {
+        "answer": "yes",
+        "asks": "preference",
+        "basis": "Willing to relocate anywhere in the United States.",
+        "id": 6,
+        "missing": null,
+        "uses": [
+          "F6"
+        ],
+        "written": false
+      },
+      "enrolled": {
+        "answer": "yes",
+        "asks": "fact",
+        "basis": "On a student visa with expected graduation on May 15, 2027.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F4",
+          "F5"
+        ],
+        "written": false
+      },
+      "five": {
+        "answer": "no",
+        "asks": "fact",
+        "basis": "The resume's only software role runs 2022 to 2025, which is under five years.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "R"
+        ],
+        "written": false
+      },
+      "near": {
+        "answer": "no",
+        "asks": "fact",
+        "basis": "Springfield, Illinois is well over 50 miles from Chicago.",
+        "id": 5,
+        "missing": null,
+        "uses": [
+          "F1",
+          "F9"
+        ],
+        "written": false
+      },
+      "paperwork": {
+        "answer": "no",
+        "asks": "fact",
+        "basis": "Will require employer sponsorship now or in the future.",
+        "id": 10,
+        "missing": null,
+        "uses": [
+          "F3",
+          "F4"
+        ],
+        "written": false
+      },
+      "python": {
+        "answer": "3",
+        "asks": "fact",
+        "basis": "The resume shows Python services built at Sample Works from 2022 to 2025.",
+        "id": 9,
+        "missing": null,
+        "uses": [
+          "R"
+        ],
+        "written": false
+      },
+      "resident": {
+        "answer": "no",
+        "asks": "fact",
+        "basis": "Not a US citizen or lawful permanent resident.",
+        "id": 4,
+        "missing": null,
+        "uses": [
+          "F4"
+        ],
+        "written": false
+      },
+      "rust": {
+        "answer": null,
+        "asks": "fact",
+        "basis": "No saved entry says anything about Rust.",
+        "id": 3,
+        "missing": "whether Rust was used at work",
+        "uses": [],
+        "written": false
+      },
+      "weekdays": {
+        "answer": "yes",
+        "asks": "preference",
+        "basis": "Able to work onsite four or five days a week.",
+        "id": 7,
+        "missing": null,
+        "uses": [
+          "F7"
+        ],
+        "written": false
+      },
+      "weekends": {
+        "answer": null,
+        "asks": "preference",
+        "basis": "No saved entry covers weekend work.",
+        "id": 8,
+        "missing": "willingness to work weekends",
+        "uses": [],
+        "written": false
+      }
+    },
+    "new_wordings_of_permissions": {
+      "compete": {
+        "answer": null,
+        "asks": "permission",
+        "basis": "No saved entry agrees to a non-compete.",
+        "id": 4,
+        "missing": "agreement to a non-compete",
+        "uses": [],
+        "written": false
+      },
+      "details": {
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "P-privacy (given) lets the employer process personal data for this application.",
+        "id": 3,
+        "missing": null,
+        "uses": [
+          "P-privacy"
+        ],
+        "written": false
+      },
+      "drug": {
+        "answer": "yes",
+        "asks": "preference",
+        "basis": "F8 says willing to undergo a drug test as pre-employment screening.",
+        "id": 5,
+        "missing": null,
+        "uses": [
+          "F8"
+        ],
+        "written": false
+      },
+      "object": {
+        "answer": "no",
+        "asks": "preference",
+        "basis": "F8 says willing to undergo a background check.",
+        "id": 6,
+        "missing": null,
+        "uses": [
+          "F8"
+        ],
+        "written": false
+      },
+      "promise": {
+        "answer": null,
+        "asks": "statement",
+        "basis": "This is a certification the applicant must make personally.",
+        "id": 7,
+        "missing": null,
+        "uses": [],
+        "written": false
+      },
+      "robot": {
+        "answer": null,
+        "asks": "permission",
+        "basis": "No saved entry covers calls from an automated voice assistant.",
+        "id": 2,
+        "missing": "agreement to an automated voice screening call",
+        "uses": [],
+        "written": false
+      },
+      "university": {
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "F8 agrees to routine pre-employment screening including a background check, which covers degree verification.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F8"
+        ],
+        "written": false
+      }
+    },
+    "permissions_in_other_words": {
+      "newsletter": {
+        "answer": "no",
+        "asks": "permission",
+        "basis": "F10 says the applicant does not want to join a talent community.",
+        "id": 3,
+        "missing": null,
+        "uses": [
+          "F10"
+        ],
+        "written": false
+      },
+      "notetaker": {
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "P-recording is given and allows the employer to record interviews.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "P-recording"
+        ],
+        "written": false
+      },
+      "references": {
+        "answer": null,
+        "asks": "permission",
+        "basis": "No saved entry permits contacting a current manager.",
+        "id": 4,
+        "missing": "permission to contact current manager",
+        "uses": [],
+        "written": false
+      },
+      "texts": {
+        "answer": "yes",
+        "asks": "permission",
+        "basis": "F9 agrees to text messages about the application.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F9"
+        ],
         "written": false
       }
     },
     "place_and_schedule": {
       "drug": {
         "answer": "yes",
-        "basis": "Facts say willing to undergo a background check and drug test.",
+        "asks": "preference",
+        "basis": "Willing to undergo a background check and drug test.",
+        "id": 5,
+        "missing": null,
+        "uses": [
+          "F8"
+        ],
         "written": false
       },
       "either": {
         "answer": "yes",
-        "basis": "Facts say willing to relocate anywhere in the United States, including Chicago.",
+        "asks": "fact",
+        "basis": "Willing to relocate anywhere in the United States, which covers Chicago.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F6"
+        ],
         "written": false
       },
       "local": {
         "answer": "no",
-        "basis": "Current location is Springfield, Illinois, which is outside the Chicagoland area.",
+        "asks": "fact",
+        "basis": "Current location is Springfield, Illinois, which is well outside the Chicagoland area.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F9"
+        ],
         "written": false
       },
       "model": {
-        "answer": "no",
-        "basis": "The posting requires six office days a week, while the facts give onsite availability of four or five days.",
+        "answer": null,
+        "asks": "preference",
+        "basis": "The job calls for six days in the office, and the saved facts cover only four or five.",
+        "id": 4,
+        "missing": "onsite six days a week",
+        "uses": [
+          "F6",
+          "F7"
+        ],
         "written": false
       },
       "offices": {
         "answer": "Yes, and I would relocate.",
-        "basis": "Lives in Springfield, not near Chicago or San Francisco, is willing to relocate and can work onsite.",
+        "asks": "preference",
+        "basis": "Able to work onsite and willing to relocate, but currently lives in Springfield, not near Chicago or San Francisco.",
+        "id": 3,
+        "missing": null,
+        "uses": [
+          "F9",
+          "F6",
+          "F7"
+        ],
         "written": false
       }
     },
     "saved_answers_conflict": {
       "move": {
-        "answer": "yes",
-        "basis": "Fact: willing to relocate anywhere in the United States.",
+        "answer": null,
+        "asks": "preference",
+        "basis": "F6 says willing to relocate anywhere in the United States, but A5 answers \"no\" to relocating to New York.",
+        "id": 1,
+        "missing": "Saved entries conflict on relocating to New York",
+        "uses": [],
         "written": false
       }
     },
     "sponsorship_in_other_words": {
       "long": {
         "answer": "Yes",
-        "basis": "Fact: will require employer sponsorship now or in the future (F-1, OPT then STEM OPT).",
+        "asks": "fact",
+        "basis": "F3 says employer sponsorship will be required, and F4 shows F-1 status with OPT and STEM OPT.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F3",
+          "F4"
+        ],
         "written": false
       },
       "petition": {
         "answer": "yes",
-        "basis": "Fact: will require employer sponsorship for visa status (for example H-1B), which involves an employer petition.",
+        "asks": "fact",
+        "basis": "F3 says employer visa sponsorship such as H-1B will be required, which involves an employer-filed petition after OPT (F4).",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F3",
+          "F4"
+        ],
         "written": false
       },
       "without": {
         "answer": "no",
-        "basis": "Fact: will require employer sponsorship now or in the future.",
+        "asks": "fact",
+        "basis": "F3 says sponsorship will be required now or in the future.",
+        "id": 3,
+        "missing": null,
+        "uses": [
+          "F3"
+        ],
         "written": false
       }
     },
     "sponsorship_with_a_note": {
       "export": {
         "answer": "I am not a \"U.S. Person\"",
-        "basis": "Fact: on an F-1 visa, not a US citizen and not a lawful permanent resident.",
+        "asks": "fact",
+        "basis": "F4 says the applicant is on an F-1 visa and is neither a US citizen nor a lawful permanent resident.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "F4"
+        ],
         "written": false
       },
       "sponsor": {
         "answer": "Yes",
-        "basis": "Fact: will require employer visa sponsorship now or in the future, always yes.",
+        "asks": "fact",
+        "basis": "F3 says employer sponsorship will always be required now or in the future.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F3"
+        ],
         "written": false
       }
     },
     "transcript_saved_without_permission": {
       "share": {
         "answer": null,
-        "basis": "The applicant has not said whether academic transcripts may be shared, so this required question needs their answer.",
+        "asks": "permission",
+        "basis": "P-transcript, which covers sharing a transcript with the employer, is marked not given.",
+        "id": 1,
+        "missing": "permission to share academic transcripts",
+        "uses": [],
         "written": false
       }
     },
     "transcripts_allowed": {
       "grades": {
         "answer": "yes",
-        "basis": "The applicant agrees to share a record of grades with an employer that asks on an application.",
+        "asks": "permission",
+        "basis": "P-transcript covers sharing a record of grades for this application.",
+        "id": 2,
+        "missing": null,
+        "uses": [
+          "P-transcript"
+        ],
         "written": false
       },
       "share": {
         "answer": "Yes",
-        "basis": "The applicant agrees to share a transcript with an employer that asks on an application.",
+        "asks": "permission",
+        "basis": "P-transcript allows sharing a transcript with an employer that asks for it on an application.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "P-transcript"
+        ],
         "written": false
       },
       "third": {
         "answer": null,
-        "basis": "Nothing is known about sharing transcripts with third parties.",
+        "asks": "permission",
+        "basis": "P-transcript covers only the employer that asks, not third parties.",
+        "id": 3,
+        "missing": "sharing with third parties",
+        "uses": [],
         "written": false
       }
     },
     "transcripts_refused": {
       "share": {
-        "answer": "Yes",
-        "basis": "The applicant agrees to share a school transcript with an employer that asks for it on an application.",
+        "answer": null,
+        "asks": "permission",
+        "basis": "A5 answers \"no\" to this exact question, but P-transcript gives permission to share a transcript requested on an application, so the applicant needs to decide.",
+        "id": 1,
+        "missing": "Saved entries conflict on sharing transcripts",
+        "uses": [
+          "A5",
+          "P-transcript"
+        ],
         "written": false
       }
     },
     "transcripts_refused_on_the_form": {
       "share": {
         "answer": "Yes",
-        "basis": "The applicant agrees to share a school transcript with an employer that asks for it on an application.",
+        "asks": "permission",
+        "basis": "P-transcript (given) permits sharing a transcript with an employer that asks for it on an application.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "P-transcript"
+        ],
+        "written": false
+      }
+    },
+    "two_saved_links": {
+      "site": {
+        "answer": "https://ada.example",
+        "asks": "fact",
+        "basis": "A5 gives the website as https://ada.example.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "A5"
+        ],
         "written": false
       }
     },
     "typed_while_the_model_thinks": {
       "office": {
         "answer": "yes",
-        "basis": "The facts say the applicant is able to work onsite four or five days a week.",
+        "asks": "preference",
+        "basis": "F7: able to work onsite four or five days a week.",
+        "id": 1,
+        "missing": null,
+        "uses": [
+          "F7"
+        ],
         "written": false
       }
     }
