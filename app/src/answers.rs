@@ -80,7 +80,7 @@ struct Permission {
     of: fn(&mut Standing) -> &mut bool,
 }
 
-const PERMISSIONS: [Permission; 7] = [
+const PERMISSIONS: [Permission; 8] = [
     Permission {
         id: "answers-terms",
         title: "Terms and conditions",
@@ -116,6 +116,12 @@ const PERMISSIONS: [Permission; 7] = [
         title: "Contact about other jobs",
         says: "The employer may write to you about its other openings.",
         of: |standing| &mut standing.future_contact,
+    },
+    Permission {
+        id: "answers-share-transcript",
+        title: "School transcript",
+        says: "Maverick uploads your transcript and agrees to share it when an employer asks.",
+        of: |standing| &mut standing.share_transcript,
     },
     Permission {
         id: "answers-oracle-signature",
@@ -777,7 +783,7 @@ impl AnswersEditor {
         )
         .child(
             editing::labelled(
-                "transcript, for forms that ask for one",
+                "transcript, sent only when your permissions allow it",
                 false,
                 palette,
                 row()
@@ -1538,6 +1544,7 @@ mod tests {
             window.click("answers-privacy", cx);
             window.click("answers-arbitration", cx);
             window.click("answers-future-contact", cx);
+            window.click("answers-share-transcript", cx);
             window.click("answers-oracle-signature", cx);
 
             // Job search
@@ -1666,6 +1673,7 @@ mod tests {
                 privacy: true,
                 arbitration: true,
                 future_contact: true,
+                share_transcript: true,
                 oracle_signature: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),

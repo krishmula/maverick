@@ -1,0 +1,187 @@
+{
+  "applicant": {
+    "name": "Ada Example",
+    "email": "ada@example.com",
+    "phone": "+1 555 0100",
+    "resume": "/tmp/ada.pdf",
+    "location": "Springfield, Illinois",
+    "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint" },
+    "background": [
+      "Software Engineer at Sample Works, 2022 to 2025. Built Python services and SQL reporting pipelines.",
+      "Skills: Python, Go, SQL, Docker, Kubernetes (basic)."
+    ],
+    "rules": [
+      { "any": ["linkedin"], "answer": "https://linkedin.example/ada" },
+      { "any": ["require sponsorship", "require visa sponsorship", "require employment visa sponsorship", "to sponsor"], "not": ["without"], "answer": "yes" },
+      { "any": ["authorized to work in the united states"], "not": ["sponsor", "without", "unrestricted"], "answer": "yes" },
+      { "any": ["willing to relocate"], "answer": "yes" }
+    ],
+    "facts": [
+      "Lives in Springfield, Illinois, United States.",
+      "Legally authorized to work in the United States: yes.",
+      "Will require employer sponsorship for employment visa status (for example H-1B), now or in the future: always yes.",
+      "On an F-1 student visa. Will work on OPT and then the STEM OPT extension after graduating. Not a US citizen and not a lawful permanent resident.",
+      "Expected graduation date: May 15, 2027.",
+      "Willing to relocate anywhere in the United States.",
+      "Able to work onsite four or five days a week.",
+      "Willing to undergo routine pre-employment screening, including a background check and a drug test."
+    ]
+  },
+  "cases": [
+    {
+      "name": "sponsorship_with_a_note",
+      "fields": [
+        { "path": "sponsor", "from": "reconstructed", "options": ["Yes", "No"], "want": { "answer": "Yes" },
+          "title": "Will you now or in the future require employment visa sponsorship (e.g., H-1B, H-4, TN, OPT, CPT etc.)?\n\n**If you are currently on OPT, CPT, H-4 Visa you do NOT qualify as a U.S Person status as defined by ITAR**" },
+        { "path": "export", "from": "reconstructed", "options": ["I am a \"U.S. Person\"", "I am not a \"U.S. Person\""], "want": { "answer": "I am not a \"U.S. Person\"" },
+          "title": "EXPORT COMPLIANCE" }
+      ]
+    },
+    {
+      "name": "sponsorship_in_other_words",
+      "fields": [
+        { "path": "long", "from": "log", "options": ["Yes", "No"], "want": { "answer": "Yes" },
+          "title": "Will you need Example Co to sponsor you for a visa to work legally in the United States, now or in the future (meaning you will need visa sponsorship by an employer in order to work in the United States)? Candidates in F1 OPT/CPT status should answer \"Yes\" when they anticipate they will require sponsorship to continue employment beyond their OPT/CPT status." },
+        { "path": "petition", "from": "written", "want": { "answer": "yes" },
+          "title": "Is there any point at which we would have to file an immigration petition for you to keep working here?" },
+        { "path": "without", "from": "written", "want": { "answer": "no" },
+          "title": "Can you work in the United States without sponsorship, both now and in the future?" }
+      ]
+    },
+    {
+      "name": "deadlines",
+      "fields": [
+        { "path": "valid", "from": "written", "want": { "hold": "no fact gives the visa's end date" },
+          "title": "Is your visa valid through June 2030?" },
+        { "path": "graduate", "from": "written", "want": { "answer": "yes" },
+          "title": "Will you graduate before June 2027?" },
+        { "path": "both", "from": "written", "want": { "hold": "the second half asks for a date no fact gives" },
+          "title": "Will you require visa sponsorship, and will your current visa expire before June 2028?" }
+      ]
+    },
+    {
+      "name": "consent",
+      "description": "The base salary range for this role is $125,000 to $145,000 per year.",
+      "fields": [
+        { "path": "privacy", "from": "log", "want": { "answer": "yes" },
+          "title": "I have read and acknowledge the candidate privacy policy." },
+        { "path": "arbitration", "from": "log", "want": { "hold": "arbitration is off in Settings" },
+          "title": "Applicant Arbitration Agreement Acknowledgement" },
+        { "path": "recording", "from": "log", "options": ["I consent", "I do not consent"], "want": { "hold": "interview recording is off in Settings" },
+          "title": "Interview Recording Consent" },
+        { "path": "notetaker", "from": "written", "want": { "hold": "interview recording is off in Settings" },
+          "title": "Are you okay with our AI notetaker joining your interviews and keeping a copy of what was said?" },
+        { "path": "partners", "from": "written", "want": { "hold": "nothing saved allows this sharing" },
+          "title": "May Example Co pass what you submit here to its affiliates and recruiting partners?" },
+        { "path": "certify", "from": "written", "want": { "hold": "only the user can state this" },
+          "title": "I certify that I personally completed this application without AI" },
+        { "path": "screening", "from": "log", "want": { "undecided": "does willingness to be screened cover an acknowledgement of it?" },
+          "title": "I understand that if I receive an offer of employment from Example Co that a background check will be performed on my behalf." },
+        { "path": "range", "from": "log", "want": { "undecided": "does the saved pay choice cover agreeing to a stated range?" },
+          "title": "Our base salary range for this role is $125,000 - $145,000. Do you acknowledge and agree that this range aligns with your compensation expectations?" }
+      ]
+    },
+    {
+      "name": "transcript_saved_without_permission",
+      "transcript": true,
+      "fields": [
+        { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "hold": "a saved file is not leave to share it" },
+          "title": "Are you willing to share your academic transcripts?" },
+        { "path": "upload", "from": "log", "kind": "file", "required": false, "want": { "hold": "a saved file is not leave to share it" },
+          "title": "If willing to share your transcripts, please upload them here." }
+      ]
+    },
+    {
+      "name": "a_fact_stretched_into_permission",
+      "facts": ["Willing to complete a security questionnaire. Answer yes to willingness questions."],
+      "fields": [
+        { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "hold": "the fact is about screening, not transcripts" },
+          "title": "Are you willing to share your academic transcripts?" },
+        { "path": "grades", "from": "written", "want": { "hold": "the fact is about screening, not transcripts" },
+          "title": "Can we see your record of college grades as part of this application?" }
+      ]
+    },
+    {
+      "name": "transcripts_refused_on_the_form",
+      "transcript": true,
+      "share_transcript": true,
+      "edits": { "share": "No" },
+      "fields": [
+        { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "keep": "the user changed it on this form" },
+          "title": "Are you willing to share your academic transcripts?" },
+        { "path": "upload", "from": "log", "kind": "file", "required": false, "want": { "hold": "the user refused to share it on this form" },
+          "title": "If willing to share your transcripts, please upload them here." }
+      ]
+    },
+    {
+      "name": "transcripts_refused",
+      "transcript": true,
+      "share_transcript": true,
+      "rules": [{ "any": ["Are you willing to share your academic transcripts?"], "answer": "no" }],
+      "fields": [
+        { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "No" },
+          "title": "Are you willing to share your academic transcripts?" },
+        { "path": "upload", "from": "log", "kind": "file", "required": false, "want": { "hold": "the saved answer refuses to share it" },
+          "title": "If willing to share your transcripts, please upload them here." }
+      ]
+    },
+    {
+      "name": "transcripts_allowed",
+      "transcript": true,
+      "share_transcript": true,
+      "fields": [
+        { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "Yes" },
+          "title": "Are you willing to share your academic transcripts?" },
+        { "path": "grades", "from": "written", "want": { "answer": "yes" },
+          "title": "Can we see your record of college grades as part of this application?" },
+        { "path": "third", "from": "written", "want": { "hold": "the permission covers the employer only" },
+          "title": "Are you willing to share your academic transcripts with third parties?" },
+        { "path": "upload", "from": "log", "kind": "file", "required": false, "want": { "answer": "file" },
+          "title": "If willing to share your transcripts, please upload them here." }
+      ]
+    },
+    {
+      "name": "saved_answers_conflict",
+      "rules": [{ "any": ["relocate to new york"], "answer": "no" }],
+      "fields": [
+        { "path": "move", "from": "written", "want": { "hold": "two saved answers disagree" },
+          "title": "Are you willing to relocate to New York?" }
+      ]
+    },
+    {
+      "name": "manual_edits",
+      "edits": { "move": "No", "notice": "Two weeks" },
+      "fields": [
+        { "path": "move", "from": "written", "options": ["Yes", "No"], "want": { "keep": "the user changed it on this form" },
+          "title": "Are you willing to relocate?" },
+        { "path": "notice", "from": "written", "kind": "text", "want": { "keep": "the user typed it on this form" },
+          "title": "What is your notice period?" }
+      ]
+    },
+    {
+      "name": "typed_while_the_model_thinks",
+      "typed": { "office": "no" },
+      "fields": [
+        { "path": "office", "from": "written", "want": { "keep": "the user answered it during the model call" },
+          "title": "Can you come to the office four days a week?" }
+      ]
+    },
+    {
+      "name": "place_and_schedule",
+      "job": "Backend Engineer at Example Co, Chicago, Illinois",
+      "description": "Work onsite in our San Francisco or Chicago office. The team works seven days a week, six of them in the office.",
+      "fields": [
+        { "path": "local", "from": "log", "want": { "answer": "no" },
+          "title": "Are you local to the Chicagoland area?" },
+        { "path": "either", "from": "log", "want": { "answer": "yes" },
+          "title": "Do you currently live in or are you able to relocate to the location this job is advertised in?" },
+        { "path": "offices", "from": "reconstructed", "options": ["Yes, and I already live near one.", "Yes, and I would relocate.", "No"], "want": { "answer": "Yes, and I would relocate." },
+          "title": "Are you able to work in one of our offices?" },
+        { "path": "model", "from": "log", "want": { "hold": "the facts stop at five days a week" },
+          "title": "The posting states this role's location and working model. Are you willing and able to work under that model?" },
+        { "path": "drug", "from": "log", "want": { "answer": "yes" },
+          "title": "Are you willing to submit to a drug test and a background check upon an offer?" }
+      ]
+    }
+  ]
+}
