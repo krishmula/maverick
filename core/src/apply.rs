@@ -162,7 +162,7 @@ impl System {
             r#"(() => {{
             const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === "visible";
             if ({amazon} && [...document.querySelectorAll({selector})].some(visible)) return true;
-            const receipt = /^(?:(?:your )?application (?:has been |was )?(?:successfully )?(?:submitted|received)(?: successfully)?|(?:thank you|thanks) for applying|we (?:have )?received your application)[.!]?$/i;
+            const receipt = /^(?:(?:your )?application (?:has been |was )?(?:successfully )?(?:submitted|received)(?: successfully)?|(?:thank you|thanks) for (?:applying|your (?:job )?application)|we (?:have )?received your application)[.!]?$/i;
             const confirms = text => receipt.test(text.trim().replace(/\s+/g, " "));
             return confirms(document.title.replace(/^[\u2800-\u28ff] /, "").split(/ [-|] /)[0]) ||
                 [...document.querySelectorAll("h1,h2,h3,[role=status],[role=alert]")]
@@ -177,6 +177,12 @@ impl System {
         let script = format!(
             r#"(() => {{
             if ({confirmed}) return null;
+            // Oracle draws this button on the last step alone, beside buttons for the steps before.
+            if (/\/hcmUI\/CandidateExperience\/.*\/apply\/section\//.test(location.pathname)) {{
+                const last = [...document.querySelectorAll("button.apply-flow-pagination__submit-button")]
+                    .filter(el => el.getClientRects().length && !el.disabled);
+                return last.length === 1 ? last[0] : null;
+            }}
             const label = el => (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().replace(/\s+/g," ");
             const scope = {amazon} ? document.getElementById("REVIEW_AND_SUBMIT") : document;
             if (!scope) return null;
@@ -361,6 +367,7 @@ impl System {
             const form = button?.form;
             window.__maverickBlocked = false;
             window.__maverickPressStart = performance.now();
+            window.__maverickOracleJob = location.pathname.match(/\/hcmUI\/CandidateExperience\/.*\/job\/([^/]+)\/apply\//)?.[1];
             window.__maverickInvalidBefore = new Set(document.querySelectorAll('[aria-invalid="true"]'));
             const visibleErrors = () => [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
                 .filter((el) => {{
@@ -416,6 +423,14 @@ impl System {
                 if ({workday} && /[?&]Job_Application_ID=/.test(location.search) && !/\/apply(\/|$)/.test(location.pathname)) return "left";
 
                 const text = document.body?.innerText ?? "";
+                // Oracle lists the job by its number once it has the application, and names what it
+                // is saving in an alert until then.
+                const job = window.__maverickOracleJob;
+                if (job) {{
+                    if (/\/my-profile$/.test(location.pathname) &&
+                        text.split(/\s+/).some((word, at, words) => word === job && words[at + 1] === "Applied")) return "confirmed";
+                    if (/creating candidate info|saving job application info/i.test(text)) return "waiting";
+                }}
                 if (window.__maverickSaving) return {saving}.test(text) ? "waiting" : "dropped";
                 if (window.__maverickLanded === false && performance.now() - window.__maverickPressedAt > 2000) return "dropped";
                 if (/(security|verification) code/i.test(text)) return "code";
@@ -891,7 +906,17 @@ where
         // Never overwrite a decision already present on the form. Only a
         // deliberate handback establishes that the user reviewed it.
         if fields[i].held && fields[i].question.decision(answers.standing).is_some() {
-            results[i] = FieldResult::Left(if answers.handed_back {
+            // A draft the site kept can hold the very decision the user saved.
+            let saved = match &planned[i] {
+                Ok(Answer::Text(saved) | Answer::Choice(saved)) => {
+                    let current = generic::scan_page(page).await?;
+                    current
+                        .control(&fields[i])
+                        .is_some_and(|control| control.value.trim() == saved.trim())
+                }
+                _ => false,
+            };
+            results[i] = FieldResult::Left(if answers.handed_back || saved {
                 Unanswered::Held
             } else {
                 Unanswered::NeedsUser

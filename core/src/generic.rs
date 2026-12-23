@@ -1457,6 +1457,9 @@ pub struct ScannedField {
     pub value: String,
     #[serde(default)]
     pub autocomplete: String,
+    /// Whether this is the name box that signs an Oracle application.
+    #[serde(default)]
+    pub oracle_signature: bool,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -1531,7 +1534,12 @@ pub fn build_form(
         .iter()
         .zip(inferred_roles)
         .map(|(scanned, inferred)| {
-            let role = role_overrides.get(&scanned.id).copied().or(inferred);
+            // The model never decides which box takes the signature.
+            let role = role_overrides
+                .get(&scanned.id)
+                .copied()
+                .filter(|_| inferred != Some(Role::OracleSignature))
+                .or(inferred);
             let kind = infer_kind(scanned, role);
             let title = if scanned.label.is_empty() {
                 humanize_name(&scanned.name)
@@ -1735,6 +1743,9 @@ pub(crate) fn infer_kind(field: &ScannedField, role: Option<Role>) -> Kind {
 }
 
 fn infer_role(field: &ScannedField) -> Option<Role> {
+    if field.oracle_signature {
+        return Some(Role::OracleSignature);
+    }
     let auto = field.autocomplete.trim().to_lowercase();
     let from_auto = match auto.as_str() {
         "given-name" => Some(Role::FirstName),
@@ -3357,7 +3368,11 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
             const above = (el.closest(".apply-flow-block")?.innerText ?? "").split(/please provide a response/i)[0];
             field.label = clean(above).slice(0, 600) || field.label;
         }
-        if (el.closest(".apply-flow-esign")) field.label = "Electronic signature: " + field.label;
+        if (el.closest(".apply-flow-esign")) {
+            field.oracleSignature = /^full name\W*$/i.test(field.label)
+                && location.pathname.includes("/hcmUI/CandidateExperience/");
+            field.label = "Electronic signature: " + field.label;
+        }
         field.formId = el.form ? register("form", el.form) : "";
         field.constraints = ["placeholder", "pattern", "min", "max", "maxlength", "step"]
             .filter(key => el.hasAttribute(key))

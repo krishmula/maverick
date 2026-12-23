@@ -100,6 +100,9 @@ pub struct Standing {
     /// Let a company contact the user about its other jobs.
     #[serde(default)]
     pub future_contact: bool,
+    /// Sign Oracle applications with the full legal name.
+    #[serde(default)]
+    pub oracle_signature: bool,
     /// How a question about expected pay is answered. With none, it is left for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
@@ -241,6 +244,8 @@ pub enum Role {
     Skills,
     /// The day the form is filled, where the user signs a statement.
     Today,
+    /// The full name that signs an Oracle application.
+    OracleSignature,
     /// A part of the job at this place in the user's list of jobs.
     Work(usize, WorkPart),
     /// A part of the school at this place in the user's list of schools.
@@ -259,6 +264,7 @@ impl Role {
                 | Self::PhoneCode
                 | Self::Skills
                 | Self::Today
+                | Self::OracleSignature
                 | Self::Work(..)
                 | Self::School(..)
         )
@@ -735,17 +741,22 @@ impl Answers {
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
         if let Some(decision) = question.decision(self.standing) {
-            let value = match decision {
-                Decision::Disability => self.disability_choice(),
-                Decision::ExactRule => {
-                    let title = normalized(own_words(&question.title));
-                    self.rule_answer(&title).ok().flatten().filter(|_| {
-                        self.rules.iter().any(|rule| {
-                            rule.any.iter().any(|phrase| normalized(phrase) == title)
-                                && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
-                        })
-                    })
+            // A rule that holds the whole question is the user's own decision on it.
+            let title = normalized(own_words(&question.title));
+            let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
+                self.rules.iter().any(|rule| {
+                    rule.any.iter().any(|phrase| normalized(phrase) == title)
+                        && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
+                })
+            });
+            let signed = self.name_asked("Full legal name", None);
+            let value = decided.or_else(|| match decision {
+                Decision::Personal
+                    if self.standing.oracle_signature && question.role == Some(Role::OracleSignature) =>
+                {
+                    signed.as_deref().filter(|name| !name.trim().is_empty())
                 }
+                Decision::Disability => self.disability_choice(),
                 Decision::Consent(true) => match &question.kind {
                     Kind::YesNo => Some("yes"),
                     Kind::Choice { options } | Kind::Choices { options } => options
@@ -769,7 +780,7 @@ impl Answers {
                     _ => None,
                 },
                 _ => None,
-            };
+            });
             return value
                 .and_then(|v| question.kind.answer_from(v).ok())
                 .ok_or(Unanswered::NeedsUser);
@@ -1774,6 +1785,47 @@ mod tests {
             role: None,
         };
         assert!(years.decision(Standing::default()).is_none());
+    }
+
+    #[test]
+    fn a_rule_with_the_whole_question_decides_it_and_a_part_of_it_does_not() {
+        let mut a = answers();
+        let signature = Question {
+            title: "Electronic signature: Full Name".into(),
+            kind: Kind::Text,
+            role: None,
+        };
+        let rule = |phrase: &str| Rule {
+            any: vec![phrase.into()],
+            not: vec![],
+            answer: "Ada Example".into(),
+        };
+        a.rules = vec![rule("full name")];
+        assert_eq!(a.answer(&signature), Err(Unanswered::NeedsUser));
+        a.rules = vec![rule("Electronic signature: Full Name")];
+        assert_eq!(a.answer(&signature), Ok(Answer::Text("Ada Example".into())));
+    }
+
+    #[test]
+    fn the_signature_choice_signs_oracle_applications_and_nothing_else() {
+        let mut a = answers();
+        a.rules.clear();
+        a.legal_name = Some(LegalName {
+            first: "Augusta Ada".into(),
+            last: "Example".into(),
+        });
+        let signature = |title: &str, role| Question {
+            title: title.into(),
+            kind: Kind::Text,
+            role,
+        };
+        let oracle = signature("Electronic signature: Full Name", Some(Role::OracleSignature));
+        assert_eq!(a.answer(&oracle), Err(Unanswered::NeedsUser));
+        a.standing.oracle_signature = true;
+        assert_eq!(a.answer(&oracle), Ok(Answer::Text("Augusta Ada Example".into())));
+        for title in ["Electronic signature: Full Name", "I certify that my answers are true"] {
+            assert_eq!(a.answer(&signature(title, None)), Err(Unanswered::NeedsUser), "{title}");
+        }
     }
 
     #[test]

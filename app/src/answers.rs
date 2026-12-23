@@ -989,7 +989,9 @@ impl AnswersEditor {
             .gap(px(8.))
             .child(section_heading(
                 "standing choices",
-                Some("These choices apply to every application. Certifications and signatures stay in Needs You."),
+                Some(
+                    "These choices apply to every application. Certifications and other signatures stay in Needs You.",
+                ),
                 true,
                 palette,
             ))
@@ -1055,6 +1057,17 @@ impl AnswersEditor {
                 palette,
                 cx.listener(|this, _, _, cx| {
                     this.draft_standing.future_contact = !this.draft_standing.future_contact;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
+                "answers-oracle-signature",
+                "Sign Oracle applications with your full legal name",
+                self.draft_standing.oracle_signature,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.oracle_signature = !this.draft_standing.oracle_signature;
                     this.dirty = true;
                     cx.notify();
                 }),
@@ -1569,6 +1582,7 @@ mod tests {
                 "answers-confidentiality",
                 "answers-arbitration",
                 "answers-future-contact",
+                "answers-oracle-signature",
                 "answers-pay-midpoint",
                 "answers-pay-fallback",
                 "answers-add-work",
@@ -1647,6 +1661,7 @@ mod tests {
             window.click("answers-privacy", cx);
             window.click("answers-arbitration", cx);
             window.click("answers-future-contact", cx);
+            window.click("answers-oracle-signature", cx);
             window.click("answers-pay-midpoint", cx);
             window.click("answers-pay-fallback", cx);
             window.input("$185,000", cx);
@@ -1755,6 +1770,7 @@ mod tests {
                 privacy: true,
                 arbitration: true,
                 future_contact: true,
+                oracle_signature: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),
                 ..Default::default()
