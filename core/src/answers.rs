@@ -97,6 +97,9 @@ pub struct Standing {
     pub confidentiality: bool,
     #[serde(default)]
     pub arbitration: bool,
+    /// Let a company contact the user about its other jobs.
+    #[serde(default)]
+    pub future_contact: bool,
     /// How a question about expected pay is answered. With none, it is left for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,

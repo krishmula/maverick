@@ -1049,6 +1049,17 @@ impl AnswersEditor {
                 }),
             ))
             .child(toggle_row(
+                "answers-future-contact",
+                "Let companies contact you about other jobs",
+                self.draft_standing.future_contact,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.future_contact = !this.draft_standing.future_contact;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
                 "answers-pay-midpoint",
                 "Answer expected pay with the posted midpoint",
                 midpoint,
@@ -1557,6 +1568,7 @@ mod tests {
                 "answers-interview_recording",
                 "answers-confidentiality",
                 "answers-arbitration",
+                "answers-future-contact",
                 "answers-pay-midpoint",
                 "answers-pay-fallback",
                 "answers-add-work",
@@ -1634,6 +1646,7 @@ mod tests {
             window.click("answers-terms", cx);
             window.click("answers-privacy", cx);
             window.click("answers-arbitration", cx);
+            window.click("answers-future-contact", cx);
             window.click("answers-pay-midpoint", cx);
             window.click("answers-pay-fallback", cx);
             window.input("$185,000", cx);
@@ -1741,6 +1754,7 @@ mod tests {
                 agrees_to_terms: true,
                 privacy: true,
                 arbitration: true,
+                future_contact: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),
                 ..Default::default()

@@ -3238,3 +3238,56 @@ async fn ashby_fills_revealed_questions_once_before_checking_consent() {
         assert_eq!(state, json!(["F-1", "No", "", 0, 0]));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own_wording() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    // The markup of the live question: the radio buttons are not marked as required.
+    let url = serve(
+        r#"<title>Application</title><form>
+        <div data-field-path="email"><label for="email">Email</label><div><input type="email" id="email" required></div></div>
+        <div data-field-path="_systemfield_data_consent_ack"><fieldset>
+            <label for="_systemfield_data_consent_ack">Data Consent</label>
+            <div><p>Do you agree to allow Example Co to contact you about job opportunities for up to 2 years?</p>
+            <p><a href="https://example.com/privacy">Recruiting Privacy Policy</a></p></div>
+            <div><span><input type="radio" id="ack-0" name="ack"></span><label for="ack-0">I agree</label></div>
+            <div><span><input type="radio" id="ack-1" name="ack"></span><label for="ack-1">No, I do not agree</label></div>
+        </fieldset></div>
+        </form>"#,
+    )
+    .await;
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    for (leave, extra, agreed) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let answers: Answers = serde_json::from_value(json!({
+            "name":"Ada Example", "email":"ada@example.com", "phone":"5550100", "resume":"/nowhere/Ada.pdf",
+            "standing": { "agrees_to_terms": true, "privacy": true, "future_contact": leave }
+        }))
+        .unwrap();
+        page.navigate(&url).await.unwrap();
+        if extra {
+            page.evaluate(
+                "document.querySelector('p').insertAdjacentHTML('afterend', '<p>You also agree to marketing.</p>')",
+            )
+            .await
+            .unwrap();
+        }
+        let report = ashby::fill_application(&page, &answers, described.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.held_for_the_user().is_none(), agreed, "{report:?}");
+        let ticked = page
+            .evaluate("[document.getElementById('ack-0').checked, document.getElementById('ack-1').checked]")
+            .await
+            .unwrap();
+        assert_eq!(ticked, json!([agreed, false]));
+    }
+}

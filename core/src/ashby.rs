@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart};
 use crate::apply::{
-    self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles, text_of,
+    self, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, Source, during, expect_value,
+    plain_text, quoted, settles, text_of,
 };
 use crate::page::{Key, Locator, Page};
 
@@ -292,12 +293,67 @@ pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Res
     // A stop here prevents the configured-system dispatcher from filling follow-ups.
     // Run its bounded, same-form pass before checking what still needs the user.
     crate::generic::fill_followups(page, answers, &mut report).await?;
+    if answers.standing.future_contact {
+        agree_to_future_contact(page, &mut report).await?;
+    }
     if report.held_for_the_user().is_none()
         && let Some(reason) = remaining_questions(page).await?
     {
         report.end = apply::End::Stopped(reason);
     }
     Ok(report)
+}
+
+/// The field Ashby adds for its own consent question. The API description leaves it out.
+const DATA_CONSENT: &str = "_systemfield_data_consent_ack";
+
+/// True when Ashby's consent question only asks whether the company may contact the applicant
+/// about its other jobs. An employer can write its own text there, which may ask for more.
+fn asks_only_for_future_contact(paragraphs: &[String]) -> bool {
+    let Some((question, rest)) = paragraphs.split_first() else {
+        return false;
+    };
+    let period = question
+        .strip_prefix("Do you agree to allow ")
+        .and_then(|question| question.split_once(" to contact you about job opportunities for up to "))
+        .and_then(|(_, period)| period.strip_suffix('?'))
+        .and_then(|period| period.split_once(' '));
+    period.is_some_and(|(count, unit)| {
+        count.parse::<u8>().is_ok() && matches!(unit, "month" | "months" | "year" | "years")
+    }) && rest.iter().all(|text| text == "Recruiting Privacy Policy")
+}
+
+/// Agrees to Ashby's consent question when the user lets companies contact them about other jobs.
+async fn agree_to_future_contact(page: &Page, report: &mut Report) -> Result<(), FillError> {
+    let asked = page
+        .evaluate(&format!(
+            r#"(() => {{
+        const field = document.querySelector('[data-field-path="{DATA_CONSENT}"]');
+        if (!field?.getClientRects().length || field.querySelector("input:checked")) return [];
+        return [...field.querySelectorAll("p")].map((p) => p.innerText.replace(/\s+/g, " ").trim()).filter(Boolean);
+    }})()"#
+        ))
+        .await
+        .map_err(during("reading Ashby's consent question"))?;
+    let asked: Vec<String> = serde_json::from_value(asked)
+        .map_err(|error| FillError::UnexpectedForm(format!("the consent question could not be read: {error}")))?;
+    if !asks_only_for_future_contact(&asked) {
+        return Ok(());
+    }
+    let agree = "I agree";
+    let result = match check(page, DATA_CONSENT, agree).await {
+        Ok(()) => FieldResult::Filled {
+            shown: agree.into(),
+            by: Source::StandardAnswer,
+        },
+        Err(problem) => FieldResult::Failed(problem.to_string()),
+    };
+    report.outcomes.push(Outcome {
+        title: asked[0].clone(),
+        required: true,
+        result,
+    });
+    Ok(())
 }
 
 // Ashby's initial API description omits conditional questions and separate consent groups.
@@ -581,6 +637,25 @@ fn form_request() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ashbys_own_question_about_other_jobs_counts_as_future_contact() {
+        let asks = |paragraphs: &[&str]| {
+            asks_only_for_future_contact(&paragraphs.iter().map(|text| text.to_string()).collect::<Vec<_>>())
+        };
+        let standard = "Do you agree to allow Example Co to contact you about job opportunities for up to 2 years?";
+        assert!(asks(&[standard, "Recruiting Privacy Policy"]));
+        assert!(asks(&[
+            "Do you agree to allow Example GmbH to contact you about job opportunities for up to 6 months?"
+        ]));
+        assert!(!asks(&[]));
+        assert!(!asks(&[standard, "You also agree to receive marketing."]));
+        assert!(!asks(&["Do you agree to allow Example Co to sell your data?"]));
+        assert!(!asks(&[
+            "Do you agree to allow Example Co to contact you about job opportunities for up to 2 years and to record calls?"
+        ]));
+        assert!(!asks(&["Future Employment Opportunities (Optional)", standard]));
+    }
 
     #[test]
     fn a_rate_limit_reply_says_to_wait_and_is_not_an_unreadable_form() {
