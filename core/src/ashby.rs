@@ -3,7 +3,7 @@
 //! Ashby's own API lists a posting's fields, so the plan comes from that list and
 //! not from guesses about the page.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -379,6 +379,55 @@ pub(crate) async fn remaining_questions(page: &Page) -> Result<Option<String>, F
         .ok_or_else(|| FillError::UnexpectedForm("Could not check Ashby questions".into()))?;
     Ok((!labels.is_empty()).then(|| format!("Ashby needs your answer to {labels}")))
 }
+
+/// What Ashby says for a moment when Submit is pressed while it still saves an answer. It drops
+/// that press and sends nothing.
+pub(crate) const SAVING: &str = "/We['\u{2019}]re updating your forms/";
+
+/// Notes what became of a press of Submit. `__maverickSaving` says that Ashby dropped it with the
+/// message above, which can come and go between two looks at the page. `__maverickLanded` says
+/// that the click reached the button at all: a form that moves under the mouse gets none.
+pub(crate) const WATCH_PRESS: &str = r#"(() => {
+    window.__maverickSaving = false;
+    window.__maverickLanded = false;
+    window.__maverickPressedAt = performance.now();
+    if (window.__maverickWatching) return;
+    window.__maverickWatching = true;
+    window.addEventListener("click", (event) => {
+        if (/^submit( application)?$/i.test(event.target.closest?.("button")?.innerText.trim() ?? "")) {
+            window.__maverickLanded = true;
+        }
+    }, true);
+    new MutationObserver((changes) => {
+        for (const node of changes.flatMap((change) => [...change.addedNodes])) {
+            if (/We['\u2019]re updating your forms/.test(node.textContent ?? "")) window.__maverickSaving = true;
+        }
+    }).observe(document.body, { childList: true, subtree: true });
+})()"#;
+
+/// Leaves the last field and waits until Ashby has saved the answers. On a live form the essay
+/// typed last was still being saved when Maverick pressed Submit, and the press did nothing.
+pub(crate) async fn saved(page: &Page) -> Result<(), FillError> {
+    page.evaluate("document.activeElement?.blur()").await?;
+    let quiet = format!(
+        r#"(() => {{
+        const saves = performance.getEntriesByType("resource").filter((entry) => /op=ApiSetFormValue/.test(entry.name));
+        return performance.now() - Math.max(0, ...saves.map((entry) => entry.responseEnd)) > {};
+    }})()"#,
+        SAVED_FOR.as_millis()
+    );
+    let deadline = Instant::now() + SAVE_WAIT;
+    tokio::time::sleep(SAVED_FOR).await;
+    while Instant::now() < deadline && page.evaluate(&quiet).await? != true {
+        tokio::time::sleep(LOOK_GAP).await;
+    }
+    Ok(())
+}
+
+/// How long Ashby has to be quiet before its saves count as done.
+const SAVED_FOR: Duration = Duration::from_millis(1500);
+const SAVE_WAIT: Duration = Duration::from_secs(15);
+const LOOK_GAP: Duration = Duration::from_millis(250);
 
 /// How answers go into an Ashby form.
 struct Ashby {
