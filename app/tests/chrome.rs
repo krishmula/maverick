@@ -3575,6 +3575,10 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
         .map(|o| o.title.as_str())
         .collect();
     assert_eq!(open, ["Electronic signature: Full Name"]);
+    let mut answers = answers;
+    answers.standing.oracle_signature = true;
+    generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    assert_eq!(page.evaluate("sign.value").await.unwrap(), json!("Ada Example"));
     assert!(
         !report.outcomes.iter().any(|o| [
             "Coupon",
