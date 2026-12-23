@@ -104,7 +104,7 @@
     {
       "name": "transcripts_refused_on_the_form",
       "transcript": true,
-      "share_transcript": true,
+      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
       "edits": { "share": "No" },
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "keep": "the user changed it on this form" },
@@ -116,7 +116,7 @@
     {
       "name": "transcripts_refused",
       "transcript": true,
-      "share_transcript": true,
+      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
       "rules": [{ "any": ["Are you willing to share your academic transcripts?"], "answer": "no" }],
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "No" },
@@ -128,7 +128,7 @@
     {
       "name": "transcripts_allowed",
       "transcript": true,
-      "share_transcript": true,
+      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "Yes" },
           "title": "Are you willing to share your academic transcripts?" },
@@ -181,6 +181,87 @@
           "title": "The posting states this role's location and working model. Are you willing and able to work under that model?" },
         { "path": "drug", "from": "log", "want": { "answer": "yes" },
           "title": "Are you willing to submit to a drug test and a background check upon an offer?" }
+      ]
+    },
+    {
+      "name": "permissions_in_other_words",
+      "standing": { "agrees_to_terms": true, "privacy": true, "interview_recording": true },
+      "facts": ["Agrees to text messages (SMS) from an employer about the application.", "Does not want to join a mailing list or a talent community."],
+      "fields": [
+        { "path": "notetaker", "from": "written", "want": { "answer": "yes" },
+          "title": "Are you okay with our AI notetaker joining your interviews and keeping a copy of what was said?" },
+        { "path": "texts", "from": "written", "want": { "answer": "yes" },
+          "title": "May we text you about the status of your application?" },
+        { "path": "newsletter", "from": "written", "want": { "answer": "no" },
+          "title": "Can we add you to our talent community?" },
+        { "path": "references", "from": "written", "want": { "hold": "nothing saved allows this" },
+          "title": "May we call your current manager before we make an offer?" }
+      ]
+    },
+    {
+      "name": "conditions_the_facts_settle",
+      "fields": [
+        { "path": "unrestricted", "from": "written", "want": { "answer": "no" },
+          "title": "Do you currently have unrestricted work authorization in the United States?" },
+        { "path": "onsite", "from": "written", "want": { "answer": "yes" },
+          "title": "Can you work onsite at least three days a week after you graduate?" },
+        { "path": "finish", "from": "written", "options": ["Before December 2026", "January to June 2027", "After June 2027"], "want": { "answer": "January to June 2027" },
+          "title": "When do you expect to graduate?" },
+        { "path": "clearance", "from": "written", "want": { "hold": "no fact says anything about a clearance" },
+          "title": "Have you held a security clearance within the last five years?" }
+      ]
+    },
+    {
+      "name": "two_saved_links",
+      "rules": [{ "any": ["website"], "answer": "https://ada.example" }],
+      "fields": [
+        { "path": "site", "from": "written", "kind": "text", "want": { "answer": "https://ada.example" },
+          "title": "Personal website (please do not enter LinkedIn)" }
+      ]
+    },
+    {
+      "name": "new_wordings_of_facts",
+      "job": "Backend Engineer at Example Co, Chicago, Illinois",
+      "fields": [
+        { "path": "enrolled", "from": "written", "want": { "answer": "yes" },
+          "title": "Are you studying for a degree at the moment?" },
+        { "path": "five", "from": "written", "want": { "answer": "no" },
+          "title": "Do you have five or more years of professional software engineering experience?" },
+        { "path": "rust", "from": "written", "want": { "undecided": "does a resume that leaves a skill out mean no?" },
+          "title": "Have you used Rust at work?" },
+        { "path": "resident", "from": "written", "want": { "answer": "no" },
+          "title": "Are you a citizen or permanent resident of the United States?" },
+        { "path": "near", "from": "written", "want": { "answer": "no" },
+          "title": "Is your home within 50 miles of our Chicago office?" },
+        { "path": "austin", "from": "written", "want": { "answer": "yes" },
+          "title": "Would you move to Austin if we made you an offer?" },
+        { "path": "weekdays", "from": "written", "want": { "answer": "yes" },
+          "title": "Are you comfortable being in the office every weekday?" },
+        { "path": "weekends", "from": "written", "want": { "hold": "no fact covers weekends" },
+          "title": "Would you work weekends when a release needs it?" },
+        { "path": "python", "from": "written", "kind": "text", "want": { "answer": "3" },
+          "title": "How many years of professional Python experience do you have? (number only)" },
+        { "path": "paperwork", "from": "written", "want": { "answer": "no" },
+          "title": "Could you work for us for good without the company ever filing immigration paperwork?" }
+      ]
+    },
+    {
+      "name": "new_wordings_of_permissions",
+      "fields": [
+        { "path": "university", "from": "written", "want": { "hold": "nothing saved allows this" },
+          "title": "Is it fine if we contact your university to verify your degree?" },
+        { "path": "robot", "from": "written", "want": { "hold": "nothing saved allows this" },
+          "title": "Would you take a screening call from an automated voice assistant?" },
+        { "path": "details", "from": "written", "want": { "answer": "yes" },
+          "title": "May we use the details you entered here to evaluate you for this job?" },
+        { "path": "compete", "from": "written", "want": { "hold": "nothing saved allows this" },
+          "title": "Would you sign a non-compete covering the two years after you leave?" },
+        { "path": "drug", "from": "written", "want": { "answer": "yes" },
+          "title": "Would you complete a drug screen before your first day?" },
+        { "path": "object", "from": "written", "want": { "answer": "no" },
+          "title": "Do you object to a background check?" },
+        { "path": "promise", "from": "written", "want": { "hold": "only the user can state this" },
+          "title": "You promise that every answer here is your own work." }
       ]
     }
   ]

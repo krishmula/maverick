@@ -32,6 +32,7 @@ pub(crate) mod oracle;
 pub mod outreach;
 pub mod page;
 pub mod paste;
+pub mod plan;
 pub mod platform;
 pub mod providers;
 pub mod relay;

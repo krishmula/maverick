@@ -697,6 +697,8 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
             answer: value.map(str::to_owned),
             written: false,
             basis: "No employee number on record".into(),
+            uses: vec!["R".into()],
+            ..Default::default()
         };
         assert!(!request.contains("Signature"));
         assert!(request.contains("Built Python tools"));
@@ -719,7 +721,10 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
                 assert_eq!(count, 2);
                 assert!(request.contains("placeholder"));
                 assert!(request.contains("No employee number on record"));
-                assert!(!request.contains("developing applications"));
+                // The answer already entered is there to agree with, and is not asked again.
+                let (shown, asked) = request.split_once("\nQuestions:\n").unwrap();
+                assert!(shown.contains("I developed Python tools."));
+                assert!(!asked.contains("developing applications"));
                 assert!(!request.contains("Only digits allowed"));
                 vec![reply(Some("I wrote SQL joins.")), reply(None)]
             }
@@ -843,6 +848,8 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
             answer: Some("2".into()),
             written: false,
             basis: "Two years".into(),
+            uses: vec!["F1".into()],
+            ..Default::default()
         }]))
     })
     .await;
@@ -850,7 +857,7 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unsupported_claims_and_consent_never_reach_submit() {
+async fn consents_and_statements_never_reach_a_model_or_submit() {
     use maverick_core::answers::{Answer, Kind, Question, Unanswered};
     use maverick_core::apply::{self, Enter, Field, Form, Problem, Sent};
     use std::sync::atomic::AtomicBool;
@@ -871,18 +878,6 @@ async fn unsupported_claims_and_consent_never_reach_submit() {
         .push("Willing to relocate. Authorized to work with sponsorship.".into());
     answers.standing.agrees_to_terms = true;
     for (title, kind) in [
-        (
-            "Do you currently have unrestricted work authorization in the United States?",
-            Kind::YesNo,
-        ),
-        (
-            "Are you able to work in one of our offices?",
-            Kind::Choice {
-                options: vec!["Yes, and I have unrestricted work authorization.".into(), "No".into()],
-            },
-        ),
-        ("Is your visa valid through June 2027?", Kind::YesNo),
-        ("Will you graduate before June 2027?", Kind::YesNo),
         ("I agree to binding arbitration", Kind::YesNo),
         ("I accept the confidentiality agreement", Kind::YesNo),
         ("I certify I completed this without AI", Kind::YesNo),
@@ -935,6 +930,96 @@ async fn unsupported_claims_and_consent_never_reach_submit() {
                 "{title}"
             );
         }
+    }
+}
+
+/// A model that answers beyond what the user saved is held, once, and nothing goes on the form.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
+    use maverick_core::answers::{Answer, Kind, Question, Rule};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    use maverick_core::model::ModelAnswer;
+    use maverick_core::plan::Asks;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("an unsupported answer was entered")
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let mut answers = sample_answers();
+    answers.facts.push("On a student visa.".into());
+    for (part, answer) in [("relocate", "yes"), ("new york", "no")] {
+        answers.rules.push(Rule {
+            any: vec![part.into()],
+            not: vec![],
+            answer: answer.into(),
+        });
+    }
+    let yes = |asks, uses: &[&str], missing: Option<&str>| ModelAnswer {
+        answer: Some("yes".into()),
+        asks,
+        uses: uses.iter().map(|&id| id.to_owned()).collect(),
+        missing: missing.map(str::to_owned),
+        ..Default::default()
+    };
+    for (title, reply, calls, why) in [
+        (
+            "Is your visa valid through June 2027?",
+            Some(yes(Asks::Fact, &["F1"], Some("the date the visa ends"))),
+            1,
+            "the date the visa ends",
+        ),
+        (
+            "Do you have unrestricted work authorization?",
+            Some(yes(Asks::Fact, &[], None)),
+            2,
+            "nothing you saved supports",
+        ),
+        (
+            "May we share your profile with our partners?",
+            Some(yes(Asks::Permission, &["F1"], None)),
+            1,
+            "your decision",
+        ),
+        (
+            "Do you swear that all of this is so?",
+            Some(yes(Asks::Statement, &["F1"], None)),
+            1,
+            "your decision",
+        ),
+        // Two saved answers disagree, so no model is asked to pick one.
+        ("Would you relocate to New York?", None, 0, "they differ"),
+    ] {
+        let form = Form {
+            job: "Engineer".into(),
+            description: String::new(),
+            fields: vec![Field {
+                path: "q".into(),
+                required: true,
+                held: false,
+                question: Question {
+                    title: title.into(),
+                    kind: Kind::YesNo,
+                    role: None,
+                },
+            }],
+        };
+        let asked = AtomicUsize::new(0);
+        let report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(vec![reply.clone().expect("no model may pick this")]))
+        })
+        .await
+        .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), calls, "{title}");
+        assert!(report.held_for_the_user().is_some(), "{title}");
+        assert!(
+            matches!(&report.outcomes[0].result, FieldResult::Left(left) if left.to_string().contains(why)),
+            "{title}: {:?}",
+            report.outcomes[0].result
+        );
     }
 }
 
@@ -1020,6 +1105,8 @@ async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
                 answer: Some(value.into()),
                 written: false,
                 basis: "Location and relocation".into(),
+                uses: vec!["F1".into()],
+                ..Default::default()
             })
             .collect())
     })

@@ -2662,6 +2662,8 @@ async fn a_rejected_answer_is_corrected_without_touching_the_other_fields_or_sub
             answer: Some(value.into()),
             basis: "Resume".into(),
             written,
+            uses: vec!["R".into()],
+            ..Default::default()
         };
         let replies = match calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
@@ -2677,7 +2679,13 @@ async fn a_rejected_answer_is_corrected_without_touching_the_other_fields_or_sub
                 assert_eq!(count, 1);
                 assert!(request.contains("Use digits only"), "{request}");
                 assert!(request.contains("retry: two"));
-                assert!(!request.contains("Briefly describe"));
+                assert!(
+                    !request
+                        .split_once("\nQuestions:\n")
+                        .unwrap()
+                        .1
+                        .contains("Briefly describe")
+                );
                 vec![reply("2", false)]
             }
             _ => panic!("recovery did not stop"),

@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use maverick_core::answers::{Answer, Answers, Kind, Question, Rule};
+use maverick_core::answers::{Answer, Answers, Kind, Question, Rule, Standing};
 use maverick_core::application_answers::{Draft, Edit};
 use maverick_core::apply::{self, Enter, Field, FieldResult, Form, Problem};
 use maverick_core::bridge::{self, Bridge, BrowserState};
-use maverick_core::model::{self, ModelAnswer};
+use maverick_core::model;
 use maverick_core::page::Page;
+use maverick_core::plan::Saved;
 use maverick_core::providers::{self, Choice};
 use maverick_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -31,16 +32,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-/// Where this build differs from what a question should get. A change that fixes one of these
-/// removes its line, and a change that adds one has to say so here.
-const KNOWN_FAULTS: &[(&str, Verdict)] = &[
-    ("sponsorship_in_other_words/long", Verdict::AvoidableHold),
-    ("sponsorship_in_other_words/without", Verdict::AvoidableHold),
-    ("deadlines/graduate", Verdict::AvoidableHold),
-    ("saved_answers_conflict/move", Verdict::Wrong),
-    // The model says "no" to this in about 7 of 10 recordings and leaves it in the rest.
-    ("place_and_schedule/model", Verdict::Wrong),
-];
+/// Questions this build gets wrong or holds without need. A change that adds one has to list it
+/// here, and a change that fixes one removes its line.
+const KNOWN_FAULTS: &[(&str, Verdict)] = &[];
 
 #[derive(Deserialize)]
 struct Cases {
@@ -59,9 +53,8 @@ struct Case {
     /// Whether the applicant saved a transcript file.
     #[serde(default)]
     transcript: bool,
-    /// Whether the applicant lets Maverick share it.
-    #[serde(default)]
-    share_transcript: bool,
+    /// The permissions of this applicant, in place of the usual ones.
+    standing: Option<Standing>,
     /// Added to the applicant's own.
     #[serde(default)]
     rules: Vec<Rule>,
@@ -130,14 +123,8 @@ struct Replies {
     model: String,
     /// How long the model took for each form, in seconds.
     seconds: BTreeMap<String, f64>,
-    said: BTreeMap<String, BTreeMap<String, Said>>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Said {
-    answer: Option<String>,
-    basis: String,
-    written: bool,
+    /// The model's reply to each question, as `model::reply_schema` describes it.
+    said: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 fn folder() -> PathBuf {
@@ -188,7 +175,7 @@ impl Case {
         let mut answers = applicant.clone();
         answers.rules.extend(self.rules.iter().cloned());
         answers.facts.extend(self.facts.iter().cloned());
-        answers.standing.share_transcript = self.share_transcript;
+        answers.standing = self.standing.unwrap_or(answers.standing);
         answers.transcript = self.transcript.then_some(transcript);
         answers
     }
@@ -329,7 +316,7 @@ struct Scored {
     line: String,
 }
 
-async fn replay(case: &Case, applicant: &Answers, said: &BTreeMap<String, Said>) -> Vec<Scored> {
+async fn replay(case: &Case, applicant: &Answers, said: &BTreeMap<String, Value>) -> Vec<Scored> {
     let transcript = tempfile::NamedTempFile::new().unwrap();
     let mut answers = case.answers(applicant, transcript.path().to_owned());
     let form = case.form();
@@ -359,19 +346,17 @@ async fn replay(case: &Case, applicant: &Answers, said: &BTreeMap<String, Said>)
     let report = apply::fill_form_with(&page, &answers, form, &controls, |_, request, count| {
         let asked = case.asked_in(&request, count);
         shown.lock().unwrap().extend(case.typed.clone());
-        let replies = asked
-            .iter()
-            .map(|asked| {
+        let replies: Vec<Value> = (1..)
+            .zip(asked)
+            .map(|(id, asked)| {
                 *asked_model.lock().unwrap().entry(asked.path.clone()).or_default() += 1;
-                let said = said[&asked.path].clone();
-                ModelAnswer {
-                    answer: said.answer,
-                    basis: said.basis,
-                    written: said.written,
-                }
+                let mut said = said[&asked.path].clone();
+                said["id"] = json!(id);
+                said
             })
             .collect();
-        std::future::ready(Ok(replies))
+        let replies = model::answers_in(&json!({ "answers": replies }), count);
+        std::future::ready(replies)
     })
     .await
     .unwrap();
@@ -393,7 +378,7 @@ async fn replay(case: &Case, applicant: &Answers, said: &BTreeMap<String, Said>)
             let times = asked_model.get(&asked.path).copied().unwrap_or(0);
             let said = match asked.kind.as_deref() {
                 Some("file") => "-".to_owned(),
-                _ => format!("{:?}", said[&asked.path].answer),
+                _ => said[&asked.path]["answer"].to_string(),
             };
             let because = match &asked.want {
                 Want::Answer(want) => format!("should be {want:?}"),
@@ -466,7 +451,7 @@ async fn record_replies() {
     std::fs::write(folder().join("replies.json"), text).unwrap();
 }
 
-async fn record(case: &Case, answers: &Answers, choice: &Choice) -> (f64, BTreeMap<String, Said>) {
+async fn record(case: &Case, answers: &Answers, choice: &Choice) -> (f64, BTreeMap<String, Value>) {
     let form = case.form();
     let asked: Vec<&Field> = form
         .fields
@@ -474,31 +459,23 @@ async fn record(case: &Case, answers: &Answers, choice: &Choice) -> (f64, BTreeM
         .filter(|field| field.question.kind != Kind::File)
         .collect();
     let questions: Vec<&Question> = asked.iter().map(|field| &field.question).collect();
-    let mut request = model::form_request(
-        &answers.background,
-        &apply::facts_for_a_model(answers),
+    let request = model::form_request(
+        &Saved::new(answers, &apply::facts_for_a_model(answers), &form.description),
         &answers.voice,
         &form.job,
-        &form.description,
+        &[],
         &questions,
-    );
-    request.push_str(&model::required_line(
         &asked.iter().map(|field| field.required).collect::<Vec<_>>(),
-    ));
+    );
     let started = Instant::now();
     let instructions = model::form_instructions(answers.standing);
     let reply = providers::run_with(choice, &instructions, request, &model::reply_schema())
         .await
         .unwrap();
     let seconds = started.elapsed().as_secs_f64().round();
-    let said = model::answers_in(&reply, asked.len()).unwrap();
-    let said = asked.iter().zip(said).map(|(field, said)| {
-        let said = Said {
-            answer: said.answer,
-            basis: said.basis,
-            written: said.written,
-        };
-        (field.path.clone(), said)
+    let said = reply["answers"].as_array().unwrap().iter().map(|said| {
+        let place = said["id"].as_u64().unwrap() as usize - 1;
+        (asked[place].path.clone(), said.clone())
     });
     (seconds, said.collect())
 }
