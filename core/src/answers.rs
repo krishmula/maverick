@@ -735,17 +735,16 @@ impl Answers {
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
         if let Some(decision) = question.decision(self.standing) {
-            let value = match decision {
+            // A rule that holds the whole question is the user's own decision on it.
+            let title = normalized(own_words(&question.title));
+            let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
+                self.rules.iter().any(|rule| {
+                    rule.any.iter().any(|phrase| normalized(phrase) == title)
+                        && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
+                })
+            });
+            let value = decided.or_else(|| match decision {
                 Decision::Disability => self.disability_choice(),
-                Decision::ExactRule => {
-                    let title = normalized(own_words(&question.title));
-                    self.rule_answer(&title).ok().flatten().filter(|_| {
-                        self.rules.iter().any(|rule| {
-                            rule.any.iter().any(|phrase| normalized(phrase) == title)
-                                && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
-                        })
-                    })
-                }
                 Decision::Consent(true) => match &question.kind {
                     Kind::YesNo => Some("yes"),
                     Kind::Choice { options } | Kind::Choices { options } => options
@@ -769,7 +768,7 @@ impl Answers {
                     _ => None,
                 },
                 _ => None,
-            };
+            });
             return value
                 .and_then(|v| question.kind.answer_from(v).ok())
                 .ok_or(Unanswered::NeedsUser);
@@ -1774,6 +1773,25 @@ mod tests {
             role: None,
         };
         assert!(years.decision(Standing::default()).is_none());
+    }
+
+    #[test]
+    fn a_rule_with_the_whole_question_decides_it_and_a_part_of_it_does_not() {
+        let mut a = answers();
+        let signature = Question {
+            title: "Electronic signature: Full Name".into(),
+            kind: Kind::Text,
+            role: None,
+        };
+        let rule = |phrase: &str| Rule {
+            any: vec![phrase.into()],
+            not: vec![],
+            answer: "Ada Example".into(),
+        };
+        a.rules = vec![rule("full name")];
+        assert_eq!(a.answer(&signature), Err(Unanswered::NeedsUser));
+        a.rules = vec![rule("Electronic signature: Full Name")];
+        assert_eq!(a.answer(&signature), Ok(Answer::Text("Ada Example".into())));
     }
 
     #[test]

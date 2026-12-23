@@ -3585,3 +3585,39 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
         "extension panels, the assistant and the profile import are no part of the application"
     );
 }
+
+/// Oracle names what it saves in an alert before it lists the application, and its last step also
+/// has buttons for the steps before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn an_oracle_submit_counts_once_the_site_lists_the_job() {
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let url = serve(
+        r#"<title>Apply</title><main id=main><h1>Example application, step 2 of 2</h1>
+        <button>Next</button><button class="apply-flow-pagination__submit-button">Submit</button></main>
+        <script>
+        window.presses = 0;
+        const site = '/hcmUI/CandidateExperience/en/sites/CX_1/', listed = location.search.slice(1);
+        history.replaceState(null, '', site + 'job/42/apply/section/2');
+        document.querySelector('.apply-flow-pagination__submit-button').onclick = () => {
+            presses++;
+            main.innerHTML = '<div role=alert>All set! Saving job application info</div>';
+            setTimeout(() => {
+                history.pushState(null, '', site + 'my-profile');
+                main.innerHTML = `<h1>Profile</h1><p>Example ${listed} Applied on 1/1/2030</p>`;
+                if (listed !== '42') main.insertAdjacentHTML('beforeend', '<div role=alert>Something went wrong</div>');
+            }, 1500);
+        };
+        </script>"#,
+    )
+    .await;
+    for (listed, confirmed) in [("42", true), ("41", false)] {
+        page.navigate(&format!("{url}?{listed}")).await.unwrap();
+        let sent = System::Generic.submit(&page).await.unwrap();
+        assert_eq!(sent == Sent::Confirmed, confirmed, "{sent:?}");
+        assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    }
+}
