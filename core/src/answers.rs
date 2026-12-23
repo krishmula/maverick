@@ -417,6 +417,15 @@ const PLAIN_REFUSALS: [&str; 8] = [
     "disagree",
 ];
 
+/// The plain way to refuse, alone or with the name of what is refused.
+fn refuses(label: &str) -> bool {
+    let label = label.strip_prefix("no, ").unwrap_or(label);
+    let label = label
+        .strip_suffix(" to the terms of the arbitration agreement.")
+        .unwrap_or(label);
+    PLAIN_REFUSALS.contains(&label.trim_end_matches('.'))
+}
+
 impl Question {
     /// True for a list of bare years under a title that asks for nothing but the graduation year.
     /// The saved education answers it, and no option states anything more.
@@ -446,7 +455,7 @@ impl Question {
         .find_map(|lead| title.strip_prefix(lead))
         .unwrap_or(&title)
         .to_owned();
-        if self.asks_only_the_graduation_year(&title) {
+        if self.asks_only_the_graduation_year(&title) || asks_only_for_a_fact(&title) {
             return None;
         }
         let mut text = title.clone();
@@ -513,7 +522,8 @@ impl Question {
         {
             return Some(Decision::Disability);
         }
-        let cutoff = has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
+        let cutoff = !title.starts_with("how many years")
+            && has(&["graduat", "visa", "opt ", "cpt ", "work authoriz"])
             && (has(&[
                 "before ",
                 "after ",
@@ -611,6 +621,8 @@ impl Question {
                 "agree to",
                 "consent to",
                 "acknowledge the",
+                "acknowledgement of",
+                "acknowledgment of",
             ]
             .iter()
             .any(|phrase| title.starts_with(phrase));
@@ -619,7 +631,7 @@ impl Question {
                 Kind::Choice { options } | Kind::Choices { options } => options
                     .iter()
                     .map(|label| normalized(label))
-                    .filter(|label| !PLAIN_REFUSALS.contains(&label.trim_end_matches('.')))
+                    .filter(|label| !refuses(label))
                     .fold(title.clone(), |asked, label| asked + " " + &label),
                 _ => title.clone(),
             };
@@ -667,6 +679,27 @@ impl Question {
         ])
         .then_some(Decision::Personal)
     }
+}
+
+/// True for a question that asks how things are, though it uses the words of an agreement. The
+/// user's facts answer it: whether an old employer binds the user, and whether tools may help
+/// review the application.
+fn asks_only_for_a_fact(title: &str) -> bool {
+    let has = |words: &[&str]| words.iter().any(|word| title.contains(word));
+    let binds = has(&["compete", "covenant"])
+        && [
+            "are you subject to",
+            "are you currently subject to",
+            "are you bound by",
+            "are you currently bound by",
+            "are you prohibited",
+            "are you a party to",
+            "do you have a",
+        ]
+        .iter()
+        .any(|start| title.starts_with(start));
+    let reviews = has(&["would you like us to use automated tools"]);
+    (binds || reviews) && !has(&["certify", "attest", "agree to", "i agree", "acknowledge", "arbitrat"])
 }
 
 impl Answers {
@@ -718,13 +751,16 @@ impl Answers {
                     Kind::Choice { options } | Kind::Choices { options } => options
                         .iter()
                         .find(|label| {
+                            let label = normalized(label);
+                            let label = label.strip_prefix("yes, ").unwrap_or(&label);
                             matches!(
-                                normalized(label).trim_end_matches('.'),
+                                label.trim_end_matches('.'),
                                 "yes"
                                     | "i agree"
                                     | "i consent"
                                     | "i accept"
                                     | "i acknowledge"
+                                    | "i agree to the terms of the arbitration agreement"
                                     | "i acknowledge receipt of the applicant privacy notice"
                                     | "i acknowledge receipt of the candidate privacy notice"
                             )
@@ -1710,6 +1746,60 @@ mod tests {
             "I do not agree to the terms and conditions",
         ] {
             assert_eq!(saved.answer(&q(label)), Err(Unanswered::NeedsUser));
+        }
+    }
+
+    #[test]
+    fn an_agreement_named_in_its_choices_is_accepted_and_years_of_experience_are_no_cutoff() {
+        let mut a = answers();
+        a.standing.arbitration = true;
+        let yes = "Yes, I agree to the terms of the Arbitration Agreement.";
+        let ask = |refusal: &str| Question {
+            title: "Do you agree to the terms of the Arbitration Agreement?".into(),
+            kind: Kind::Choice {
+                options: vec![yes.into(), refusal.into()],
+            },
+            role: None,
+        };
+        let plain = ask("No, I do not agree to the terms of the Arbitration Agreement.");
+        assert_eq!(a.answer(&plain), Ok(Answer::Choice(yes.into())));
+        let loaded = ask("No, I do not agree and want to opt out of other terms.");
+        assert_eq!(a.answer(&loaded), Err(Unanswered::NeedsUser));
+        a.standing.arbitration = false;
+        assert_eq!(a.answer(&plain), Err(Unanswered::NeedsUser));
+
+        let years = Question {
+            title: "How many years of experience do you have (after receiving your undergraduate degree)?".into(),
+            kind: Kind::Text,
+            role: None,
+        };
+        assert!(years.decision(Standing::default()).is_none());
+    }
+
+    #[test]
+    fn a_question_about_an_old_agreement_is_a_fact_and_a_new_agreement_is_not() {
+        let decision = |title: &str| {
+            Question {
+                title: title.into(),
+                kind: Kind::YesNo,
+                role: None,
+            }
+            .decision(Standing::default())
+        };
+        for fact in [
+            "Are you prohibited by any restrictive covenants not to compete, confidentiality agreements or any other \
+             contractual obligations?",
+            "Are you subject to a non-compete agreement with your current or previous employer?",
+            "Use of Automated Tools. Would you like us to use automated tools to assist with the review?",
+        ] {
+            assert!(decision(fact).is_none(), "{fact}");
+        }
+        for agreement in [
+            "Are you subject to a non-compete agreement, and do you agree to our confidentiality agreement?",
+            "Do you agree to a non-compete and confidentiality agreement?",
+            "I certify that I am not bound by a non-compete agreement.",
+        ] {
+            assert!(decision(agreement).is_some(), "{agreement}");
         }
     }
 

@@ -22,6 +22,24 @@ pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<
     newest(email, query, since, code).await
 }
 
+/// The code in the mails to `email` that match the Gmail search `query` and arrived after `since`.
+/// Waits for the mail to arrive. `None` when no code came in time, when two mails hold different
+/// codes, or when `email` is not a connected Gmail account that can read mail.
+pub(crate) async fn only_code(email: &str, query: &str, since: Timestamp) -> Result<Option<String>, String> {
+    let Some(token) = read_token(email).await? else {
+        return Ok(None);
+    };
+    let deadline = Timestamp::now() + CODE_WAIT;
+    while Timestamp::now() < deadline {
+        let codes = found(&token, query, since, code).await?;
+        if let Some(first) = codes.first() {
+            return Ok(codes.iter().all(|other| other == first).then(|| first.clone()));
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    Ok(None)
+}
+
 /// The unique link that `wanted` accepts in a mail to `email` that matches the Gmail search
 /// `query` and arrived after `since`. Waits for the mail to arrive. `None` when `email` is not a
 /// connected Gmail account that can read mail, or no such link came in time.
@@ -259,27 +277,39 @@ async fn newest(
     let Some(token) = read_token(email).await? else {
         return Ok(None);
     };
-    let search = format!(
-        "{MESSAGES}?maxResults=5&q={}",
-        crate::http::form_encoded(&format!("{query} newer_than:1h"))
-    );
     let deadline = Timestamp::now() + CODE_WAIT;
     while Timestamp::now() < deadline {
-        let found = google::call(&token, "GET", &search, None).await?;
-        for id in found["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["id"].as_str())
-        {
-            let message = google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?;
-            if let Some(found) = after(&message, since, &read) {
-                return Ok(Some(found));
-            }
+        if let Some(newest) = found(&token, query, since, &read).await?.into_iter().next() {
+            return Ok(Some(newest));
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
     Ok(None)
+}
+
+/// What `read` finds in each mail that arrived after `since`, the newest first.
+async fn found(
+    token: &crate::credentials::Password,
+    query: &str,
+    since: Timestamp,
+    read: impl Fn(&Value) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    let search = format!(
+        "{MESSAGES}?maxResults=5&q={}",
+        crate::http::form_encoded(&format!("{query} newer_than:1h"))
+    );
+    let listed = google::call(token, "GET", &search, None).await?;
+    let mut all = Vec::new();
+    for id in listed["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+    {
+        let message = google::call(token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?;
+        all.extend(after(&message, since, &read));
+    }
+    Ok(all)
 }
 
 /// An outgoing email to save into Gmail's Drafts folder. Maverick never sends it directly.
