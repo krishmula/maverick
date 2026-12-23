@@ -2125,28 +2125,19 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     let most = number("MAVERICK_E2E_SURVEY_MOST").unwrap_or(usize::MAX);
     let at_once = number("MAVERICK_E2E_SURVEY_AT_ONCE").unwrap_or(1);
 
-    let (bridge, connection, _running) = if std::env::var_os("MAVERICK_E2E_SURVEY_REAL").is_some() {
+    let (bridge, _running) = if std::env::var_os("MAVERICK_E2E_SURVEY_REAL").is_some() {
         let socket = maverick_core::socket_path().unwrap();
         let _ = fs::remove_file(&socket);
         let bridge = Bridge::new();
-        let mut states = bridge.subscribe();
         tokio::spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
-        let connection = loop {
-            if let BrowserState::Connected { tabs } = &*states.borrow()
-                && let Some(tab) = tabs.first()
-            {
-                break tab.connection;
-            }
-            states.changed().await.unwrap();
-        };
-        (bridge, connection, None)
+        (bridge, None)
     } else {
         let mut running = launch("data:text/html,<title>First</title>");
-        let tabs = wait_for(&mut running.states, "the tab listed", |tabs| {
+        wait_for(&mut running.states, "the tab listed", |tabs| {
             titled(tabs, "First").is_some()
         })
         .await;
-        (running.bridge.clone(), tabs[0].connection, Some(running))
+        (running.bridge.clone(), Some(running))
     };
 
     let waiting: VecDeque<String> = list
@@ -2184,6 +2175,8 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                     }
                     (Err(_), None) => (*answers).clone(),
                 };
+                // The extension reconnects at times, so each posting takes the connection of now.
+                let connection = connected(&bridge).await;
                 let line = survey_one(&bridge, connection, &posting, &answers).await;
                 if line["sent"] == "confirmed"
                     && let Some(database) = &database
@@ -2219,6 +2212,25 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     }
 }
 
+/// The browser's connection, once it has held for two seconds.
+async fn connected(bridge: &Bridge) -> bridge::ConnectionId {
+    let states = bridge.subscribe();
+    let now = || match &*states.borrow() {
+        BrowserState::Connected { tabs } => tabs.first().map(|tab| tab.connection),
+        _ => None,
+    };
+    loop {
+        let first = now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if let Some(connection) = first.filter(|_| now() == first) {
+            return connection;
+        }
+    }
+}
+
+/// One submit shows at a time, as in the app.
+static SUBMIT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Opens one posting in a background tab, fills it, closes the tab and says what happened.
 /// With `MAVERICK_E2E_SURVEY_SUBMIT` set, a form with nothing held for the user is submitted.
 async fn survey_one(
@@ -2227,6 +2239,7 @@ async fn survey_one(
     posting: &str,
     answers: &Answers,
 ) -> serde_json::Value {
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     let wait = Duration::from_secs(300);
@@ -2299,21 +2312,23 @@ async fn survey_one(
             line["fields"] = json!(fields);
             if report.end == End::Sent {
                 line["sent"] = json!("confirmed");
-            } else if resolved.auto_submits() && report.held_for_the_user().is_none() && approved.into_inner() {
-                submit = Some(resolved);
+            } else if resolved.auto_submits() && report.held_for_the_user().is_none() && approved.load(Ordering::SeqCst)
+            {
+                submit = Some((resolved, report));
             }
         }
     }
     // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
     // posting: only a form with nothing held for the user, with the tab in front.
-    if let Some(system) = submit {
+    if let Some((system, mut report)) = submit {
+        let _turn = SUBMIT_TURN.lock().await;
         let forward = Command::ActivateTab {
             tab_id: tab.tab.id,
             window_id: tab.tab.window_id,
         };
         let _ = bridge.request(connection, &forward).await;
         let began = Instant::now();
-        let sent = system.submit(&page).await;
+        let sent = system.submit_completed(&page, answers, &mut report, &approved).await;
         line["submit_seconds"] = json!(began.elapsed().as_secs_f64());
         line["sent"] = json!(match &sent {
             Ok(Sent::Confirmed) => "confirmed".to_owned(),
@@ -2442,9 +2457,21 @@ const SUBMIT_FORM: &str = r#"<!doctype html><title>Apply</title>
   if (location.search === "?two") {
     document.body.insertAdjacentHTML("beforeend", '<button type="button" id="other">Submit</button>');
   }
+  // The form moves under the mouse, so the first press gives no click on the button.
+  if (location.search === "?moves") {
+    document.getElementById("submit").addEventListener("mousedown", () => {
+      document.getElementById("form").insertAdjacentHTML("afterbegin", '<div style="height: 200px"></div>');
+    }, { once: true });
+  }
   for (const button of document.querySelectorAll("button")) {
     button.addEventListener("click", () => {
       window.presses += 1;
+      if (location.search === "?stuck" || (location.search === "?saving" && window.presses < 3)) {
+        document.body.insertAdjacentHTML("beforeend", `<div id="toast"><div role="alert">We're updating your forms
+          (e.g. uploading files), please try again when they're finished.</div></div>`);
+        setTimeout(() => document.getElementById("toast").remove(), window.presses === 1 ? 100 : 1200);
+        return;
+      }
       setTimeout(() => {
         if (location.search === "?limit") {
           document.body.insertAdjacentHTML("beforeend", `<div role="alert">We couldn't submit your application
@@ -2483,6 +2510,20 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     page.navigate(&form).await.unwrap();
     assert!(System::Ashby.shows_submit(&page).await.unwrap());
     assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+
+    page.navigate(&format!("{form}?saving")).await.unwrap();
+    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(presses(&page).await, 3);
+
+    page.navigate(&format!("{form}?stuck")).await.unwrap();
+    assert!(
+        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("was not sent"))
+    );
+    assert_eq!(presses(&page).await, 4);
+
+    page.navigate(&format!("{form}?moves")).await.unwrap();
+    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(presses(&page).await, 1);
 
     page.navigate(&format!("{form}?limit")).await.unwrap();
     assert!(matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("six months")));
@@ -3236,5 +3277,58 @@ async fn ashby_fills_revealed_questions_once_before_checking_consent() {
             .await
             .unwrap();
         assert_eq!(state, json!(["F-1", "No", "", 0, 0]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own_wording() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    // The markup of the live question: the radio buttons are not marked as required.
+    let url = serve(
+        r#"<title>Application</title><form>
+        <div data-field-path="email"><label for="email">Email</label><div><input type="email" id="email" required></div></div>
+        <div data-field-path="_systemfield_data_consent_ack"><fieldset>
+            <label for="_systemfield_data_consent_ack">Data Consent</label>
+            <div><p>Do you agree to allow Example Co to contact you about job opportunities for up to 2 years?</p>
+            <p><a href="https://example.com/privacy">Recruiting Privacy Policy</a></p></div>
+            <div><span><input type="radio" id="ack-0" name="ack"></span><label for="ack-0">I agree</label></div>
+            <div><span><input type="radio" id="ack-1" name="ack"></span><label for="ack-1">No, I do not agree</label></div>
+        </fieldset></div>
+        </form>"#,
+    )
+    .await;
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    for (leave, extra, agreed) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let answers: Answers = serde_json::from_value(json!({
+            "name":"Ada Example", "email":"ada@example.com", "phone":"5550100", "resume":"/nowhere/Ada.pdf",
+            "standing": { "agrees_to_terms": true, "privacy": true, "future_contact": leave }
+        }))
+        .unwrap();
+        page.navigate(&url).await.unwrap();
+        if extra {
+            page.evaluate(
+                "document.querySelector('p').insertAdjacentHTML('afterend', '<p>You also agree to marketing.</p>')",
+            )
+            .await
+            .unwrap();
+        }
+        let report = ashby::fill_application(&page, &answers, described.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.held_for_the_user().is_none(), agreed, "{report:?}");
+        let ticked = page
+            .evaluate("[document.getElementById('ack-0').checked, document.getElementById('ack-1').checked]")
+            .await
+            .unwrap();
+        assert_eq!(ticked, json!([agreed, false]));
     }
 }

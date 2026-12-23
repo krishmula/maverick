@@ -397,6 +397,10 @@ impl System {
         } else {
             None
         };
+        if self == Self::Ashby {
+            ashby::saved(page).await?;
+            page.evaluate(ashby::WATCH_PRESS).await?;
+        }
         let since = jiff::Timestamp::now();
         if !page
             .click_if(&button, || may_submit.load(Ordering::SeqCst))
@@ -410,6 +414,8 @@ impl System {
                 if ({confirmation}) return "confirmed";
 
                 const text = document.body?.innerText ?? "";
+                if (window.__maverickSaving) return {saving}.test(text) ? "waiting" : "dropped";
+                if (window.__maverickLanded === false && performance.now() - window.__maverickPressedAt > 2000) return "dropped";
                 if (/(security|verification) code/i.test(text)) return "code";
                 const solved = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
                     .some((el) => (el.value ?? "").trim().length > 0);
@@ -457,11 +463,13 @@ impl System {
             confirmation = self.confirmation(),
             eightfold = self == Self::Eightfold,
             refused = eightfold::REFUSED,
+            saving = ashby::SAVING,
         );
         let name = self.name();
-        let deadline = Instant::now() + CONFIRM_WAIT;
+        let mut deadline = Instant::now() + CONFIRM_WAIT;
 
         let mut entered_code = false;
+        let mut presses = 1;
         while Instant::now() < deadline {
             tokio::time::sleep(CONFIRM_GAP).await;
             let state = match page.evaluate(&look).await {
@@ -495,6 +503,28 @@ impl System {
                     ));
                 }
                 "confirmed" => return Ok(Sent::Confirmed),
+                // Ashby said that it did not take the press, or the click never reached the button.
+                // Nothing was sent, so another press cannot send twice.
+                "dropped" => {
+                    if presses == MOST_PRESSES {
+                        return Ok(Sent::Unconfirmed(
+                            "Ashby did not take any press of Submit, so the application was not sent. Submit it in \
+                             the tab yourself."
+                                .into(),
+                        ));
+                    }
+                    ashby::saved(page).await?;
+                    page.evaluate(ashby::WATCH_PRESS).await?;
+                    if !page
+                        .click_if(&button, || may_submit.load(Ordering::SeqCst))
+                        .await
+                        .map_err(during("pressing Submit again"))?
+                    {
+                        return Ok(Sent::Unconfirmed("Approval was withdrawn before submission.".into()));
+                    }
+                    presses += 1;
+                    deadline = Instant::now() + CONFIRM_WAIT;
+                }
                 "challenge" => {
                     return Ok(Sent::Unconfirmed(format!(
                         "Maverick pressed Submit, and {name} shows a check that you are human. Solve it in the tab."
@@ -768,6 +798,8 @@ pub enum Sent {
 
 /// How long an application system gets to confirm a submission.
 const CONFIRM_WAIT: Duration = Duration::from_secs(60);
+/// How often Maverick presses Submit when Ashby drops the press.
+const MOST_PRESSES: u32 = 4;
 const CONFIRM_GAP: Duration = Duration::from_millis(500);
 
 /// Where a fill ended.
