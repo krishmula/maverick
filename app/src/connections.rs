@@ -568,14 +568,14 @@ impl Connections {
             .child(ui::caps("open tabs").text_color(palette.muted))
             .child(stepper(
                 "limit-open-tabs",
-                "most open tabs",
+                "active application tabs",
                 self.limits.open_tabs.to_string(),
                 palette,
                 cx,
                 |this, up, cx| this.change_limits(|limits| limits.step_open_tabs(up), cx),
             ))
             .child(said(
-                "Maverick opens no new form while this many are open, those waiting for you included.",
+                "This limits tabs Maverick is working on. Tabs in Needs You do not count.",
             ))
             .child(ui::caps("listing age").text_color(palette.muted))
             .child(stepper(
@@ -1765,7 +1765,32 @@ impl Connections {
                     );
             }
         }
+        let minutes = self.browser.read(cx).idle_minutes;
+        let mut choices = h_flex().gap_2();
+        for value in crate::browser::IDLE_MINUTES {
+            let label = if value == 0 {
+                "Never".to_owned()
+            } else {
+                format!("{value} min")
+            };
+            let face = if value == minutes {
+                ui::primary_face(&label, None, palette)
+            } else {
+                ui::quiet_face(&label, palette)
+            };
+            choices = choices.child(
+                ui::button(("needs-you-timeout", value), label, face).on_click(cx.listener(move |this, _, _, cx| {
+                    this.browser
+                        .update(cx, |browser, cx| browser.set_idle_minutes(value, cx));
+                })),
+            );
+        }
         section
+            .child(ui::caps("Needs You · unload inactive tabs after").text_color(palette.muted))
+            .child(choices)
+            .child(
+                ui::serif("Maverick keeps active tabs and forms it cannot restore loaded.").text_color(palette.muted),
+            )
     }
 
     /// The auto-apply switch. Without a data directory there is nothing to switch.
@@ -2430,7 +2455,11 @@ mod tests {
             assert_eq!(window.find("auto-apply-score").label(), Some("lowest score 80"));
             assert_eq!(maverick_core::auto::Scope::load(&database).min_score, 80);
             for (limit, before, after) in [
-                ("limit-open-tabs", "most open tabs 8", "most open tabs 10"),
+                (
+                    "limit-open-tabs",
+                    "active application tabs 8",
+                    "active application tabs 10",
+                ),
                 ("limit-listing-days", "oldest listing 3 days", "oldest listing 5 days"),
                 (
                     "limit-skip-years",

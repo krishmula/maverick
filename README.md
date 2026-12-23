@@ -13,6 +13,18 @@ Maverick is built in Rust with [GPUI](https://www.gpui.rs) and connects to the C
 - **Mav.** Plan your day with TickTick tasks and Google Calendar **Blocks**.
 - **Bring your own model.** Use local coding CLIs or your own API keys from Anthropic, OpenAI, Gemini, Mistral, or OpenRouter.
 
+## Needs You
+
+Applications that need input or review move here immediately. The queue keeps working.
+
+In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds. It can unload blank sign-in forms and simple one-page forms on sites the extension can read. It leaves active tabs, multi-page applications, file uploads, unsupported controls and uncertain submissions alone. These tabs can still use memory while the queue runs.
+
+When you reopen an unloaded tab, the extension restores its temporary copy of the form. If you close the tab or restart the browser, choose **Reopen application** in **Needs You**. If the browser reopened the tab itself, review it first. **Restore answers** can replace values in that tab. Neither action submits the application.
+
+Maverick keeps application-specific model answers and supported edits in its local SQLite database. It reuses the original resume and transcript paths, reads your current standard answers and applies your edits last, including fields you cleared. It matches field identifiers and wording before restoring values. Recording a submission or choosing **Skip** removes the application’s saved answers.
+
+Manual edits are saved while Maverick is connected, on forms the extension can read. Custom widgets, fields without stable identifiers and labels, and changes inside embedded frames may need to be entered again. Passwords and verification codes are excluded. Check the form before choosing **Let Maverick finish**.
+
 ## Install
 
 Requires macOS 11+ (Apple silicon or Intel) and Chrome 116+ (or Arc, Brave, Vivaldi, Edge, or Chromium).

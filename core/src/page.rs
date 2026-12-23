@@ -87,6 +87,7 @@ impl Key {
 }
 
 pub struct Page {
+    pub draft: Option<crate::application_answers::Draft>,
     bridge: Arc<Bridge>,
     connection: ConnectionId,
     tab_id: i32,
@@ -160,6 +161,7 @@ impl Page {
     /// Chrome shows its debugging bar from here until `detach`.
     pub async fn attach(bridge: Arc<Bridge>, tab: &Tab) -> Result<Self, PageError> {
         let page = Self {
+            draft: None,
             unread: Mutex::new(bridge.events()),
             bridge,
             connection: tab.connection,

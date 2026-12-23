@@ -66,6 +66,19 @@ pub enum Command {
     /// Opens a tab in the Maverick group for a posting's application.
     #[serde(rename = "tabs.createApplication")]
     OpenApplicationTab { url: String, active: bool },
+    /// Only one-page applications and untouched sign-in pages may be unloaded.
+    #[serde(rename = "tabs.wait", rename_all = "camelCase")]
+    WaitForInput { tab_id: i32, minutes: usize, sign_in: bool },
+    #[serde(rename = "tabs.track", rename_all = "camelCase")]
+    TrackAnswers {
+        tab_id: i32,
+        draft_id: i64,
+        edits: Vec<crate::application_answers::Edit>,
+    },
+    #[serde(rename = "tabs.forget", rename_all = "camelCase")]
+    ForgetAnswers { tab_id: i32 },
+    #[serde(rename = "tabs.timeout")]
+    SetTimeout { minutes: usize },
     /// Says whether a tab's page has an element. It works only on sites the extension may read.
     #[serde(rename = "tabs.has", rename_all = "camelCase")]
     HasElement { tab_id: i32, selector: String },
@@ -113,6 +126,11 @@ struct Request<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FromBrowser {
+    #[serde(rename_all = "camelCase")]
+    Edit {
+        draft_id: i64,
+        edit: crate::application_answers::Edit,
+    },
     Hello {
         version: String,
     },
@@ -168,6 +186,7 @@ struct Connection {
 
 #[derive(Default)]
 struct Inner {
+    edits: Option<mpsc::UnboundedSender<(i64, crate::application_answers::Edit)>>,
     last_request: u64,
     last_connection: ConnectionId,
     connections: BTreeMap<ConnectionId, Connection>,
@@ -229,6 +248,13 @@ impl Bridge {
 
     pub fn subscribe(&self) -> watch::Receiver<BrowserState> {
         self.state.subscribe()
+    }
+
+    /// The single ordered stream of edits from application tabs.
+    pub fn application_edits(&self) -> mpsc::UnboundedReceiver<(i64, crate::application_answers::Edit)> {
+        let (send, receive) = mpsc::unbounded_channel();
+        self.lock().edits = Some(send);
+        receive
     }
 
     /// Debugger events from every tab, starting now.
@@ -350,6 +376,11 @@ impl Bridge {
             return false;
         };
         match message {
+            FromBrowser::Edit { draft_id, edit } => {
+                if let Some(edits) = &inner.edits {
+                    let _ = edits.send((draft_id, edit));
+                }
+            }
             FromBrowser::Hello { version } => {
                 source.extension = Some(version.clone());
                 if version != crate::extension::version() && !self.asked_reload.swap(true, Ordering::Relaxed) {

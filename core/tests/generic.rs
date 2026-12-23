@@ -666,7 +666,7 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
             Ok(format!("{answer:?}"))
         }
     }
-    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let (_bridge, mut page, scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let text =
         |name: &str, label: &str| json!({"label":label, "required":true, "fields":[{"name":name,"type":"input_text"}]});
     let form = greenhouse::form(&json!({
@@ -687,6 +687,11 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
         background: vec!["Built Python tools and wrote SQL joins.".into()],
         ..sample_answers()
     };
+    use maverick_core::application_answers::Draft;
+    let database = scratch.path().join("applications.db");
+    let mut answers = answers;
+    page.draft = Some(Draft::load(&database, "example", &mut answers, false).unwrap());
+    let original = form.clone();
     let report = apply::fill_form_with(&page, &answers, form, &controls, |instructions, request, count| {
         let reply = |value: Option<&str>| ModelAnswer {
             answer: value.map(str::to_owned),
@@ -745,6 +750,21 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     assert!(
         matches!(&report.outcomes[4].result, FieldResult::Left(why) if why.to_string().contains("No employee number"))
     );
+    assert!(report.held_for_the_user().is_some());
+
+    // A fresh fill for review replays the validated essay and every selected option.
+    // The unresolved fields must not cause a new model request.
+    page.draft = Some(Draft::load(&database, "example", &mut answers, true).unwrap());
+    let restored = Controls(Mutex::new(Vec::new()));
+    let report = apply::fill_form_with(&page, &answers, original, &restored, |_, _, _| {
+        std::future::ready(Err("unexpected model call during restore".into()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.model_problem, None);
+    let entries = restored.0.lock().unwrap();
+    assert!(entries.contains(&("python".into(), Answer::Text("I developed Python tools.".into()))));
+    assert!(entries.contains(&("tech[]".into(), Answer::Choices(vec!["SQL".into(), "Python".into()]))));
     assert!(report.held_for_the_user().is_some());
 }
 

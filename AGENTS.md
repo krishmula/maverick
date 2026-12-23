@@ -21,8 +21,11 @@ _Avoid_: approvals, decision board, jobs list
 Maverick's application filler. It uses what it knows about a platform when it recognizes one and can also work through unfamiliar forms.
 
 **Queue**:
-Postings the user set aside in the Jobs tab to apply to together, plus those Maverick is applying to or waits on the user for. Run queue applies to the set-aside ones at once.
+Postings the user set aside in the Jobs tab to apply to together, plus those Maverick is applying to. Run queue applies to the set-aside ones at once.
 _Avoid_: batch
+
+**Needs You**:
+The Jobs tab section for applications that need the user's input or review. Other applications keep moving through the queue.
 
 **Errors**:
 The Jobs tab list of approved postings Maverick could not apply to, such as a closed posting or a site it cannot fill. Approving one again tries again.
