@@ -898,6 +898,21 @@ where
 {
     let fields = &form.fields;
     let mut planned: Vec<_> = fields.iter().map(|field| answers.answer(&field.question)).collect();
+    let mut sources = vec![Source::StandardAnswer; fields.len()];
+    if let Some(draft) = &page.draft {
+        for (i, field) in fields.iter().enumerate() {
+            if field.held && (draft.restoring || !draft.edits.is_empty()) {
+                planned[i] = Err(Unanswered::Held);
+            } else if planned[i].is_err()
+                && !matches!(planned[i], Err(Unanswered::NeedsUser))
+                && field.question.decision(answers.standing).is_none()
+                && let Some((answer, source)) = draft.previous(field)
+            {
+                planned[i] = Ok(answer);
+                sources[i] = source;
+            }
+        }
+    }
     let mut results = vec![FieldResult::Left(Unanswered::NoRule); fields.len()];
     // A resume upload may populate or redraw the rest of the page.
     let mut order: Vec<_> = (0..fields.len()).collect();
@@ -924,7 +939,7 @@ where
             continue;
         }
         results[i] = match &planned[i] {
-            Ok(answer) => entered(system, page, &fields[i], answer, Source::StandardAnswer).await?,
+            Ok(answer) => entered(system, page, &fields[i], answer, sources[i].clone()).await?,
             Err(Unanswered::NeedsUser) => FieldResult::Left(Unanswered::NeedsUser),
             Err(_) if fields[i].held => FieldResult::Left(Unanswered::Held),
             Err(why) => FieldResult::Left(why.clone()),
@@ -965,6 +980,9 @@ where
     // First ask about every unresolved field. One fresh look at the page and one recovery
     // attempt are enough. Never repeat successful entries or advance the page in this loop.
     for recovery in [false, true] {
+        if page.draft.as_ref().is_some_and(|draft| draft.restoring) {
+            break;
+        }
         let pending: Vec<_> = fields
             .iter()
             .enumerate()
@@ -1070,6 +1088,11 @@ where
                     continue;
                 }
             };
+            if let Some(draft) = &page.draft {
+                draft
+                    .remember(field, &stated, written)
+                    .map_err(|error| FillError::UnexpectedForm(format!("Could not save the answer: {error}")))?;
+            }
             let by = if written {
                 Source::Draft { basis: reply.basis }
             } else {
@@ -1261,7 +1284,7 @@ fn is_written(question: &Question, written: bool) -> bool {
                 .any(|phrase| title.contains(phrase)))
 }
 
-fn model_value(kind: &Kind, stated: &str, written: bool, saved: Option<&Answer>) -> Result<Answer, String> {
+pub(crate) fn model_value(kind: &Kind, stated: &str, written: bool, saved: Option<&Answer>) -> Result<Answer, String> {
     let stated = if written {
         model::check_essay(stated)?
     } else {

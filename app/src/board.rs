@@ -331,8 +331,9 @@ impl Search {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Section {
     Pending,
-    /// Postings set aside for Run queue, and those Maverick is applying to or waits on the user for.
+    /// Postings set aside for Run queue, and those Maverick is applying to.
     Queue,
+    NeedsYou,
     /// Approved postings Maverick could not apply to.
     Errors,
     Submitted,
@@ -355,7 +356,7 @@ pub struct Rows {
     /// The postings marked to decide together, by link.
     marked: BTreeSet<String>,
     /// The addresses of the postings the apply queue is working on or waits on the user for.
-    active: HashSet<String>,
+    active: HashMap<String, Section>,
     /// Why Maverick could not apply to an approved posting, with what it said, by posting link.
     failures: HashMap<String, (Failure, String)>,
     /// The one kind of failure Errors shows, until the user shows them all again.
@@ -427,11 +428,11 @@ impl Rows {
     }
 
     /// The list a posting belongs in: the queue while it is set aside or being applied to,
-    /// Errors when Maverick could not apply to it, and Pending otherwise.
+    /// Needs You for input or review, Errors on failure, and Pending otherwise.
     fn section_of(&self, entry: &Entry) -> Section {
         match entry.decision {
             Some(Decision::Queued) => Section::Queue,
-            Some(Decision::Approved) if self.active.contains(&entry.address) => Section::Queue,
+            Some(Decision::Approved) if self.active.contains_key(&entry.address) => self.active[&entry.address],
             Some(Decision::Approved) if self.failures.contains_key(&entry.link) => Section::Errors,
             _ => Section::Pending,
         }
@@ -554,7 +555,7 @@ impl ListDelegate for Rows {
         let palette = Palette::of(cx);
         let selected = self.selected == Some(ix);
         let row = match self.section {
-            Section::Pending | Section::Queue | Section::Errors => {
+            Section::Pending | Section::Queue | Section::NeedsYou | Section::Errors => {
                 let entry = self.entries.get(ix.row)?;
                 let run = self.browser.read(cx).queue().get(&entry.address).cloned();
                 let tone = match (entry.decision, entry.score) {
@@ -700,6 +701,8 @@ impl ListDelegate for Rows {
             Section::Queue if searching && !self.filtered_out.is_empty() => {
                 "No posting in the queue matches the search."
             }
+            Section::NeedsYou if searching => "No posting matches the search.",
+            Section::NeedsYou => "No applications need your input or review.",
             Section::Queue => "The queue is empty. Add to queue sets a posting aside for Run queue.",
             Section::Errors if self.failure_filter.is_some() => "No posting failed this way.",
             Section::Errors => "Maverick applied to every posting you approved, or is still at it.",
@@ -791,7 +794,7 @@ impl Board {
             search: Search::default(),
             selected: None,
             marked: BTreeSet::new(),
-            active: HashSet::new(),
+            active: HashMap::new(),
             failures: HashMap::new(),
             failure_filter: None,
             scored: HashMap::new(),
@@ -877,6 +880,7 @@ impl Board {
             _subscriptions,
         };
         board.replace(data, window, cx);
+        board.follow_runs(window, cx);
         board
     }
 
@@ -1439,20 +1443,26 @@ impl Board {
     /// Keeps the lists in step with the apply queue: a posting moves to the queue while Maverick
     /// works on it, and to Errors when Maverick could not apply to it.
     fn follow_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (active, failed): (HashSet<String>, Vec<(String, Failure, String)>) = {
+        let (active, failed) = {
             let runs = self.browser.read(cx).queue().runs();
             let active = runs
                 .iter()
                 .filter(|run| !matches!(run.step, Step::Failed(..) | Step::Applied))
-                .map(|run| run.address.clone())
-                .collect();
+                .map(|run| {
+                    let section = match run.step {
+                        Step::NeedsYou(_) | Step::Ready => Section::NeedsYou,
+                        _ => Section::Queue,
+                    };
+                    (run.address.clone(), section)
+                })
+                .collect::<HashMap<_, _>>();
             let failed = runs
                 .iter()
                 .filter_map(|run| match &run.step {
                     Step::Failed(failure, why) => Some((run.address.clone(), *failure, why.clone())),
                     _ => None,
                 })
-                .collect();
+                .collect::<Vec<_>>();
             (active, failed)
         };
         let rows = self.list.read(cx).delegate();
@@ -1580,6 +1590,7 @@ impl Board {
         }
         self.browser.update(cx, |browser, cx| match decision {
             Some(Decision::Approved) if fillable => browser.enqueue(role, address, &company, cx),
+            Some(Decision::Skipped) => browser.skip_application(&address, cx),
             _ => browser.withdraw(&address, cx),
         });
     }
@@ -1988,9 +1999,10 @@ impl Board {
     fn toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let rows = self.list.read(cx).delegate();
         let section = rows.section;
-        let (pending, queued, errors) = (
+        let (pending, queued, needs_you, errors) = (
             rows.count(Section::Pending),
             rows.count(Section::Queue),
+            rows.count(Section::NeedsYou),
             rows.count(Section::Errors),
         );
         let sent = rows.submitted.len();
@@ -2040,7 +2052,7 @@ impl Board {
                         .into_any_element()
                 })
                 .collect(),
-            Section::Pending | Section::Queue => Order::ALL
+            Section::Pending | Section::Queue | Section::NeedsYou => Order::ALL
                 .into_iter()
                 .map(|order| {
                     let word = order.word();
@@ -2073,6 +2085,7 @@ impl Board {
         };
         h_flex()
             .flex_none()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .px(px(14.))
@@ -2097,6 +2110,15 @@ impl Board {
                     section == Section::Queue,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.show(Section::Queue, window, cx))),
+            )
+            .child(
+                tab(
+                    "board-needs-you",
+                    format!("Needs You · {needs_you}"),
+                    format!("needs you {needs_you}"),
+                    section == Section::NeedsYou,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.show(Section::NeedsYou, window, cx))),
             )
             .child(
                 tab(
@@ -2279,14 +2301,10 @@ impl Board {
         let queue = browser.queue();
         let parallel = queue.parallel();
         let count = |pick: fn(&Step) -> bool| queue.runs().iter().filter(|run| pick(&run.step)).count();
-        let (running, waiting, yours) = (
-            count(Step::is_running),
-            count(|step| *step == Step::Queued),
-            count(|step| matches!(step, Step::NeedsYou(_) | Step::Ready)),
-        );
+        let (running, waiting) = (count(Step::is_running), count(|step| *step == Step::Queued));
         let mut controls = Vec::new();
         if !queue.runs().is_empty() {
-            let status = format!("{running} running · {waiting} queued · {yours} yours");
+            let status = format!("{running} running · {waiting} queued");
             controls.push(
                 ui::caps(status.clone())
                     .id("queue-status")
@@ -2428,6 +2446,12 @@ impl Board {
             (Some(Decision::Skipped), _) => "skipped.",
             (Some(Decision::Approved), None) => "approve again to apply.",
             (_, Some(Step::Queued)) => "waits for a free slot.",
+            (_, Some(Step::Opening | Step::Filling)) if run.as_ref().is_some_and(|run| run.recoverable) => {
+                "restoring answers for review. maverick will not submit."
+            }
+            (_, Some(Step::NeedsYou(_))) if run.as_ref().is_some_and(|run| run.tab.is_none()) => {
+                "reopen to restore your answers."
+            }
             (_, Some(Step::Opening | Step::Filling)) => "filling the application.",
             (_, Some(Step::Submitting)) => "submitting.",
             (_, Some(Step::NeedsYou(_) | Step::Ready)) => "your turn, then f hands it back.",
@@ -2463,12 +2487,28 @@ impl Board {
             && run
                 .as_ref()
                 .is_some_and(|run| run.tab.is_some() && matches!(run.step, Step::NeedsYou(_) | Step::Ready));
-        let primary = if reviewable {
+        let reopen = marked == 0
+            && run
+                .as_ref()
+                .is_some_and(|run| run.tab.is_none() && matches!(run.step, Step::NeedsYou(_)));
+        let primary = if reviewable || reopen {
             Some(
                 ui::button(
                     "review-run",
-                    "Review in Chrome",
-                    ui::primary_face("review in chrome", Some("enter"), palette),
+                    if reopen {
+                        "Reopen application"
+                    } else {
+                        "Review in Chrome"
+                    },
+                    ui::primary_face(
+                        if reopen {
+                            "reopen application"
+                        } else {
+                            "review in chrome"
+                        },
+                        Some("enter"),
+                        palette,
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_tab(cx)))
                 .into_any_element(),
@@ -2544,6 +2584,7 @@ impl Board {
                 h_flex()
                     .flex_none()
                     .gap_3()
+                    .flex_wrap()
                     .px_4()
                     .py(px(10.))
                     .min_h(px(46.))
@@ -2551,6 +2592,22 @@ impl Board {
                     .border_t_1()
                     .border_color(palette.line)
                     .children(primary)
+                    .children(
+                        (reviewable && run.as_ref().is_some_and(|run| run.recoverable)).then(|| {
+                            ui::button(
+                                "restore-answers",
+                                "Restore answers",
+                                ui::quiet_face("restore answers", palette),
+                            )
+                            .tip("Refill this form with saved answers for review. This can replace text in the tab.")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(entry) = this.selected_entry(cx).cloned() {
+                                    this.browser
+                                        .update(cx, |browser, cx| browser.restore_tab(&entry.address, cx));
+                                }
+                            }))
+                        }),
+                    )
                     .children(reviewable.then(|| {
                         ui::button(
                             "finish-run",
@@ -3682,6 +3739,23 @@ mod tests {
             shown(cx),
             ("High but not ready, Ready".into(), Some("High but not ready".into()), 2)
         );
+        browser.update(cx, |browser, cx| {
+            browser.set_run_step(0, Step::Ready, cx);
+            browser.set_run_step(1, Step::NeedsYou("Sign in".into()), cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("board-queue").label(), Some("Queue · 0"));
+            assert_eq!(window.find("board-needs-you").label(), Some("Needs You · 2"));
+            window.click("board-needs-you", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(shown(cx).0, "High but not ready, Ready");
+        browser.update(cx, |browser, cx| browser.set_run_step(1, Step::Filling, cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx).0, "Ready");
         cx.update_window(window, |_, window, cx| {
             window.click("board-pending", cx);
             window.render_frame(cx);
