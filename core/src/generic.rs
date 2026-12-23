@@ -299,8 +299,9 @@ async fn fill_steps(
     let mut clicked_buttons: HashSet<(String, String)> = HashSet::new();
     let mut opened_iframes: HashSet<String> = HashSet::new();
     let mut screens_filled: usize = 0;
-    // Screens whose only fields sit beside a posting, such as the site's job search.
-    let mut beside_the_form: HashSet<String> = HashSet::new();
+    // What came of each screen Maverick could answer nothing on. It counts unless the screen turns
+    // out to be a posting.
+    let mut unanswered_screens: HashMap<String, Option<Report>> = HashMap::new();
 
     let end = 'screens: {
         for _ in 0..MOST_SCREENS {
@@ -368,7 +369,12 @@ async fn fill_steps(
             let fingerprint = snapshot.fingerprint();
             let screen_id = screen_key(&snapshot);
             let pass_count = passes_on_screen.get(&screen_id).copied().unwrap_or(0);
-            let has_fields = !snapshot.fields.is_empty() && !beside_the_form.contains(&screen_id);
+            // Checked on each look, because a site can draw its Apply button after its search box.
+            let beside_a_posting = unanswered_screens.contains_key(&screen_id) && only_beside_a_posting(&snapshot);
+            if beside_a_posting {
+                unanswered_screens.insert(screen_id.clone(), None);
+            }
+            let has_fields = !snapshot.fields.is_empty() && !beside_a_posting;
             let has_new_fields = snapshot
                 .fields
                 .iter()
@@ -409,8 +415,8 @@ async fn fill_steps(
                     processed_fields.insert(field_key(&screen_id, field));
                 }
                 *passes_on_screen.entry(screen_id.clone()).or_default() += 1;
-                if pass_count == 0 && failed == 0 && only_beside_a_posting(&snapshot, &report) {
-                    beside_the_form.insert(screen_id);
+                if pass_count == 0 && failed == 0 && open == 0 && !report.outcomes.iter().any(holds_an_answer) {
+                    unanswered_screens.insert(screen_id, Some(report));
                     continue;
                 }
                 merge_report(&mut whole, report);
@@ -527,7 +533,11 @@ async fn fill_steps(
                         };
                     }
                     let opening = !has_fields && screens_filled == 0;
-                    match may_press(button, opening, names_a_later_review(&snapshot.step_lists)) {
+                    match may_press(
+                        button,
+                        opening,
+                        names_a_later_review(&snapshot.step_lists) || sends_only_with_submit(&snapshot.url),
+                    ) {
                         Press::Allowed => {}
                         Press::MayBeTheLastStep => {
                             break 'screens End::Stopped(format!(
@@ -633,6 +643,9 @@ async fn fill_steps(
         End::Stopped("Maverick hit its page limit before reaching the end of the application. Review the tab.".into())
     };
 
+    for report in unanswered_screens.into_values().flatten() {
+        merge_report(&mut whole, report);
+    }
     whole.end = if matches!(end, End::Page) && !whole.outcomes.iter().any(holds_an_answer) {
         End::Stopped("Maverick did not find a field it could fill on this page. Check it in the tab.".into())
     } else {
@@ -856,16 +869,16 @@ fn holds_an_answer(outcome: &apply::Outcome) -> bool {
     )
 }
 
-/// True when the fields on a page are not an application: Maverick answered none of them, none is
-/// required or takes a file, and the page offers to open the application. Job sites keep a search
-/// box and a share link beside a posting, and there "Apply" opens the form instead of sending it.
-fn only_beside_a_posting(snapshot: &Snapshot, report: &Report) -> bool {
+/// True when the fields on a page Maverick could answer nothing on are not an application: they are
+/// few, none is required or takes a file, and the page offers to open the application. Job sites
+/// keep a search box and a share link beside a posting, and there "Apply" opens the form instead of
+/// sending it.
+fn only_beside_a_posting(snapshot: &Snapshot) -> bool {
     snapshot.fields.len() <= MOST_FIELDS_BESIDE_A_POSTING
         && snapshot
             .fields
             .iter()
             .all(|field| !field.required && field.widget != "file" && field.widget != "email")
-        && !report.outcomes.iter().any(holds_an_answer)
         && snapshot.buttons.iter().any(|button| has_word(&button.text, "apply"))
         && !snapshot
             .buttons
@@ -1170,6 +1183,13 @@ fn is_advance_button(label: &str) -> bool {
 /// "Review and submit" is a Submit: `is_final_submit` takes it first.
 fn leads_to_review(label: &str) -> bool {
     starts_with_any(label, &["review"])
+}
+
+/// True on Oracle's candidate site, on its own host or a company's. Every step there but the last
+/// ends in Next, and the last one in Submit.
+fn sends_only_with_submit(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.starts_with("https://") && path.contains("/hcmUI/CandidateExperience/") && path.contains("/apply/")
 }
 
 /// What the code answers when the model asks for a button.
@@ -1874,7 +1894,7 @@ async fn enter_text(page: &Page, locator: &Locator, text: &str, contenteditable:
         }
         match expect_value(page, locator, text).await {
             Ok(shown) => return Ok(shown),
-            Err(Problem::Shows(shown)) if same_phone(&shown, text) => return Ok(shown),
+            Err(Problem::Shows(shown)) if same_phone(&shown, text) || same_amount(&shown, text) => return Ok(shown),
             Err(_) => {}
         }
     }
@@ -1902,11 +1922,27 @@ async fn enter_text(page: &Page, locator: &Locator, text: &str, contenteditable:
     );
     let shown = page.evaluate(&set_script).await?;
     let shown = shown.as_str().unwrap_or_default().to_owned();
-    if shown == text || same_phone(&shown, text) || (contenteditable && shown.contains(text.trim())) {
+    if shown == text
+        || same_phone(&shown, text)
+        || same_amount(&shown, text)
+        || (contenteditable && shown.contains(text.trim()))
+    {
         Ok(shown)
     } else {
         Err(Problem::Shows(shown))
     }
+}
+
+/// True when a site only grouped the digits of a whole number, as in "180,000" for "180000".
+fn same_amount(shown: &str, typed: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let mut groups = shown.trim().split(',');
+    let first = groups.next().unwrap_or_default();
+    digits(typed)
+        && (1..=3).contains(&first.len())
+        && digits(first)
+        && groups.all(|group| group.len() == 3 && digits(group))
+        && shown.trim().replace(',', "") == typed
 }
 
 /// True when a site redrew a phone number its own way, such as "+14155550100" for
@@ -1955,8 +1991,23 @@ async fn enter_checkbox(page: &Page, locator: &Locator, wanted: bool) -> Result<
     if current.as_bool() == Some(wanted) {
         return Ok(if wanted { "Yes" } else { "No" }.into());
     }
-    click_or_label(page, locator).await?;
     let target = if wanted { "true" } else { "false" };
+    // A site that draws its own box hides the real one, and the middle of its label can be a link
+    // that opens the terms. The real box takes a click of its own.
+    let hidden = format!(
+        r#"(() => {{
+            const el = {el};
+            if (el?.tagName !== "INPUT" || el.type !== "checkbox" || !el.closest("label")?.querySelector("a, button")) return false;
+            const box = el.getBoundingClientRect();
+            if (box.width > 0 && box.height > 0 && getComputedStyle(el).opacity !== "0") return false;
+            el.click();
+            return true;
+        }})()"#,
+        el = locator.as_script(),
+    );
+    if page.evaluate(&hidden).await? != true {
+        click_or_label(page, locator).await?;
+    }
     if settles(page, &format!("({checked_expr}) === {target}")).await? {
         Ok(if wanted { "Yes" } else { "No" }.into())
     } else {
@@ -3123,7 +3174,12 @@ const SCAN_PAGE_SCRIPT: &str = r##"(() => {
         const text = clean(el.value || el.textContent || el.getAttribute("aria-label"));
         if (!text || text.length > 80) continue;
         if (isActionLink && !ACTION_LINK.test(text)) continue;
-        if (el.closest("header, nav, footer") && !/\bapply\b/i.test(text)) continue;
+        // Some forms keep the buttons that move between their steps in the page's footer.
+        // A whole form inside the footer is the site's own, such as a newsletter's.
+        const edge = el.closest("header, nav, footer");
+        const moves = isBtn && !(edge && el.form && edge.contains(el.form))
+            && /^(next|continue|save (and|&) (next|continue)|review|submit)\b/i.test(text);
+        if (edge && !moves && !/\bapply\b/i.test(text)) continue;
         const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
         const dedupe = `${text.toLowerCase()}|${disabled}`;
         if (seenBtnText.has(dedupe)) continue;
@@ -3342,6 +3398,41 @@ mod tests {
             configured_in_urls(&["https://careers.example.com/jobs/42".into()]),
             None
         );
+    }
+
+    #[test]
+    fn a_grouped_number_is_the_number_typed() {
+        assert!(same_amount("180,000", "180000"));
+        assert!(same_amount("1,180,000", "1180000"));
+        for (shown, typed) in [
+            ("18,0000", "180000"),
+            ("180,000", "18000"),
+            ("1,2", "12"),
+            ("", ""),
+            ("a,bcd", "abcd"),
+        ] {
+            assert!(!same_amount(shown, typed), "{shown} is not {typed}");
+        }
+    }
+
+    #[test]
+    fn only_oracles_application_steps_prove_that_next_goes_on() {
+        let oracle = "/hcmUI/CandidateExperience/en/sites/CX_1/job/42";
+        assert!(sends_only_with_submit(&format!(
+            "https://example.fa.ocs.oraclecloud.com{oracle}/apply/email"
+        )));
+        assert!(sends_only_with_submit(&format!(
+            "https://careers.example.com{oracle}/apply/section/1?x=1"
+        )));
+        assert!(!sends_only_with_submit(&format!(
+            "https://example.fa.ocs.oraclecloud.com{oracle}"
+        )));
+        assert!(!sends_only_with_submit(
+            "https://careers.example.com/jobs/42/apply/email"
+        ));
+        assert!(!sends_only_with_submit(&format!(
+            "https://careers.example.com/apply/?next={oracle}"
+        )));
     }
 
     #[test]

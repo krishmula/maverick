@@ -517,7 +517,11 @@ impl Question {
             ]) || text
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|n| n.len() == 4 && n.starts_with("20")));
+        let resides = text
+            .replace("residing in the same household", "")
+            .contains("residing in ");
         if cutoff
+            || resides
             || has(&[
                 "unrestricted",
                 "without restriction",
@@ -529,7 +533,6 @@ impl Question {
                 "live in ",
                 "living in ",
                 "reside in ",
-                "residing in ",
                 "currently based",
                 "currently located in",
                 "within commuting",
@@ -1775,6 +1778,9 @@ mod tests {
             );
         }
         assert_eq!(a.answer(&checkbox), Ok(Answer::YesNo(true)));
+        let relatives =
+            "Do you have a relationship with any employees, including any individual residing in the same household?";
+        assert_eq!(a.answer(&choice(relatives, &["Yes", "No"])), Err(Unanswered::NoRule));
         for title in [
             "By checking this box, I consent to marketing and to the privacy policy",
             "Do you acknowledge that you have read the privacy policy and certify your answers?",

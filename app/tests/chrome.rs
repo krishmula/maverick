@@ -3352,16 +3352,21 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
         r#"<title>Example careers</title>
         <div role=dialog style="display:none"><h1>Are You Still With Us?</h1><button>Stay</button></div>
         <main id=main><h1>Backend Engineer</h1><label>Search jobs<input id=search></label>
-        <button id=open>Apply Now</button></main>
+        <button id=open hidden>Apply Now</button></main>
         <script>
         window.presses = []; window.sent = false;
+        setTimeout(() => { document.getElementById('open').hidden = false; }, 2500);
         document.getElementById('open').onclick = () => {
             presses.push('apply');
             main.innerHTML = `<h1>Your details</h1>
                 <form onsubmit="window.sent=true; return false">
                 <label>First name<input required id=first></label>
                 <label>Email<input required type=email id=email></label>
-                <button>Submit application</button></form>`;
+                <label for=terms><input required type=checkbox id=terms style="opacity:0;width:0;height:0;margin:0">
+                <span>I agree with the <a href="javascript:void presses.push('terms opened')">terms and
+                conditions</a></span></label></form>
+                <footer><button onclick="presses.push('submit')">Submit application</button>
+                <form><input type=hidden><button>Continue to newsletter</button></form></footer>`;
         };
         </script>"#,
     )
@@ -3370,6 +3375,7 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
     let answers = Answers {
         name: "Ada Example".into(),
         email: "ada@example.com".into(),
+        standing: serde_json::from_value(json!({ "agrees_to_terms": true })).unwrap(),
         ..Answers::default()
     };
     struct Headings(std::sync::Mutex<Vec<String>>);
@@ -3383,14 +3389,54 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
     let (_, report) = generic::fill_with(&page, &answers, &headings).await.unwrap();
     assert_eq!(*headings.0.lock().unwrap(), ["Backend Engineer"]);
     assert_eq!(
-        page.evaluate("[presses, first.value, email.value, sent]")
+        page.evaluate("[presses, first.value, email.value, terms.checked, sent]")
             .await
             .unwrap(),
-        json!([["apply"], "Ada", "ada@example.com", false])
+        json!([["apply"], "Ada", "ada@example.com", true, false])
     );
     assert_eq!(report.end, End::Page);
     assert!(
         report.outcomes.iter().all(|outcome| !outcome.title.contains("Search")),
         "the job search is no part of the application"
     );
+}
+
+/// Some employers' Workday sends a finished application back to the job list and reads that page's
+/// name out as an alert. That is no refusal, and a second press could send the application twice.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_workday_that_returns_to_its_job_list_is_not_pressed_again_or_called_confirmed() {
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let url = serve(
+        r#"<title>Review</title><main id=main><h1>Review</h1>
+        <button data-automation-id="pageFooterNextButton">Submit</button></main>
+        <script>
+        window.presses = 0;
+        document.querySelector('button').onclick = () => {
+            presses++;
+            main.insertAdjacentHTML('beforeend', '<div role=alert>Search for Jobs page is loaded</div>');
+            setTimeout(() => history.pushState(null, '', '?Job_Application_ID=1'), 1500);
+        };
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    let mut report = Report {
+        end: End::Review,
+        outcomes: vec![],
+        model_problem: None,
+        note: None,
+    };
+    let sent = System::Workday
+        .submit_completed(&page, &Answers::default(), &mut report, &AtomicBool::new(true))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sent, Sent::Unconfirmed(why) if why.contains("probably went through")),
+        "{sent:?}"
+    );
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
 }

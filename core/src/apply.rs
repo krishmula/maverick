@@ -412,6 +412,8 @@ impl System {
         let look = format!(
             r#"(() => {{
                 if ({confirmation}) return "confirmed";
+                // Some employers send a finished application back to their job list, with its number.
+                if ({workday} && /[?&]Job_Application_ID=/.test(location.search) && !/\/apply(\/|$)/.test(location.pathname)) return "left";
 
                 const text = document.body?.innerText ?? "";
                 if (window.__maverickSaving) return {saving}.test(text) ? "waiting" : "dropped";
@@ -448,7 +450,8 @@ impl System {
                     const refusal = messages.find(t => !before.has(t) && /^we couldn['’]t submit your application/i.test(t));
                     if (refusal) return "declined: " + refusal.slice(0, 500);
                 }}
-                const formErrors = messages.filter((t) => t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
+                // Workday reads each new page's name out as an alert.
+                const formErrors = messages.filter((t) => t.length < 240 && !/ page is loaded\.?$/i.test(t) && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
                 if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
                 if ({ashby} && window.__maverickInvalidBefore) {{
                     const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(el =>
@@ -462,6 +465,7 @@ impl System {
             ashby = self == Self::Ashby,
             confirmation = self.confirmation(),
             eightfold = self == Self::Eightfold,
+            workday = self == Self::Workday,
             refused = eightfold::REFUSED,
             saving = ashby::SAVING,
         );
@@ -503,6 +507,14 @@ impl System {
                     ));
                 }
                 "confirmed" => return Ok(Sent::Confirmed),
+                "left" => {
+                    return Ok(Sent::Unconfirmed(
+                        "Maverick pressed Submit, and Workday went back to its job list with an application number \
+                         but no confirmation. The application probably went through. Check your email before trying \
+                         again."
+                            .into(),
+                    ));
+                }
                 // Ashby said that it did not take the press, or the click never reached the button.
                 // Nothing was sent, so another press cannot send twice.
                 "dropped" => {
