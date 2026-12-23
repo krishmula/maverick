@@ -86,8 +86,8 @@ pub struct LegalName {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Standing {
-    /// Read old files without granting any new permission.
-    #[serde(default, skip_serializing)]
+    /// Accept routine application and account terms. Other consents have separate choices.
+    #[serde(default)]
     pub agrees_to_terms: bool,
     #[serde(default)]
     pub privacy: bool,
@@ -369,6 +369,35 @@ pub(crate) enum Decision {
     Consent(bool),
 }
 
+pub(crate) fn application_terms(title: &str) -> bool {
+    // Match the entire label so a separate attestation or an opt-out cannot slip in.
+    let title = normalized(title);
+    let label = title.trim_end_matches(['*', ' ', '.']);
+    let label = label.strip_prefix("yes, ").unwrap_or(label);
+    let terms = [
+        "i have read and consent to ",
+        "i have read and agree to ",
+        "i have read and accept ",
+        "i agree to ",
+        "i accept ",
+        "do you agree to ",
+        "do you accept ",
+    ]
+    .iter()
+    .find_map(|prefix| label.strip_prefix(prefix))
+    .unwrap_or(label);
+    let terms = terms.strip_prefix("the ").unwrap_or(terms).trim_end_matches('?');
+    matches!(
+        terms,
+        "terms and conditions"
+            | "terms & conditions"
+            | "terms of use"
+            | "terms of service"
+            | "application terms"
+            | "applicant terms and conditions"
+    )
+}
+
 impl Question {
     /// Options can make a stronger assertion than the question itself.
     pub(crate) fn decision(&self, standing: Standing) -> Option<Decision> {
@@ -379,6 +408,19 @@ impl Question {
             text.push_str(&normalized(&options.join(" ")));
         }
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        if application_terms(&title) {
+            let simple = match &self.kind {
+                Kind::YesNo => true,
+                Kind::Choice { options } => options.iter().all(|label| {
+                    matches!(
+                        normalized(label).as_str(),
+                        "yes" | "no" | "i agree" | "i disagree" | "i accept" | "i decline"
+                    )
+                }),
+                _ => false,
+            };
+            return Some(Decision::Consent(simple && standing.agrees_to_terms));
+        }
         if has(&[
             "signature",
             "sign here",
@@ -1491,6 +1533,34 @@ mod tests {
                 }),
                 Ok(Answer::YesNo(true))
             );
+        }
+    }
+
+    #[test]
+    fn routine_terms_use_the_saved_choice_and_survive_saving() {
+        let mut a = answers();
+        let q = |title: &str| Question {
+            title: title.into(),
+            kind: Kind::YesNo,
+            role: None,
+        };
+        let workday = q("Yes, I have read and consent to the terms and conditions*");
+        assert_eq!(a.answer(&workday), Err(Unanswered::NeedsUser));
+        a.standing = serde_json::from_str(r#"{"agrees_to_terms":true}"#).unwrap();
+        let saved: Answers = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        for question in [
+            workday,
+            q("I accept the Terms of Use"),
+            q("I agree to the Terms & Conditions."),
+        ] {
+            assert_eq!(saved.answer(&question), Ok(Answer::YesNo(true)));
+        }
+        for label in [
+            "I agree to the terms and conditions and arbitration",
+            "I certify that I agree to the terms and conditions",
+            "I do not agree to the terms and conditions",
+        ] {
+            assert_eq!(saved.answer(&q(label)), Err(Unanswered::NeedsUser));
         }
     }
 

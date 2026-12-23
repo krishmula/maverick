@@ -994,6 +994,17 @@ impl AnswersEditor {
                 palette,
             ))
             .child(toggle_row(
+                "answers-terms",
+                "Accept application and account terms and conditions",
+                self.draft_standing.agrees_to_terms,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.draft_standing.agrees_to_terms = !this.draft_standing.agrees_to_terms;
+                    this.dirty = true;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
                 "answers-privacy",
                 "Accept privacy notices and personal data processing",
                 self.draft_standing.privacy,
@@ -1503,7 +1514,7 @@ mod tests {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(960.), px(2800.)),
+                size(px(960.), px(3000.)),
             ))),
             ..WindowOptions::default()
         }
@@ -1541,6 +1552,7 @@ mod tests {
                 "answers-region",
                 "answers-postal-code",
                 "answers-country",
+                "answers-terms",
                 "answers-privacy",
                 "answers-interview_recording",
                 "answers-confidentiality",
@@ -1619,6 +1631,7 @@ mod tests {
             window.input("United States of America", cx);
 
             // Standing choices
+            window.click("answers-terms", cx);
             window.click("answers-privacy", cx);
             window.click("answers-arbitration", cx);
             window.click("answers-pay-midpoint", cx);
@@ -1725,6 +1738,7 @@ mod tests {
             disclosures: vec!["Prefer not to disclose.".into()],
             target: vec!["Senior Engineer, Backend".into(), "ML Infra".into()],
             standing: Standing {
+                agrees_to_terms: true,
                 privacy: true,
                 arbitration: true,
                 pay: Some(Pay::PostedMidpoint),

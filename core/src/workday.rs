@@ -448,7 +448,7 @@ async fn fill_from(
     if screen != Screen::Wall {
         return fill_pages(page, answers, &job, captures).await;
     }
-    let entry = pass_wall(page, sign_ins).await?;
+    let entry = pass_wall(page, sign_ins, answers.standing.agrees_to_terms).await?;
     // The user must learn what was done under their name, also when the fill then fails.
     let after_entry = |error: FillError| FillError::SignIn(format!("{} Then the fill failed: {error}", entry.note()));
     shown(page, &[Screen::Wall, Screen::Choice])
@@ -647,7 +647,7 @@ async fn look(page: &Page) -> Result<(Screen, Wall), PageError> {
 ///
 /// Typing into the wall is verified on live sites. Everything after a press is NOT: see the top
 /// of this module.
-async fn pass_wall(page: &Page, sign_ins: &impl SignIns) -> Result<Entry, FillError> {
+async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> Result<Entry, FillError> {
     let sign_in = sign_ins
         .sign_in(SIGN_IN_SERVICE)
         .await
@@ -664,7 +664,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns) -> Result<Entry, FillEr
     let password = sign_in.password.reveal();
     // No step below puts the password in an error. Should Workday or Chrome ever repeat it in
     // their own text, that text is dropped here.
-    enter_account(page, &sign_in).await.map_err(|error| {
+    enter_account(page, &sign_in, accept_terms).await.map_err(|error| {
         if !password.is_empty() && error.to_string().contains(password) {
             FillError::SignIn(
                 "Maverick stopped at Workday's sign-in. What Workday showed held the password, \
@@ -677,7 +677,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns) -> Result<Entry, FillEr
     })
 }
 
-async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError> {
+async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Result<Entry, FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
     let yourself = "Sign in to Workday in that tab yourself, then click Fill form again.";
 
@@ -700,7 +700,7 @@ async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError
         Pressed::Said(wall) => wall.said(),
     };
 
-    let (typed, consented) = create_form(page, email, password).await?;
+    let (typed, consented) = create_form(page, email, password, accept_terms).await?;
     let created_at = Timestamp::now();
     match press(
         page,
@@ -882,13 +882,18 @@ async fn sign_in_form<'a>(page: &Page, email: &'a str, password: &'a str) -> Res
 
 /// Brings up the create-account form, types the sign-in into it and ticks its consent box.
 /// Returns whether there was a box. Verified on live walls.
-async fn create_form<'a>(page: &Page, email: &'a str, password: &'a str) -> Result<(Typed<'a>, bool), FillError> {
+async fn create_form<'a>(
+    page: &Page,
+    email: &'a str,
+    password: &'a str,
+    accept_terms: bool,
+) -> Result<(Typed<'a>, bool), FillError> {
     bring_up(page, WallForm::Create).await?;
     type_in(page, "email", "the email address", email).await?;
     type_in(page, "password", "the password", password).await?;
     type_in(page, "verifyPassword", "the password a second time", password).await?;
     let typed = vec![("email", email), ("password", password), ("verifyPassword", password)];
-    Ok((typed, consent(page).await?))
+    Ok((typed, consent(page, accept_terms).await?))
 }
 
 /// Types into a field of the wall and checks that the field took the text. The check happens in
@@ -922,12 +927,17 @@ fn holds(field: &Locator, text: &str) -> String {
 /// Ticks the consent box of the create-account form, when the employer put one there, and says
 /// whether it did. 10 of 19 live forms had one, and Workday's script creates no account without
 /// it. Verified on live walls.
-async fn consent(page: &Page) -> Result<bool, FillError> {
+async fn consent(page: &Page, accept_terms: bool) -> Result<bool, FillError> {
     let doing = "ticking the consent box of Workday's create-account form";
     let consent_box = in_wall("createAccountCheckbox");
     let present = format!("!!({})", consent_box.as_script());
     if page.evaluate(&present).await.map_err(during(doing))? != true {
         return Ok(false);
+    }
+    if !accept_terms {
+        return Err(FillError::SignIn(
+            "Workday requires your agreement to create an account.".into(),
+        ));
     }
     match tick(page, &consent_box, true).await {
         Ok(()) => Ok(true),
@@ -956,7 +966,7 @@ pub struct Rehearsal {
 /// is how the steps before a press are verified without an account.
 pub async fn rehearse_wall(page: &Page, sign_in: &SignIn) -> Result<Rehearsal, FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
-    let (typed, consented) = create_form(page, email, password).await?;
+    let (typed, consented) = create_form(page, email, password, true).await?;
     let create_press = press_lands_on(page, "createAccountSubmitButton", &typed).await?;
     let typed = sign_in_form(page, email, password).await?;
     Ok(Rehearsal {
@@ -1601,7 +1611,7 @@ const READ: &str = r#"(() => {
 ///
 /// A drop-down list comes back as a choice with no options. `with_options` reads them.
 ///
-/// On a page of voluntary disclosures, every field is left for the user unless `disclose` is set.
+/// Application terms are independent of the choice to disclose demographics.
 pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
     #[derive(Deserialize)]
     struct Seen {
@@ -1631,7 +1641,7 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
         .fields
         .into_iter()
         .filter(|field| field.id.as_deref() != Some("phoneNumber--extension"));
-    let fields = asked.map(|field| {
+    let fields = asked.map(|mut field| {
         // The id goes into CSS selectors, so it must be plain, and it must find one field.
         let plain = |id: &String| {
             !id.is_empty()
@@ -1645,8 +1655,21 @@ pub fn fields(seen: &Value, disclose: bool) -> Result<Vec<Field>, FillError> {
         // The first entry of the languages list is answered from the user's facts. Its fields
         // are titled "Language" and "Level", so each title says what the entry is about.
         let spoken = id.starts_with("language-") && field.entry == Some(0);
+        // Some Workday tenants label the required terms checkbox only "Yes".
+        // A bare Yes on any other field is not an agreement.
+        if field.control == "checkbox"
+            && field.required
+            && matches!(
+                field.title.to_ascii_lowercase().as_str(),
+                "yes" | "agree" | "i agree" | "i accept"
+            )
+            && id.to_ascii_lowercase().contains("termsandconditions")
+        {
+            field.title = "Terms and conditions".into();
+        }
+        let terms = field.control == "checkbox" && crate::answers::application_terms(&field.title);
         let kind = match field.control.as_str() {
-            _ if voluntary && !disclose => unsupported("voluntary disclosure"),
+            _ if voluntary && !disclose && !terms => unsupported("voluntary disclosure"),
             _ if id.is_empty() => unsupported("unidentified"),
             // The same question repeats for each job and each school, and each needs its own answer.
             _ if in_a_list(&id) && entry_role(&id, field.entry).is_none() && !spoken => unsupported("repeated entry"),
@@ -2878,6 +2901,20 @@ mod tests {
             disclosed,
             [(Kind::Choice { options: vec![] }, None), (Kind::Text, Some(Role::Name))]
         );
+    }
+
+    #[test]
+    fn workday_terms_are_separate_from_demographic_disclosures() {
+        let mut terms = seen_field("termsAndConditions--acceptTermsAndConditions", "Yes", "checkbox");
+        terms["required"] = json!(true);
+        let seen = json!({"page":"applyFlowVoluntaryDisclosuresPage","step":"Voluntary Disclosures",
+            "fields":[terms, seen_field("other", "Yes", "checkbox"),
+            seen_field("agreement", "Yes, I have read and consent to the terms and conditions", "checkbox")]});
+        let read = fields(&seen, false).unwrap();
+        assert_eq!(read[0].question.title, "Terms and conditions");
+        assert_eq!(read[0].question.kind, Kind::YesNo);
+        assert_eq!(read[1].question.kind, unsupported("voluntary disclosure"));
+        assert_eq!(read[2].question.kind, Kind::YesNo);
     }
 
     #[test]

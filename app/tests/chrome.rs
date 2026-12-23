@@ -967,6 +967,48 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
     );
 }
 
+#[tokio::test]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary"]
+async fn workday_checks_only_the_terms_box_when_the_user_opted_in() {
+    let form = serve(
+        r#"<div data-automation-id="progressBarActiveStep">Voluntary Disclosures</div>
+        <div data-automation-id="formField-terms" data-fkit-id="termsAndConditions--acceptTermsAndConditions">
+        <label for="terms">Yes, I have read and consent to the terms and conditions<abbr>*</abbr></label>
+        <input type="checkbox" id="terms"></div>
+        <div data-automation-id="formField-other" data-fkit-id="other">
+        <label for="other">Yes<abbr>*</abbr></label><input type="checkbox" id="other"></div>"#,
+    )
+    .await;
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    page.navigate(&form).await.unwrap();
+    let mut answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example","email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf","rules":[]
+    }))
+    .unwrap();
+    for enabled in [false, true] {
+        answers.standing.agrees_to_terms = enabled;
+        let job = workday::Job {
+            job: "Engineer".into(),
+            description: String::new(),
+        };
+        let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
+        assert_eq!(
+            page.evaluate("[document.getElementById('terms').checked,document.getElementById('other').checked]")
+                .await
+                .unwrap(),
+            json!([enabled, false]),
+            "{report:?}"
+        );
+    }
+}
+
 /// A reconstruction of the country fields of Workday's "My Information": see the comment at its
 /// top.
 const WORKDAY_COUNTRY: &str = include_str!("workday_country.html");
@@ -1132,6 +1174,7 @@ async fn fill_behind_the_reconstructed_wall(
 ) -> (Result<Report, FillError>, serde_json::Value) {
     page.navigate(&format!("{wall}?{outcome}")).await.unwrap();
     let answers: Answers = serde_json::from_value(json!({
+        "standing": {"agrees_to_terms": outcome.contains("allowTerms=1")},
         "name": "Ada Example",
         "email": "ada@example.com",
         "phone": "+1 415 555 0100",
@@ -1212,6 +1255,11 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
     // The wall opens on the chooser. Workday refuses the sign-in, so the account is created, with
     // the consent box ticked. A notice that shows for a moment is not taken for a stop.
     let outcome = "start=chooser&consent=1&signin=wrong&create=greets";
+    let (blocked, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
+    assert!(matches!(blocked, Err(FillError::SignIn(_))));
+    assert_eq!(seen["presses"], json!([sent("sign-in", json!({}))]));
+
+    let outcome = "start=chooser&consent=1&signin=wrong&create=greets&allowTerms=1";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let note = result.unwrap().note.unwrap();
     assert!(
@@ -1318,7 +1366,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(forms(&seen), [signed_in.clone(), created.clone()]);
 
     // The employer's rules refuse the password before anything is sent.
-    let outcome = "consent=1&signin=wrong&create=weak";
+    let outcome = "consent=1&signin=wrong&create=weak&allowTerms=1";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let told = stopped(result);
     assert!(told.contains("The password must hold a made-up thing."), "{told}");
@@ -2398,6 +2446,11 @@ const SUBMIT_FORM: &str = r#"<!doctype html><title>Apply</title>
     button.addEventListener("click", () => {
       window.presses += 1;
       setTimeout(() => {
+        if (location.search === "?limit") {
+          document.body.insertAdjacentHTML("beforeend", `<div role="alert">We couldn't submit your application
+            ${"Thank you for your interest. ".repeat(10)}One application every six months.</div>`);
+          return;
+        }
         if (location.search === "?invalid") {
           document.getElementById("name").setAttribute("aria-invalid","true");
           document.body.insertAdjacentHTML("beforeend",'<div role="alert"></div>');
@@ -2430,6 +2483,35 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     page.navigate(&form).await.unwrap();
     assert!(System::Ashby.shows_submit(&page).await.unwrap());
     assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+
+    page.navigate(&format!("{form}?limit")).await.unwrap();
+    assert!(matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("six months")));
+    assert_eq!(presses(&page).await, 1);
+
+    page.navigate(&form).await.unwrap();
+    page.evaluate(
+        r#"document.forms[0].insertAdjacentHTML('afterbegin', `
+        <div data-field-path="status"><label>Immigration status</label><textarea required></textarea></div>
+        <fieldset><legend>Data Consent</legend><input type="radio" name="contact">Yes
+        <input type="radio" name="contact">No</fieldset>`)"#,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Immigration status"))
+    );
+    page.evaluate("document.querySelector('textarea').value='Answered'")
+        .await
+        .unwrap();
+    assert!(
+        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Data consent"))
+    );
+    assert_eq!(presses(&page).await, 0);
+    page.evaluate("document.querySelectorAll('input[type=radio]')[1].click()")
+        .await
+        .unwrap();
+    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(presses(&page).await, 1);
 
     page.navigate(&format!("{form}?invalid")).await.unwrap();
     assert!(matches!(System::Ashby.submit(&page).await.unwrap(),Sent::Unconfirmed(why) if why.contains("invalid")));

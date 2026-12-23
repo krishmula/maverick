@@ -274,6 +274,11 @@ impl System {
                 "Automatic submission is unavailable for this application.".into(),
             ));
         }
+        if self == Self::Ashby
+            && let Some(reason) = ashby::remaining_questions(page).await?
+        {
+            return Ok(Sent::Unconfirmed(reason));
+        }
         let mut before = generic::scan_page(page).await?;
         if before.captcha || before.sign_in || before.closed {
             return Ok(Sent::Unconfirmed("Check the application tab before submitting.".into()));
@@ -311,6 +316,11 @@ impl System {
     ) -> Result<Sent, FillError> {
         if self == Self::Icims {
             return icims::submit(page, may_submit, rejected).await;
+        }
+        if self == Self::Ashby
+            && let Some(reason) = ashby::remaining_questions(page).await?
+        {
+            return Ok(Sent::Unconfirmed(reason));
         }
         // Recheck the current screen even after repair, which may expose new questions.
         if matches!(self, Self::Generic | Self::Amazon) {
@@ -358,7 +368,7 @@ impl System {
                     return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
                 }})
                 .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
-                .filter((t) => t && t.length < 240);
+                .filter(Boolean);
             window.__maverickErrorsBefore = new Set(visibleErrors());
             if (!form || button.type !== 'submit' || form.noValidate || button.formNoValidate) return;
             button.addEventListener("click", click => {{
@@ -420,13 +430,19 @@ impl System {
                 const refused = {eightfold} ? {refused} : [];
                 if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
                 const before = window.__maverickErrorsBefore ?? new Set();
-                const formErrors = [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
+                const messages = [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
                     .filter((el) => {{
                         const rect = el.getBoundingClientRect();
                         return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
                     }})
                     .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
-                    .filter((t) => t && t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
+                    .filter(Boolean);
+                // Long employer restrictions are terminal, not field errors to repair and retry.
+                if ({ashby}) {{
+                    const refusal = messages.find(t => !before.has(t) && /^we couldn['’]t submit your application/i.test(t));
+                    if (refusal) return "declined: " + refusal.slice(0, 500);
+                }}
+                const formErrors = messages.filter((t) => t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
                 if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
                 if ({ashby} && window.__maverickInvalidBefore) {{
                     const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(el =>
@@ -461,6 +477,9 @@ impl System {
                 return Ok(Sent::Confirmed);
             }
             let last = state.as_str().unwrap_or("waiting");
+            if let Some(reason) = last.strip_prefix("declined: ") {
+                return Ok(Sent::Unconfirmed(reason.to_owned()));
+            }
             if let Some(errors) = last.strip_prefix("refused: ") {
                 *rejected = !entered_code;
                 return Ok(Sent::Unconfirmed(format!(

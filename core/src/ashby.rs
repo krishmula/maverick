@@ -275,7 +275,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             .map_err(during("waiting for the form to appear"))?;
     }
 
-    apply::fill_form(
+    let mut report = apply::fill_form(
         page,
         answers,
         Form {
@@ -291,7 +291,37 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
                 .unwrap_or_default(),
         },
     )
-    .await
+    .await?;
+    if report.held_for_the_user().is_none()
+        && let Some(reason) = remaining_questions(page).await?
+    {
+        report.end = apply::End::Stopped(reason);
+    }
+    Ok(report)
+}
+
+// Ashby's initial API description omits conditional questions and separate consent groups.
+// Read the current form without copying field values or choosing consent for the applicant.
+pub(crate) async fn remaining_questions(page: &Page) -> Result<Option<String>, FillError> {
+    let pending = page.evaluate(r#"(() => {
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+        const questions = new Set();
+        for (const el of document.querySelectorAll('[data-field-path] textarea, [data-field-path] input, [data-field-path] select')) {
+            if (!visible(el) || !el.willValidate || !el.validity.valueMissing || el.type === 'file') continue;
+            const group = el.closest('[data-field-path]');
+            questions.add(group.querySelector('label,legend')?.innerText?.trim() || "Required question");
+        }
+        for (const group of document.querySelectorAll('fieldset')) {
+            if (!visible(group) || !/\bconsent\b/i.test(group.innerText)) continue;
+            const radios = [...group.querySelectorAll('input[type=radio]:enabled')];
+            if (radios.length && !radios.some(r => r.checked)) questions.add("Data consent");
+        }
+        return [...questions].map(q => q.slice(0, 160)).join(" • ");
+    })()"#).await?;
+    let labels = pending
+        .as_str()
+        .ok_or_else(|| FillError::UnexpectedForm("Could not check Ashby questions".into()))?;
+    Ok((!labels.is_empty()).then(|| format!("Ashby needs your answer to {labels}")))
 }
 
 /// How answers go into an Ashby form.
