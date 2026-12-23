@@ -69,9 +69,88 @@ pub struct Answers {
     /// Only for a run started by Let Maverick finish. Never saved or loaded.
     #[serde(skip)]
     pub handed_back: bool,
+    /// What the user answered for this one application, away from the form. Never saved here.
+    #[serde(skip)]
+    pub given: Vec<Given>,
+    /// The questions an earlier fill of this form settled. Their fields keep what they hold.
+    #[serde(skip)]
+    pub settled: Vec<String>,
+    /// Answers the user gave to earlier forms, loaded from `given-answers.json` beside the answers
+    /// file. They count only for the same question, word for word, when nothing else answers it.
+    #[serde(skip)]
+    pub remembered: Vec<Given>,
     /// How the user writes, loaded from `voice.json` beside the answers file when present.
     #[serde(skip)]
     pub voice: Voice,
+}
+
+/// One question the user answered, and the answer as text.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Given {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Words that tie a question to one employer or one job, so its answer says nothing about the next.
+const ABOUT_THIS_JOB: [&str; 18] = [
+    "here",
+    "us",
+    "our",
+    "ours",
+    "we",
+    "this",
+    "previously",
+    "referred",
+    "referral",
+    "company",
+    "employer",
+    "role",
+    "position",
+    "team",
+    "hear",
+    "start",
+    "available",
+    "availability",
+];
+
+fn given_file(answers_file: &Path) -> PathBuf {
+    answers_file.with_file_name("given-answers.json")
+}
+
+/// The answers in `given-answers.json`. A missing file holds none.
+fn load_given(answers_file: &Path) -> Result<Vec<Given>, String> {
+    let file = given_file(answers_file);
+    match fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{} is not valid: {error}", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("could not read {}: {error}", file.display())),
+    }
+}
+
+/// Keeps `answer` for the next form that asks `question` in the same words. Returns false for a
+/// question about one employer, which `company` names, or one whose answer is an essay or a date.
+pub fn remember(answers_file: &Path, question: &Question, answer: &str, company: Option<&str>) -> Result<bool, String> {
+    let title = normalized(&question.title);
+    let about_this_job = title
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| ABOUT_THIS_JOB.contains(&word))
+        || company.is_some_and(|company| title.contains(&normalized(company)));
+    if about_this_job || matches!(question.kind, Kind::LongText | Kind::Date) || question.title.contains(FOLLOWS) {
+        return Ok(false);
+    }
+    let mut kept = load_given(answers_file)?;
+    kept.retain(|given| normalized(&given.question) != title);
+    kept.push(Given {
+        question: question.title.clone(),
+        answer: answer.to_owned(),
+    });
+    let file = given_file(answers_file);
+    let next = file.with_extension("json.new");
+    let text = serde_json::to_string_pretty(&kept).expect("given answers always serialize");
+    fs::write(&next, text + "\n")
+        .and_then(|()| fs::rename(&next, &file))
+        .map_err(|error| format!("could not write {}: {error}", file.display()))?;
+    Ok(true)
 }
 
 /// The name on the user's papers.
@@ -522,6 +601,53 @@ fn refuses(label: &str) -> bool {
 }
 
 impl Question {
+    /// Whether the user can answer this away from the form. A signature, a consent, a file and
+    /// anything else that has to be read in place needs the form itself.
+    pub fn takes_a_short_answer(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Text | Kind::LongText | Kind::YesNo | Kind::Date | Kind::Location | Kind::Choice { .. }
+        ) && self.role.is_none_or(Role::takes_a_model_answer)
+            && self.decision(Standing::default()).is_none()
+            && !["signature", "password", "verification code", "one-time code"]
+                .iter()
+                .any(|word| self.title.to_lowercase().contains(word))
+    }
+
+    /// Reads what the user typed as an answer, in the words the form takes. A choice also goes by
+    /// its number in the list, or by the start of its text when only one option starts that way.
+    pub fn read_reply(&self, typed: &str) -> Result<String, String> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Err("The answer was empty.".to_owned());
+        }
+        if let Kind::Choice { options } = &self.kind {
+            if let Ok(exact) = option(options, typed) {
+                return Ok(exact);
+            }
+            if let Some(picked) = typed
+                .parse::<usize>()
+                .ok()
+                .and_then(|number| options.get(number.checked_sub(1)?))
+            {
+                return Ok(picked.clone());
+            }
+            let start = normalized(typed);
+            let mut matching = options.iter().filter(|option| normalized(option).starts_with(&start));
+            return match (matching.next(), matching.next()) {
+                (Some(only), None) => Ok(only.clone()),
+                (Some(_), Some(_)) => Err(format!("More than one option starts with {typed:?}.")),
+                (None, _) => Err(format!("No option starts with {typed:?}.")),
+            };
+        }
+        match self.kind.answer_from(typed) {
+            Ok(_) => Ok(typed.to_owned()),
+            Err(Unanswered::NotADate(_)) => Err(format!("{typed:?} is not a date. Write it as 2027-01-31.")),
+            Err(Unanswered::NotYesOrNo(_)) => Err("Answer yes or no.".to_owned()),
+            Err(why) => Err(format!("{why}.")),
+        }
+    }
+
     /// True for a list of bare years under a title that asks for nothing but the graduation year.
     /// The saved education answers it, and no option states anything more.
     fn asks_only_the_graduation_year(&self, title: &str) -> bool {
@@ -896,6 +1022,7 @@ impl Answers {
     pub fn load_with_voice(file: &Path) -> Result<Self, String> {
         let mut answers = Self::load(file)?;
         answers.voice = Voice::load(&file.with_file_name("voice.json"))?;
+        answers.remembered = load_given(file)?;
         Ok(answers)
     }
 
@@ -918,6 +1045,23 @@ impl Answers {
     }
 
     pub fn answer(&self, question: &Question) -> Result<Answer, Unanswered> {
+        let title = normalized(&question.title);
+        let from = |answers: &[Given]| {
+            let given = answers.iter().find(|given| normalized(&given.question) == title)?;
+            question.kind.answer_from(&given.answer).ok()
+        };
+        // A question that takes the user's own decision is never answered away from the form.
+        if !question.takes_a_short_answer() {
+            return self.standard_answer(question);
+        }
+        if let Some(answer) = from(&self.given) {
+            return Ok(answer);
+        }
+        self.standard_answer(question)
+            .or_else(|why| from(&self.remembered).ok_or(why))
+    }
+
+    fn standard_answer(&self, question: &Question) -> Result<Answer, Unanswered> {
         // These rules are keyed by employer and notice. A generic "yes" to terms
         // cannot assert that someone has reviewed a particular document.
         let read_notice;
@@ -2634,5 +2778,105 @@ mod tests {
         .unwrap();
         let with_voice = Answers::load_with_voice(&file).unwrap();
         assert_eq!(with_voice.voice.answer_rules, vec!["Keep it brief."]);
+    }
+
+    fn asked(title: &str, kind: Kind) -> Question {
+        Question {
+            title: title.into(),
+            kind,
+            role: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_given_for_one_form_beats_a_rule_and_a_remembered_one_does_not() {
+        let mut a = answers();
+        a.rules = vec![Rule {
+            any: vec!["years of rust".into()],
+            not: Vec::new(),
+            answer: "3".into(),
+        }];
+        let question = asked("Years of Rust", Kind::Text);
+        let given = |answer: &str| {
+            vec![Given {
+                question: "years of  rust".into(),
+                answer: answer.into(),
+            }]
+        };
+        a.remembered = given("4");
+        assert_eq!(a.answer(&question), Ok(Answer::Text("3".into())));
+        a.given = given("5");
+        assert_eq!(a.answer(&question), Ok(Answer::Text("5".into())));
+        a.rules.clear();
+        a.given.clear();
+        assert_eq!(a.answer(&question), Ok(Answer::Text("4".into())));
+        // Only the same question, word for word.
+        assert_eq!(
+            a.answer(&asked("Years of Rust at work", Kind::Text)),
+            Err(Unanswered::NoRule)
+        );
+    }
+
+    #[test]
+    fn a_signature_or_a_consent_takes_no_answer_away_from_the_form() {
+        for title in ["Electronic signature", "I certify this is true and correct", "I agree"] {
+            let question = asked(title, Kind::Text);
+            assert!(!question.takes_a_short_answer(), "{title}");
+            let mut a = answers();
+            a.given = vec![Given {
+                question: title.into(),
+                answer: "Ada".into(),
+            }];
+            assert_eq!(a.answer(&question), Err(Unanswered::NeedsUser), "{title}");
+        }
+        assert!(!asked("Cover letter", Kind::File).takes_a_short_answer());
+        assert!(asked("Desired pay", Kind::Text).takes_a_short_answer());
+    }
+
+    #[test]
+    fn a_reply_picks_an_option_by_its_text_its_number_or_its_start() {
+        let options = vec![
+            "Less than 1 year".into(),
+            "1 to 3 years".into(),
+            "More than 3 years".into(),
+        ];
+        let question = asked("Years of Go", Kind::Choice { options });
+        assert_eq!(question.read_reply(" less than 1 YEAR "), Ok("Less than 1 year".into()));
+        assert_eq!(question.read_reply("3"), Ok("More than 3 years".into()));
+        assert_eq!(question.read_reply("more"), Ok("More than 3 years".into()));
+        assert!(question.read_reply("never").is_err());
+        assert!(question.read_reply("0").is_err());
+        let sexes = asked(
+            "Sex",
+            Kind::Choice {
+                options: vec!["Female".into(), "Male".into()],
+            },
+        );
+        assert_eq!(sexes.read_reply("male"), Ok("Male".into()));
+        assert!(asked("Earliest day", Kind::Date).read_reply("soon").is_err());
+        assert!(asked("Own a car?", Kind::YesNo).read_reply("maybe").is_err());
+    }
+
+    #[test]
+    fn an_answer_is_remembered_unless_it_is_about_one_employer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("answers.json");
+        answers().save(&file).unwrap();
+        let keep = |title: &str, kind: Kind, answer: &str| {
+            remember(&file, &asked(title, kind), answer, Some("Example Co")).unwrap()
+        };
+        assert!(keep("Years of Go", Kind::Text, "2"));
+        assert!(keep("years of go", Kind::Text, "3"));
+        assert!(!keep("Have you worked here before?", Kind::YesNo, "no"));
+        assert!(!keep("Do you know anyone at Example Co?", Kind::YesNo, "no"));
+        assert!(!keep("Describe a hard problem", Kind::LongText, "One day"));
+        let kept = Answers::load_with_voice(&file).unwrap().remembered;
+        assert_eq!(
+            kept,
+            [Given {
+                question: "years of go".into(),
+                answer: "3".into()
+            }]
+        );
     }
 }

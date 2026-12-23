@@ -370,6 +370,7 @@ async fn agree_to_future_contact(page: &Page, report: &mut Report) -> Result<(),
     };
     report.outcomes.push(Outcome {
         title: asked[0].clone(),
+        question: None,
         required: true,
         result,
     });

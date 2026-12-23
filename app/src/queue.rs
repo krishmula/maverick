@@ -1,5 +1,6 @@
 //! The apply queue: approved postings, filled several at once, each in its own Chrome tab.
 
+use maverick_core::answers::{Given, Question};
 use maverick_core::apply::{End, Report, Sent, System};
 use maverick_core::bridge::Tab;
 use maverick_core::jobs::{ActivityKind, Failure};
@@ -98,6 +99,16 @@ pub fn ready(report: Option<&Report>) -> String {
     }
 }
 
+/// The questions a form waits for, when the user can answer all of them from a notification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// Not answered yet. The first one is the one Maverick asks now.
+    pub open: Vec<Question>,
+    pub given: Vec<Given>,
+    /// Why the last answer did not fit.
+    pub problem: Option<String>,
+}
+
 /// One approved posting in the queue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
@@ -112,11 +123,22 @@ pub struct Run {
     pub report: Option<Report>,
     /// Can be reconstructed after the tab or Maverick closed.
     pub recoverable: bool,
+    /// Set while the form waits for nothing but short answers.
+    pub asked: Option<Asked>,
     /// The system whose form the fill ended on. A company page can hand off to one, such as Greenhouse.
     pub system: Option<System>,
 }
 
 impl Run {
+    /// The question Maverick asks now.
+    pub fn question(&self) -> Option<&Question> {
+        self.asked
+            .as_ref()
+            .filter(|_| matches!(self.step, Step::NeedsYou(_)))?
+            .open
+            .first()
+    }
+
     /// The system that can press this form's Submit.
     pub fn system(&self) -> Option<System> {
         self.system.or_else(|| System::of(&self.address))
@@ -159,6 +181,7 @@ impl Queue {
             Some(run) if matches!(run.step, Step::Failed(..)) => {
                 run.step = Step::Queued;
                 run.report = None;
+                run.asked = None;
             }
             Some(_) => {}
             None => self.runs.push(Run {
@@ -169,6 +192,7 @@ impl Queue {
                 tab: None,
                 report: None,
                 recoverable: false,
+                asked: None,
                 system: None,
             }),
         }
@@ -338,6 +362,7 @@ mod tests {
     fn a_form_of_several_pages_is_ready_only_at_its_last_page() {
         let left = Outcome {
             title: "Country".into(),
+            question: None,
             required: true,
             result: FieldResult::Left(Unanswered::Held),
         };
@@ -362,6 +387,7 @@ mod tests {
     fn a_fill_with_required_fields_left_needs_the_user() {
         let outcome = |required: bool, result: FieldResult| Outcome {
             title: "Field".into(),
+            question: None,
             required,
             result,
         };

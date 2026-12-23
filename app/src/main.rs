@@ -157,7 +157,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
-        let clicks = notify::listen();
+        let replies = notify::listen();
         notify::ask_permission();
         menu_bar::stay_awake();
         let widths_file = maverick_core::data_dir().map(|dir| dir.join("pane-widths.json"));
@@ -215,7 +215,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             });
             cx.new(|cx| {
                 let mut view = MainView::new(browser, lists, icon_file, !setup::done(), window, cx);
-                view.follow_notifications(clicks, menu_bar, window, cx);
+                view.follow_notifications(replies, menu_bar, window, cx);
                 view.start_background(funnel, window, cx);
                 view
             })
