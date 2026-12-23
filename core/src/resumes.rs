@@ -102,13 +102,65 @@ pub fn pick<'a>(resumes: &'a [Resume], picked: Option<i64>, variant: Option<&str
 /// `database`, beside the answers file.
 pub fn answers_for(database: &Path, address: &str, answers: Answers) -> Result<Answers, String> {
     let chosen = resume_for(database, address, &answers.resume)?;
-    if same_file(&chosen.path, &answers.resume) {
-        return Ok(Answers {
+    let mut enriched = if same_file(&chosen.path, &answers.resume) {
+        Answers {
             resume: chosen.file().to_owned(),
             ..answers
-        });
+        }
+    } else {
+        with_resume(answers, chosen.file().to_owned())?
+    };
+    if let Some(fact) = prior_application_fact(database, address)
+        && !enriched.facts.contains(&fact)
+    {
+        enriched.facts.push(fact);
     }
-    with_resume(answers, chosen.file().to_owned())
+    Ok(enriched)
+}
+
+/// Summarizes whether Maverick's store already records a prior application to the same company,
+/// so forms asking "Have you previously applied to <company>?" have a grounded fact.
+fn prior_application_fact(database: &Path, address: &str) -> Option<String> {
+    let store = Store::open(database).ok()?;
+    let postings = store.postings().ok()?;
+    let current = postings
+        .iter()
+        .find(|posting| crate::platform::address_of(posting) == address || posting.link == address)?;
+    let company = current.company.trim();
+    if company.is_empty() {
+        return None;
+    }
+    let company_lower = company.to_lowercase();
+    let applied_links: std::collections::HashSet<String> = store
+        .applications()
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|app| app.link)
+        .collect();
+    let prior_count = postings
+        .iter()
+        .filter(|posting| {
+            posting.company.trim().eq_ignore_ascii_case(&company_lower)
+                && crate::platform::address_of(posting) != address
+                && posting.link != address
+                && (posting.stage == crate::jobs::Stage::Applied
+                    || applied_links.contains(&posting.link)
+                    || posting
+                        .address
+                        .as_deref()
+                        .is_some_and(|addr| applied_links.contains(addr)))
+        })
+        .count();
+    Some(if prior_count > 0 {
+        format!(
+            "Prior applications recorded in Maverick for {company}: Yes ({prior_count} prior application(s) on record)."
+        )
+    } else {
+        format!(
+            "Prior applications recorded in Maverick for {company}: No prior applications to {company} are recorded in Maverick."
+        )
+    })
 }
 
 /// The file an application to the posting at `address` sends, read from the database at `database`.
@@ -479,7 +531,7 @@ impl Store {
         Ok(resumes)
     }
 
-    fn stored_resumes(&self) -> Result<Vec<Resume>, StoreError> {
+    pub fn stored_resumes(&self) -> Result<Vec<Resume>, StoreError> {
         let mut select = self.db.prepare(
             "SELECT id, name, path, variants, is_default FROM resumes ORDER BY is_default DESC, name COLLATE NOCASE",
         )?;

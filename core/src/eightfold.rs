@@ -39,7 +39,7 @@ pub const SUBMITTED: &str = r#"#form-submission-success-message, [data-test-id="
 
 /// Script for the messages Eightfold writes under the fields its own check refused, after a
 /// press on Submit.
-pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
+pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].filter(error => error.getClientRects().length && getComputedStyle(error).visibility !== "hidden").map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
 
 /// How long the application gets to show its form, or a sign-in, after it opens.
 const SCREEN_WAIT: Duration = Duration::from_secs(30);
@@ -141,21 +141,8 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         }
     }
 
-    // An Eightfold form asks its voluntary questions beside the rest, so the model reads the
-    // user's disclosures with the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = match answers.disclosures.is_empty() {
-        true => answers,
-        false => {
-            disclosing = Answers {
-                facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-                ..answers.clone()
-            };
-            &disclosing
-        }
-    };
     let eightfold = Eightfold {
-        agrees_to_terms: answers.standing.agrees_to_terms,
+        privacy: answers.standing.privacy,
         controls: Mutex::new(HashMap::new()),
         notes: Mutex::new(Vec::new()),
     };
@@ -560,7 +547,7 @@ fn is_yes_or_no(options: &[String]) -> bool {
 }
 
 struct Eightfold {
-    agrees_to_terms: bool,
+    privacy: bool,
     /// The control of each question the fill has read, by its id in the page.
     controls: Mutex<HashMap<String, String>>,
     /// What the user should know about the fill, such as an agreement Maverick accepted.
@@ -636,7 +623,7 @@ impl Eightfold {
         );
         for _ in 0..AGREEMENT_TRIES {
             let asks = page.evaluate(&format!("!!({})", button.as_script())).await? == true;
-            if !asks || !self.agrees_to_terms {
+            if !asks || !self.privacy {
                 break;
             }
             match page.click(&button).await {
@@ -682,7 +669,7 @@ impl Eightfold {
                 return Ok(name);
             }
             if asks {
-                if !self.agrees_to_terms {
+                if !self.privacy {
                     page.click(&Locator::css("#cancelUploadResume")).await?;
                     return Err(Problem::Mismatch(
                         "the site asks you to accept its privacy agreement before it takes a resume, and your \

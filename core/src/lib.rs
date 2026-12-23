@@ -14,6 +14,7 @@ pub mod eightfold;
 pub mod email;
 pub mod extension;
 pub mod funnel;
+pub mod generic;
 pub mod google;
 pub mod greenhouse;
 pub mod http;

@@ -121,7 +121,7 @@ impl Palette {
 /// The four states that get a hue.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Signal {
-    /// Needs the user: a field left open, a draft to read, the Submit click.
+    /// Needs the user: an open field or a manual Submit click.
     Yours,
     /// A model answered or drafted this, so the user should check it.
     Model,

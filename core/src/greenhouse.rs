@@ -4,7 +4,11 @@
 //! The plan comes from the same data and not from guesses about the page. Greenhouse's public
 //! API lists the questions too, but the page's content security policy blocks requests to it.
 
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -196,6 +200,155 @@ fn posting(address: &str) -> Option<Posting<'_>> {
         id,
         on_form: current && parts.next().is_none(),
     })
+}
+
+/// Employer-only mail cannot distinguish two roles on the same board. Keep
+/// recent presses even after a timeout, since delivery can lag behind the tab.
+#[derive(Clone)]
+pub(crate) struct CodeRequest {
+    board: String,
+    employer: String,
+    at: Instant,
+    ambiguous: Arc<AtomicBool>,
+}
+
+impl CodeRequest {
+    fn record(recent: &mut Vec<Self>, board: &str, employer: &str, at: Instant) -> Self {
+        recent.retain(|r| at.saturating_duration_since(r.at) < crate::mail::APPLICATION_WINDOW);
+        let request = Self {
+            board: board.to_lowercase(),
+            employer: employer.trim().to_lowercase(),
+            at,
+            ambiguous: Arc::new(AtomicBool::new(false)),
+        };
+        for previous in recent.iter() {
+            if previous.board == request.board
+                || (!request.employer.is_empty() && previous.employer == request.employer)
+            {
+                previous.ambiguous.store(true, Ordering::SeqCst);
+                request.ambiguous.store(true, Ordering::SeqCst);
+            }
+        }
+        recent.push(request.clone());
+        request
+    }
+
+    fn unique(&self) -> bool {
+        !self.ambiguous.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) async fn code_request(page: &Page) -> Option<CodeRequest> {
+    static RECENT: Mutex<Vec<CodeRequest>> = Mutex::new(Vec::new());
+    let data = page
+        .evaluate(
+            r#"(() => {
+        const posts=Object.values(window.__remixContext?.state?.loaderData ?? {}).filter(d=>d?.jobPost);
+        return { url:location.href, employer:posts.length===1 ? posts[0].jobPost.company_name : null };
+    })()"#,
+        )
+        .await
+        .ok()?;
+    let Posting {
+        on: Board::Hosted { board, .. },
+        on_form: true,
+        ..
+    } = posting(data["url"].as_str()?)?
+    else {
+        return None;
+    };
+    let employer = data["employer"].as_str().unwrap_or_default();
+    Some(CodeRequest::record(
+        &mut *RECENT.lock().ok()?,
+        board,
+        employer,
+        Instant::now(),
+    ))
+}
+
+/// Only the original hosted board may receive an application code. Avoid
+/// keyboard focus races by checking the document and setting the field together.
+pub(crate) async fn verify_application(
+    page: &Page,
+    before: &crate::generic::Snapshot,
+    email: &str,
+    since: jiff::Timestamp,
+    approved: &AtomicBool,
+    request: &CodeRequest,
+) -> bool {
+    let Some(Posting {
+        on: Board::Hosted { board, .. },
+        id,
+        on_form: true,
+    }) = posting(&before.url)
+    else {
+        return false;
+    };
+    if email.is_empty() || before.document_id.is_empty() || !board.eq_ignore_ascii_case(&request.board) {
+        return false;
+    }
+    let target = format!(
+        r#"(() => {{
+        if (location.href !== {} || String(performance.timeOrigin) !== {}) return null;
+        const shown = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+        const inputs=[...document.querySelectorAll('input:not([disabled]):not([readonly])')].filter(el =>
+          shown(el) && ['text','tel','number'].includes(el.type) &&
+          (el.autocomplete==='one-time-code' || /(?:security|verification)[ _-]*code/i.test(
+          [el.id, el.name, el.placeholder, el.getAttribute('aria-label'), ...[...el.labels].map(l=>l.innerText)].join(' '))));
+        if(inputs.length!==1 || !/(security|verification) code/i.test(document.body.innerText)) return null;
+        return inputs[0];
+    }})()"#,
+        quoted(&before.url),
+        quoted(&before.document_id)
+    );
+    let allowed = || approved.load(Ordering::SeqCst) && request.unique();
+    if !allowed() || page.evaluate(&format!("({target})?.value === ''")).await.ok() != Some(Value::Bool(true)) {
+        return false;
+    }
+    let Ok(Ok(Some(code))) = tokio::time::timeout(
+        Duration::from_secs(40),
+        crate::mail::application_code(email, board, id, &before.heading, Some(&request.employer), since),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !allowed() {
+        return false;
+    }
+    let enter = format!(
+        r#"(() => {{
+        const input={target};
+        if(!input || input.value) return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,{code});
+        input.dispatchEvent(new Event('input',{{bubbles:true}}));
+        input.dispatchEvent(new Event('change',{{bubbles:true}}));
+        return true;
+    }})()"#,
+        code = quoted(&code)
+    );
+    if page.evaluate(&enter).await.ok() != Some(Value::Bool(true)) {
+        return false;
+    }
+    // Some forms verify on entry. Never press the application Submit button again.
+    let verify = Locator::script(
+        "Verify code",
+        format!(
+            r#"(() => {{
+        const input={target};
+        if(!input || !input.value) return null;
+        const scope=input.closest('[role="dialog"],dialog,form');
+        if(!scope) return null;
+        const buttons=[...scope.querySelectorAll('button')].filter(b=>!b.disabled && b.getClientRects().length &&
+            /^verify( code| email)?$/i.test(b.innerText.trim()) && b.type!=='submit');
+        return buttons.length===1 ? buttons[0] : null;
+    }})()"#
+        ),
+    );
+    if page.evaluate(&format!("!!({})", verify.as_script())).await.ok() == Some(Value::Bool(true)) {
+        let _ = page.click_if(&verify, allowed).await;
+    }
+    true
 }
 
 /// True for the address Greenhouse sends the browser to when a posting is no longer listed:
@@ -466,18 +619,9 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .await
         .map_err(during("waiting for the form to appear"))?;
 
-    // The model reads the disclosures beside the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = if answers.disclosures.is_empty() {
+    if answers.disclosures.is_empty() {
         form.fields.retain(|field| !VOLUNTARY.contains(&field.path.as_str()));
-        answers
-    } else {
-        disclosing = Answers {
-            facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-            ..answers.clone()
-        };
-        &disclosing
-    };
+    }
     apply::fill_form(page, answers, form, &Greenhouse).await
 }
 
@@ -668,13 +812,11 @@ fn option(name: impl Into<String>, path: &str, wanted: &str) -> Locator {
     Locator::script(name, among(&list(path), ".select__option", wanted))
 }
 
+const SELECTED: &str = ".select__single-value, .select__multi-value__label, .select__multi-value, [class*='-singleValue'], [class*='-multiValue']";
+
 /// The option a list field shows as chosen, if it passes `wanted`. A list that takes many shows each one.
 fn chosen(path: &str, wanted: &str) -> String {
-    among(
-        &list(path),
-        ".select__single-value, .select__multi-value__label",
-        wanted,
-    )
+    among(&list(path), SELECTED, wanted)
 }
 
 /// The first element under `root` that matches `selector` and whose text passes `wanted`.
@@ -690,9 +832,10 @@ fn among(root: &str, selector: &str, wanted: &str) -> String {
 async fn shown_choices(page: &Page, path: &str) -> Result<String, Problem> {
     let shown = page
         .evaluate(&format!(
-            "[...({})?.querySelectorAll('.select__single-value, .select__multi-value__label') ?? []]\
+            "[...({})?.querySelectorAll({}) ?? []]\
              .map((element) => element.textContent.trim()).join(', ')",
-            list(path)
+            list(path),
+            quoted(SELECTED)
         ))
         .await?;
     Ok(shown.as_str().unwrap_or_default().to_owned())
@@ -703,6 +846,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn overlapping_roles_invalidate_both_requests_until_the_window_expires() {
+        let now = Instant::now();
+        let mut recent = Vec::new();
+        let first = CodeRequest::record(&mut recent, "cssmerge", "ATOMS Careers page", now);
+        let other = CodeRequest::record(&mut recent, "bandwidth", "Bandwidth", now);
+        assert!(first.unique() && other.unique());
+        let second = CodeRequest::record(&mut recent, "another", "atoms careers page", now);
+        assert!(!first.unique() && !second.unique() && other.unique());
+        let third = CodeRequest::record(&mut recent, "cssmerge", "", now);
+        assert!(!third.unique());
+        let later = CodeRequest::record(
+            &mut recent,
+            "cssmerge",
+            "ATOMS Careers page",
+            now + crate::mail::APPLICATION_WINDOW,
+        );
+        assert!(later.unique());
+    }
 
     #[test]
     fn a_posting_address_is_recognized_on_every_hosted_board() {

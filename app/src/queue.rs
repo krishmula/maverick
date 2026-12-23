@@ -1,6 +1,6 @@
 //! The apply queue: approved postings, filled several at once, each in its own Chrome tab.
 
-use maverick_core::apply::{End, Report, Sent};
+use maverick_core::apply::{End, Report, Sent, System};
 use maverick_core::bridge::Tab;
 use maverick_core::jobs::{ActivityKind, Failure};
 
@@ -65,12 +65,13 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
     }
     match &report.end {
         // The form's own checks let every page through.
-        End::Review => return Step::Ready,
+        End::Review => return report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
+        End::Sent => return Step::Submitting,
         End::Stopped(why) => return Step::NeedsYou(why.clone()),
         End::Page => {}
     }
     match report.outcomes.iter().filter(|outcome| outcome.is_open()).count() {
-        0 => Step::Ready,
+        0 => report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
         1 => Step::NeedsYou("1 required field needs your answer.".into()),
         open => Step::NeedsYou(format!("{open} required fields need your answer.")),
     }
@@ -103,6 +104,8 @@ pub fn ready(report: Option<&Report>) -> String {
 /// One approved posting in the queue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
+    /// Set only if Auto-apply covered this company when the posting was approved.
+    pub auto_company: Option<String>,
     pub title: String,
     /// The posting's own address, or the link it was found by when Maverick cannot fill it.
     pub address: String,
@@ -110,6 +113,15 @@ pub struct Run {
     /// The tab the run opened, once it has one.
     pub tab: Option<Tab>,
     pub report: Option<Report>,
+    /// The system whose form the fill ended on. A company page can hand off to one, such as Greenhouse.
+    pub system: Option<System>,
+}
+
+impl Run {
+    /// The system that can press this form's Submit.
+    pub fn system(&self) -> Option<System> {
+        self.system.or_else(|| System::of(&self.address))
+    }
 }
 
 #[derive(Debug)]
@@ -144,11 +156,13 @@ impl Queue {
             }
             Some(_) => {}
             None => self.runs.push(Run {
+                auto_company: None,
                 title,
                 address,
                 step: Step::Queued,
                 tab: None,
                 report: None,
+                system: None,
             }),
         }
     }
@@ -225,6 +239,16 @@ mod tests {
 
     fn after_fill_alone(report: &Report) -> Step {
         after_fill(report, None)
+    }
+
+    #[test]
+    fn a_company_page_that_led_to_greenhouse_is_submitted_as_greenhouse() {
+        let mut queue = Queue::new(1);
+        let address = "https://careers.example.com/jobs/42";
+        queue.add("Engineer at Example Co".into(), address.into());
+        assert_eq!(queue.get(address).unwrap().system(), Some(System::Generic));
+        queue.get_mut(address).unwrap().system = Some(System::Greenhouse);
+        assert_eq!(queue.get(address).unwrap().system(), Some(System::Greenhouse));
     }
 
     #[test]
@@ -306,6 +330,8 @@ mod tests {
         // An answer the form held already leaves nothing for the user to do.
         assert_eq!(after_fill_alone(&report(End::Page)), Step::Ready);
         assert_eq!(after_fill_alone(&report(End::Review)), Step::Ready);
+        // A press on the way sent the application, so it goes on to be recorded.
+        assert_eq!(after_fill_alone(&report(End::Sent)), Step::Submitting);
         assert_eq!(
             after_fill_alone(&report(End::Stopped("Workday did not take My Experience.".into()))),
             Step::NeedsYou("Workday did not take My Experience.".into())

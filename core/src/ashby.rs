@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::answers::{Answer, Answers, Kind, Question, Role};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart};
 use crate::apply::{
     self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles, text_of,
 };
@@ -175,6 +175,26 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
                 .map(|value| value.label.clone())
                 .collect()
         };
+        if field.kind == "EducationHistory" && field.path == "_systemfield_education_history" {
+            for (suffix, title, kind, part) in [
+                ("school", "School", Kind::Search, SchoolPart::Name),
+                ("degree", "Degree", Kind::Text, SchoolPart::Degree),
+                ("major", "Field of Study", Kind::Text, SchoolPart::Field),
+                ("endDate", "End Date", Kind::Text, SchoolPart::To),
+            ] {
+                fields.push(Field {
+                    path: format!("{}-{suffix}", field.path),
+                    required: entry.is_required.unwrap_or(false),
+                    held: false,
+                    question: Question {
+                        title: title.into(),
+                        kind,
+                        role: Some(Role::School(0, part)),
+                    },
+                });
+            }
+            continue;
+        }
         let kind = match field.kind.as_str() {
             "String" | "Url" => Kind::Text,
             "LongText" => Kind::LongText,
@@ -244,25 +264,22 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             _ => break described,
         }
     };
-    let Form {
-        job,
-        description,
-        fields,
-    } = form(&described)?;
-    if let Some(first) = fields.first() {
+    fill_application(page, answers, form(&described)?).await
+}
+
+/// Fill an open Ashby application from its API description, including required
+/// questions that only appear after the initial answers are entered.
+pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Result<Report, FillError> {
+    if let Some(first) = form.fields.first() {
         page.wait_for(&heading(&first.path), FORM_WAIT)
             .await
             .map_err(during("waiting for the form to appear"))?;
     }
 
-    apply::fill_form(
+    let mut report = apply::fill_form(
         page,
         answers,
-        Form {
-            job,
-            description,
-            fields,
-        },
+        form,
         &Ashby {
             country: answers
                 .address
@@ -271,7 +288,40 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
                 .unwrap_or_default(),
         },
     )
-    .await
+    .await?;
+    // A stop here prevents the configured-system dispatcher from filling follow-ups.
+    // Run its bounded, same-form pass before checking what still needs the user.
+    crate::generic::fill_followups(page, answers, &mut report).await?;
+    if report.held_for_the_user().is_none()
+        && let Some(reason) = remaining_questions(page).await?
+    {
+        report.end = apply::End::Stopped(reason);
+    }
+    Ok(report)
+}
+
+// Ashby's initial API description omits conditional questions and separate consent groups.
+// Read the current form without copying field values or choosing consent for the applicant.
+pub(crate) async fn remaining_questions(page: &Page) -> Result<Option<String>, FillError> {
+    let pending = page.evaluate(r#"(() => {
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+        const questions = new Set();
+        for (const el of document.querySelectorAll('[data-field-path] textarea, [data-field-path] input, [data-field-path] select')) {
+            if (!visible(el) || !el.willValidate || !el.validity.valueMissing || el.type === 'file') continue;
+            const group = el.closest('[data-field-path]');
+            questions.add(group.querySelector('label,legend')?.innerText?.trim() || "Required question");
+        }
+        for (const group of document.querySelectorAll('fieldset')) {
+            if (!visible(group) || !/\bconsent\b/i.test(group.innerText)) continue;
+            const radios = [...group.querySelectorAll('input[type=radio]:enabled')];
+            if (radios.length && !radios.some(r => r.checked)) questions.add("Data consent");
+        }
+        return [...questions].map(q => q.slice(0, 160)).join(" • ");
+    })()"#).await?;
+    let labels = pending
+        .as_str()
+        .ok_or_else(|| FillError::UnexpectedForm("Could not check Ashby questions".into()))?;
+    Ok((!labels.is_empty()).then(|| format!("Ashby needs your answer to {labels}")))
 }
 
 /// How answers go into an Ashby form.
@@ -292,7 +342,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
     match (answer, &field.question.kind) {
         (Answer::Text(text), Kind::Location) => {
             let search = combobox(path);
-            let first = Locator::css("[role=\"option\"]");
+            let first = offered_option(path, None);
             // Some location lists hold only countries, and some find a city only by its name
             // alone, so the place is typed in shorter forms until the list offers something.
             let city = text.split(',').next().unwrap_or(text).trim();
@@ -320,12 +370,74 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
                 }
                 seen = Some((typed.to_owned(), offered));
             }
+            page.press(Key::Escape).await?;
             match seen {
                 Some((_, offered)) if !offered.is_empty() => {
                     Err(Problem::Shows(format!("{offered} as the closest place")))
                 }
                 _ => Err(Problem::Mismatch("the location list offers no such place")),
             }
+        }
+        (Answer::Text(text), Kind::Search) if path == "_systemfield_education_history-school" => {
+            let search = combobox(path);
+            page.fill(&search, text).await?;
+            // The school name is followed by the country and domain in the same option.
+            let option = Locator::script(
+                "the matching school",
+                format!(
+                    r#"(() => {{
+                const input = {};
+                const list = document.getElementById(input?.getAttribute('aria-controls') ?? '');
+                const wanted = {}.trim().toLowerCase();
+                const matches = [...list?.querySelectorAll('[role=option]') ?? []].filter(row => {{
+                    const name = row.querySelector('[class*="canonicalSchoolResultName"]') ?? row;
+                    return row.getClientRects().length && name.textContent.trim().toLowerCase() === wanted;
+                }});
+                return matches.length === 1 ? matches[0] : null;
+            }})()"#,
+                    search.as_script(),
+                    quoted(text)
+                ),
+            );
+            if let Err(error) = page.wait_for(&option, OPTIONS_WAIT).await {
+                page.press(Key::Escape).await?;
+                return Err(error.into());
+            }
+            page.click(&option).await?;
+            expect_value(page, &search, text).await
+        }
+        (Answer::Text(text), _) if path == "_systemfield_education_history-endDate" => {
+            let mut parts = text.split('-');
+            let year = parts.next().unwrap_or_default();
+            let month = parts
+                .next()
+                .map(|m| m.parse::<u8>().ok().filter(|m| (1..=12).contains(m)));
+            if year.len() != 4 || !year.bytes().all(|d| d.is_ascii_digit()) || month == Some(None) {
+                return Err(Problem::Mismatch(
+                    "the graduation date needs a year or a year and month",
+                ));
+            }
+            let month = month.flatten();
+            let select = |index| {
+                Locator::script(
+                    "education date",
+                    format!(
+                        "document.getElementById('{}')?.querySelectorAll('select')[{}]",
+                        path, index
+                    ),
+                )
+            };
+            crate::generic::enter_select(page, &select(1), year).await?;
+            if let Some(month) = month {
+                crate::generic::enter_select(page, &select(0), &month.to_string()).await?;
+                expect_value(page, &select(0), &month.to_string()).await?;
+            } else if page.evaluate(&format!("({})?.required", select(0).as_script())).await? == true {
+                return Err(Problem::Mismatch(
+                    "the graduation month is missing from the school record",
+                ));
+            }
+            expect_value(page, &select(1), year).await?;
+            Ok(text.clone())
         }
         (Answer::Text(text), _) => {
             let input = Locator::css(&format!("[id=\"{path}\"]"));
@@ -378,14 +490,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
             let search = combobox(path);
             if page.evaluate(&format!("!!({})", search.as_script())).await? == true {
                 page.fill(&search, option).await?;
-                let offered = Locator::script(
-                    format!("the option {option:?}"),
-                    format!(
-                        "[...document.querySelectorAll('[role=\"option\"]')]\
-                         .find((element) => element.textContent.trim() === {}) ?? null",
-                        quoted(option.trim())
-                    ),
-                );
+                let offered = offered_option(path, Some(option.trim()));
                 page.wait_for(&offered, OPTIONS_WAIT).await?;
                 page.click(&offered).await?;
                 expect_value(page, &search, option.trim()).await
@@ -422,6 +527,24 @@ async fn check(page: &Page, path: &str, option: &str) -> Result<(), Problem> {
     } else {
         Err(Problem::Mismatch("the option did not stay ticked"))
     }
+}
+
+/// Never take an option from a different question on the same page.
+fn offered_option(path: &str, wanted: Option<&str>) -> Locator {
+    Locator::script(
+        "an option for this field",
+        format!(
+            r#"(() => {{
+        const field = document.querySelector('[data-field-path="{path}"]');
+        const control = field?.querySelector('input[role=combobox]');
+        const list = document.getElementById(control?.getAttribute('aria-controls') ?? '') ?? field;
+        const wanted = {};
+        return [...list?.querySelectorAll('[role=option]') ?? []].find(el => el.getClientRects().length &&
+            (!wanted || el.textContent.trim().toLowerCase() === wanted.toLowerCase())) ?? null;
+    }})()"#,
+            quoted(wanted.unwrap_or_default())
+        ),
+    )
 }
 
 /// The question's heading. Every kind of field has one.
@@ -507,6 +630,29 @@ mod tests {
             "descriptionHtml": "<p>Build <b>fast</b> things &amp; ship.</p><ul><li>Rust</li><li>SQL</li></ul>",
             "applicationForm": { "sections": [{ "fieldEntries": entries }] },
         } } })
+    }
+
+    #[test]
+    fn education_history_uses_the_first_school_record() {
+        let fields = form(&reply(vec![entry(
+            "_systemfield_education_history",
+            "Education",
+            "EducationHistory",
+            true,
+        )]))
+        .unwrap()
+        .fields;
+        assert_eq!(fields.len(), 4);
+        for (field, part) in
+            fields
+                .iter()
+                .zip([SchoolPart::Name, SchoolPart::Degree, SchoolPart::Field, SchoolPart::To])
+        {
+            assert_eq!(field.question.role, Some(Role::School(0, part)));
+            assert!(field.required);
+        }
+        assert_eq!(fields[0].question.kind, Kind::Search);
+        assert_eq!(fields[3].path, "_systemfield_education_history-endDate");
     }
 
     #[test]

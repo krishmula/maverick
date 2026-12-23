@@ -260,11 +260,15 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                     if !complete {
                         filled.push(name.clone());
                     }
+                    let before = crate::generic::scan_page(page).await?;
                     page.click(&next_button(&key))
                         .await
                         .map_err(during(format!("pressing the button at the foot of \"{name}\"")))?;
                     let errors = refused(page, &key).await?;
                     if !errors.is_empty() {
+                        if *presses == 1 && crate::generic::repair(page, answers, &before, &mut whole).await? {
+                            continue;
+                        }
                         break 'screens stopped(&format!("Amazon did not take \"{name}\": {}", errors.join(" ")));
                     }
                 }
@@ -286,7 +290,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
         _ => format!("It answered: {}.", filled.join(", ")),
     };
     let review = match whole.end {
-        End::Review => " It stopped on the review. Read it, then submit the application yourself.",
+        End::Review => " It reached the review.",
         _ => "",
     };
     notes.insert(0, format!("{UNVERIFIED} {steps}{review}"));
@@ -703,19 +707,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job, key: &str) -> Resu
     let seen: Vec<Seen> = serde_json::from_value(seen)
         .map_err(|error| FillError::UnexpectedForm(format!("the step's fields could not be read: {error}")))?;
     let (held, open): (Vec<Field>, Vec<Field>) = fields(&seen).into_iter().partition(|field| field.held);
-    // Any step can ask about visas or the like, so the model reads the user's disclosures on
-    // every step. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = match answers.disclosures.is_empty() {
-        true => answers,
-        false => {
-            disclosing = Answers {
-                facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-                ..answers.clone()
-            };
-            &disclosing
-        }
-    };
+
     let form = Form {
         job: job.title.clone(),
         description: job.description.clone(),

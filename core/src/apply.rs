@@ -3,12 +3,14 @@
 //! goes into its page.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::amazon;
 use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered};
 use crate::ashby;
 use crate::eightfold;
+use crate::generic;
 use crate::greenhouse;
 use crate::icims;
 use crate::jobs::Application;
@@ -31,11 +33,13 @@ pub enum System {
     Icims,
     Amazon,
     Eightfold,
+    /// Any other HTTP(S) application site filled with Maverick's general form filler.
+    Generic,
 }
 
 impl System {
-    /// The system that hosts the posting at `address`, if Maverick can fill it.
-    pub fn of(address: &str) -> Option<Self> {
+    /// A configured application system with tailored code for `address`, if one matches.
+    pub fn configured(address: &str) -> Option<Self> {
         ashby::is_posting(address)
             .then_some(Self::Ashby)
             .or_else(|| greenhouse::is_posting(address).then_some(Self::Greenhouse))
@@ -44,6 +48,11 @@ impl System {
             .or_else(|| icims::is_posting(address).then_some(Self::Icims))
             .or_else(|| amazon::is_posting(address).then_some(Self::Amazon))
             .or_else(|| eightfold::is_posting(address).then_some(Self::Eightfold))
+    }
+
+    /// The system that hosts the posting at `address`, if Maverick can fill it.
+    pub fn of(address: &str) -> Option<Self> {
+        Self::configured(address).or_else(|| generic::is_posting(address).then_some(Self::Generic))
     }
 
     /// The posting's address without anything a tracker or a campaign added to it.
@@ -56,6 +65,7 @@ impl System {
             Self::Icims => icims::posting_address(address),
             Self::Amazon => amazon::posting_address(address),
             Self::Eightfold => eightfold::posting_address(address),
+            Self::Generic => generic::posting_address(address),
         }
     }
 
@@ -69,6 +79,7 @@ impl System {
             Self::Icims => icims::form_address(address),
             Self::Amazon => amazon::form_address(address),
             Self::Eightfold => eightfold::form_address(address),
+            Self::Generic => generic::form_address(address),
         }
     }
 
@@ -93,7 +104,7 @@ impl System {
                 Some(data) => matches!(crate::description::get(&data).await, Ok((404, _))),
                 None => false,
             },
-            Self::Workday | Self::Amazon => false,
+            Self::Workday | Self::Amazon | Self::Generic => false,
         }
     }
 
@@ -107,6 +118,7 @@ impl System {
             Self::Icims => icims::SUBMITTED,
             Self::Amazon => amazon::SUBMITTED,
             Self::Eightfold => eightfold::SUBMITTED,
+            Self::Generic => generic::SUBMITTED,
         }
     }
 
@@ -119,7 +131,69 @@ impl System {
             Self::Icims => "iCIMS",
             Self::Amazon => "Amazon",
             Self::Eightfold => "Eightfold",
+            Self::Generic => "General",
         }
+    }
+
+    /// Whether Maverick may press Submit on this system once nothing is left for the user.
+    pub fn auto_submits(self) -> bool {
+        match self {
+            Self::Ashby
+            | Self::Greenhouse
+            | Self::Lever
+            | Self::Workday
+            | Self::Icims
+            | Self::Eightfold
+            | Self::Amazon
+            | Self::Generic => true,
+        }
+    }
+
+    // A generic thank-you, navigation or disappearing form is not proof of receipt.
+    // Check the same signal before pressing, including on a repaired form.
+    fn confirmation(self) -> String {
+        if !matches!(self, Self::Amazon | Self::Generic) {
+            return format!(
+                "(document.querySelector({}) || location.pathname.includes('/jobTasks/completed/'))",
+                quoted(self.submitted())
+            );
+        }
+        format!(
+            r#"(() => {{
+            const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === "visible";
+            if ({amazon} && [...document.querySelectorAll({selector})].some(visible)) return true;
+            const receipt = /^(?:(?:your )?application (?:has been |was )?(?:successfully )?(?:submitted|received)(?: successfully)?|(?:thank you|thanks) for applying|we (?:have )?received your application)[.!]?$/i;
+            const confirms = text => receipt.test(text.trim().replace(/\s+/g, " "));
+            return confirms(document.title.replace(/^[\u2800-\u28ff] /, "").split(/ [-|] /)[0]) ||
+                [...document.querySelectorAll("h1,h2,h3,[role=status],[role=alert]")]
+                    .some(el => visible(el) && confirms(el.innerText));
+        }})()"#,
+            amazon = self == Self::Amazon,
+            selector = quoted(amazon::SUBMITTED)
+        )
+    }
+
+    fn application_button(self) -> Locator {
+        let script = format!(
+            r#"(() => {{
+            if ({confirmed}) return null;
+            const label = el => (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().replace(/\s+/g," ");
+            const scope = {amazon} ? document.getElementById("REVIEW_AND_SUBMIT") : document;
+            if (!scope) return null;
+            const actions = [...scope.querySelectorAll('button,input[type=submit],input[type=button],[role=button],a[href]')]
+                .filter(el => el.getClientRects().length && getComputedStyle(el).visibility === "visible"
+                    && !el.matches(':disabled,[aria-disabled=true]') && !el.closest('[inert]'))
+                .filter(el => /\bsubmit\b|^(?:send|apply|next|continue|proceed|save (?:and|&) (?:continue|next)|review|finish|complete|confirm|done)\b/i.test(label(el)));
+            if (actions.length !== 1) return null;
+            const button = actions[0];
+            if (!button.matches('button:not([type=reset]),input[type=submit],input[type=button],[role=button]:not(a)')) return null;
+            if (/^(submit|send) (my |your |job )?application$/i.test(label(button))) return button;
+            return /^submit$/i.test(label(button)) && ({amazon} || button.form?.querySelector('input[type=file][name*="resume" i]')) ? button : null;
+        }})()"#,
+            confirmed = self.confirmation(),
+            amazon = self == Self::Amazon
+        );
+        Locator::script("the application Submit button", script)
     }
 
     /// A script that gives the button that submits the form on screen, or null when the page
@@ -145,7 +219,8 @@ impl System {
                     return found.length === 1 ? found[0] : null;
                 })()"#
             }
-            Self::Icims | Self::Amazon => "null",
+            Self::Icims => return icims::step_button(None),
+            Self::Amazon | Self::Generic => return self.application_button(),
             Self::Ashby | Self::Greenhouse => {
                 r#"(() => {
                     const found = [...document.querySelectorAll("button")].filter((button) =>
@@ -171,12 +246,102 @@ impl System {
     /// Call this only for a report that `Report::held_for_the_user` lets through. It never
     /// presses twice: a press that is not confirmed is left for the user to look at.
     pub async fn submit(self, page: &Page) -> Result<Sent, FillError> {
-        if matches!(self, Self::Icims | Self::Amazon) {
-            let name = self.name();
-            return Ok(Sent::Unconfirmed(format!(
-                "Maverick filled the {name} application up to its last step. It leaves the submit on {name} to you \
-                 until it has seen {name} confirm one. Submit it in the tab."
-            )));
+        self.submit_if_approved(page, &AtomicBool::new(true)).await
+    }
+
+    /// Check the queue's live approval again after waiting for the button.
+    pub async fn submit_if_approved(self, page: &Page, may_submit: &AtomicBool) -> Result<Sent, FillError> {
+        self.submit_once(page, may_submit, &mut false, None).await
+    }
+
+    /// Only an explicit rejection can lead to a second press. The same form must still
+    /// be present, the rejected fields must be corrected and approval must still hold.
+    pub async fn submit_completed(
+        self,
+        page: &Page,
+        answers: &Answers,
+        report: &mut Report,
+        may_submit: &AtomicBool,
+    ) -> Result<Sent, FillError> {
+        if report.end == End::Sent {
+            return Ok(Sent::Confirmed);
+        }
+        if let Some(reason) = report.held_for_the_user() {
+            return Ok(Sent::Unconfirmed(reason));
+        }
+        if !self.auto_submits() || !may_submit.load(Ordering::SeqCst) {
+            return Ok(Sent::Unconfirmed(
+                "Automatic submission is unavailable for this application.".into(),
+            ));
+        }
+        if self == Self::Ashby
+            && let Some(reason) = ashby::remaining_questions(page).await?
+        {
+            return Ok(Sent::Unconfirmed(reason));
+        }
+        let mut before = generic::scan_page(page).await?;
+        if before.captcha || before.sign_in || before.closed {
+            return Ok(Sent::Unconfirmed("Check the application tab before submitting.".into()));
+        }
+        if before.fields.iter().any(|field| !field.validation.is_empty()) {
+            if !generic::repair(page, answers, &before, report).await? {
+                return Ok(Sent::Unconfirmed(
+                    "The page still shows a field error. Check it in the tab.".into(),
+                ));
+            }
+            before = generic::scan_page(page).await?;
+        }
+        let mut rejected = false;
+        let sent = self
+            .submit_once(page, may_submit, &mut rejected, Some((&before, &answers.email)))
+            .await?;
+        if rejected
+            && may_submit.load(Ordering::SeqCst)
+            && generic::repair(page, answers, &before, report).await?
+            && report.held_for_the_user().is_none()
+            && may_submit.load(Ordering::SeqCst)
+            && page.evaluate(&format!("!({})", self.confirmation())).await? == true
+        {
+            return self.submit_if_approved(page, may_submit).await;
+        }
+        Ok(sent)
+    }
+
+    async fn submit_once(
+        self,
+        page: &Page,
+        may_submit: &AtomicBool,
+        rejected: &mut bool,
+        context: Option<(&generic::Snapshot, &str)>,
+    ) -> Result<Sent, FillError> {
+        if self == Self::Icims {
+            return icims::submit(page, may_submit, rejected).await;
+        }
+        if self == Self::Ashby
+            && let Some(reason) = ashby::remaining_questions(page).await?
+        {
+            return Ok(Sent::Unconfirmed(reason));
+        }
+        // Recheck the current screen even after repair, which may expose new questions.
+        if matches!(self, Self::Generic | Self::Amazon) {
+            let screen = generic::scan_page(page).await?;
+            if screen.closed
+                || screen.sign_in
+                || screen.captcha
+                || !screen.errors.is_empty()
+                || screen
+                    .fields
+                    .iter()
+                    .any(|field| (field.required && !field.held) || !field.validation.is_empty())
+                || screen
+                    .step_lists
+                    .iter()
+                    .any(|list| generic::names_a_later_review(std::slice::from_ref(list)))
+            {
+                return Ok(Sent::Unconfirmed(
+                    "Check the remaining application steps and required fields in the tab.".into(),
+                ));
+            }
         }
         let button = self.submit_button();
         if !self
@@ -188,45 +353,163 @@ impl System {
                            Submit it in the tab yourself.";
             return Ok(Sent::Unconfirmed(missing.to_owned()));
         }
-        page.click(&button).await.map_err(during("pressing Submit"))?;
+        // A browser-blocked native submission never dispatches a submit event. Observe
+        // only the selected button's form and only the synchronous validity checks.
+        page.evaluate(&format!(
+            r#"(() => {{
+            const button = {};
+            const form = button?.form;
+            window.__maverickBlocked = false;
+            window.__maverickPressStart = performance.now();
+            window.__maverickInvalidBefore = new Set(document.querySelectorAll('[aria-invalid="true"]'));
+            const visibleErrors = () => [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
+                .filter((el) => {{
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+                }})
+                .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
+                .filter(Boolean);
+            window.__maverickErrorsBefore = new Set(visibleErrors());
+            if (!form || button.type !== 'submit' || form.noValidate || button.formNoValidate) return;
+            button.addEventListener("click", click => {{
+                let invalid = false, sent = false;
+                const refused = event => {{ if (event.isTrusted && event.target.form === form) invalid = true; }};
+                const submitted = () => {{ sent = true; }};
+                form.addEventListener("invalid", refused, true);
+                form.addEventListener("submit", submitted, true);
+                setTimeout(() => {{
+                    form.removeEventListener("invalid", refused, true);
+                    form.removeEventListener("submit", submitted, true);
+                    window.__maverickBlocked = invalid && !sent && click.isTrusted && !click.defaultPrevented;
+                }}, 0);
+            }}, {{capture:true, once:true}});
+        }})()"#,
+            button.as_script()
+        ))
+        .await?;
+        let lever_origin = if self == Self::Lever {
+            page.evaluate("location.href").await?
+        } else {
+            serde_json::Value::Null
+        };
+        let code_request = if self == Self::Greenhouse {
+            greenhouse::code_request(page).await
+        } else {
+            None
+        };
+        let since = jiff::Timestamp::now();
+        if !page
+            .click_if(&button, || may_submit.load(Ordering::SeqCst))
+            .await
+            .map_err(during("pressing Submit"))?
+        {
+            return Ok(Sent::Unconfirmed("Approval was withdrawn before submission.".into()));
+        }
         let look = format!(
             r#"(() => {{
-                if (document.querySelector({confirmation}) || location.pathname.includes("/jobTasks/completed/")) return "confirmed";
-                const refused = {eightfold} ? {refused} : [];
-                if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
+                if ({confirmation}) return "confirmed";
+
                 const text = document.body?.innerText ?? "";
                 if (/(security|verification) code/i.test(text)) return "code";
-                const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
-                const asked = [...document.querySelectorAll(challenges)].some((frame) => {{
+                const solved = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
+                    .some((el) => (el.value ?? "").trim().length > 0);
+                const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
+                const asked = !solved && [...document.querySelectorAll(challenges)].some((frame) => {{
+                    const src = frame.getAttribute("src") ?? "";
+                    if (src.includes("size=invisible") || frame.closest(".grecaptcha-badge")) return false;
                     const box = frame.getBoundingClientRect();
-                    return box.width > 100 && box.height > 100 && getComputedStyle(frame).visibility !== "hidden";
+                    return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
                 }});
-                return asked ? "challenge" : "waiting";
+                if (asked) return "challenge";
+                if ({lever} && location.hostname==="zoox.com") {{
+                    const h=document.querySelector("h1");
+                    if(h?.getClientRects().length && getComputedStyle(h).visibility==="visible")
+                        return {{url:location.href,heading:h.innerText}};
+                }}
+                if (window.__maverickBlocked) return "refused: The browser rejected a field.";
+                const refused = {eightfold} ? {refused} : [];
+                if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
+                const before = window.__maverickErrorsBefore ?? new Set();
+                const messages = [...document.querySelectorAll('[role="alert"], .ashby-application-form-error, .error-message, .field-error, .invalid-feedback')]
+                    .filter((el) => {{
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+                    }})
+                    .map((el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim())
+                    .filter(Boolean);
+                // Long employer restrictions are terminal, not field errors to repair and retry.
+                if ({ashby}) {{
+                    const refusal = messages.find(t => !before.has(t) && /^we couldn['’]t submit your application/i.test(t));
+                    if (refusal) return "declined: " + refusal.slice(0, 500);
+                }}
+                const formErrors = messages.filter((t) => t.length < 240 && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
+                if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
+                if ({ashby} && window.__maverickInvalidBefore) {{
+                    const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(el =>
+                        !window.__maverickInvalidBefore.has(el) && el.getClientRects().length &&
+                        getComputedStyle(el).visibility==="visible");
+                    if (invalid.length) return "invalid";
+                }}
+                return "waiting";
             }})()"#,
-            confirmation = quoted(self.submitted()),
+            lever = self == Self::Lever,
+            ashby = self == Self::Ashby,
+            confirmation = self.confirmation(),
             eightfold = self == Self::Eightfold,
             refused = eightfold::REFUSED,
         );
         let name = self.name();
         let deadline = Instant::now() + CONFIRM_WAIT;
-        let mut last = String::from("waiting");
+
+        let mut entered_code = false;
         while Instant::now() < deadline {
             tokio::time::sleep(CONFIRM_GAP).await;
-            match page.evaluate(&look).await {
-                Ok(state) => last = state.as_str().unwrap_or("waiting").to_owned(),
+            let state = match page.evaluate(&look).await {
+                Ok(state) => state,
                 Err(error) if error.ends_the_work() => return Err(during("waiting for the confirmation")(error)),
                 // The page is between two documents right after a submission.
                 Err(_) => continue,
+            };
+            if let (Some(from), Some(url), Some(heading)) =
+                (lever_origin.as_str(), state["url"].as_str(), state["heading"].as_str())
+                && lever::zoox_receipt(from, url, heading)
+            {
+                return Ok(Sent::Confirmed);
+            }
+            let last = state.as_str().unwrap_or("waiting");
+            if let Some(reason) = last.strip_prefix("declined: ") {
+                return Ok(Sent::Unconfirmed(reason.to_owned()));
             }
             if let Some(errors) = last.strip_prefix("refused: ") {
+                *rejected = !entered_code;
                 return Ok(Sent::Unconfirmed(format!(
                     "Maverick pressed Submit, and {name} did not take the form: {errors} Fix it in the tab, then \
                      submit it yourself."
                 )));
             }
-            match last.as_str() {
+            match last {
+                "invalid" => {
+                    return Ok(Sent::Unconfirmed(
+                        "Ashby marked a field invalid after Submit. Check the form and your email before trying again."
+                            .into(),
+                    ));
+                }
                 "confirmed" => return Ok(Sent::Confirmed),
+                "challenge" => {
+                    return Ok(Sent::Unconfirmed(format!(
+                        "Maverick pressed Submit, and {name} shows a check that you are human. Solve it in the tab."
+                    )));
+                }
+                "code" if entered_code => continue,
                 "code" => {
+                    if self == Self::Greenhouse
+                        && let Some((before, email)) = context
+                        && let Some(request) = &code_request
+                        && greenhouse::verify_application(page, before, email, since, may_submit, request).await
+                    {
+                        entered_code = true;
+                        continue;
+                    }
                     return Ok(Sent::Unconfirmed(format!(
                         "Maverick pressed Submit, and {name} asks for a code it sent to your email. Enter it in the tab."
                     )));
@@ -240,29 +523,71 @@ impl System {
             .ok()
             .and_then(|text| text.as_str().map(str::to_owned))
             .unwrap_or_default();
-        Ok(Sent::Unconfirmed(match last.as_str() {
-            "challenge" => {
-                format!("Maverick pressed Submit, and {name} shows a check that you are human. Solve it in the tab.")
-            }
-            _ => format!(
-                "Maverick pressed Submit, and {name} did not confirm within {} seconds. The page says {headline:?}. \
-                 Look at the tab before you do anything else: the application may have gone through.",
-                CONFIRM_WAIT.as_secs()
-            ),
-        }))
+        // Only diagnostic information. An HTTP error or an unchanged form
+        // cannot establish that the employer did not receive an application.
+        let details = if self == Self::Ashby {
+            page.evaluate(r#"(() => {
+                const start=window.__maverickPressStart;
+                if(start===undefined) return "The document changed.";
+                const status=performance.getEntriesByType("resource").filter(e=>e.startTime>=start &&
+                    ["fetch","xmlhttprequest"].includes(e.initiatorType) && new URL(e.name).hostname.endsWith(".ashbyhq.com"))
+                    .map(e=>e.responseStatus || "unknown").slice(-5);
+                const button=[...document.querySelectorAll("button")].find(b=>/^submit( application)?$/i.test(b.innerText.trim()));
+                return "Ashby request statuses: "+(status.join(", ") || "none observed")+
+                    ". Submit button: "+(!button?"absent":button.disabled?"disabled":"enabled")+". ";
+            })()"#).await.ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok(Sent::Unconfirmed(format!(
+            "Maverick pressed Submit, and {name} did not confirm within {} seconds. The page says {headline:?}. \
+                 {details}Check the tab and your email before trying again. The application may have gone through.",
+            CONFIRM_WAIT.as_secs()
+        )))
+    }
+
+    /// Fills a configured system directly, without delegating back to `generic`.
+    pub(crate) async fn fill_configured(
+        self,
+        page: &Page,
+        answers: &Answers,
+        may_submit: &AtomicBool,
+    ) -> Result<Report, FillError> {
+        let mut report = match self {
+            Self::Ashby => ashby::fill(page, answers).await,
+            Self::Greenhouse => greenhouse::fill(page, answers).await,
+            Self::Lever => lever::fill(page, answers).await,
+            Self::Workday => workday::fill(page, answers).await,
+            Self::Icims => icims::fill_steps(page, answers, &crate::credentials::Keychain, may_submit).await,
+            Self::Amazon => amazon::fill(page, answers).await,
+            Self::Eightfold => eightfold::fill(page, answers).await,
+            Self::Generic => Err(FillError::UnexpectedForm("not a configured system".into())),
+        }?;
+        // Ashby already checked follow-ups before its final consent and validity check.
+        if self != Self::Ashby && report.end == End::Page {
+            generic::fill_followups(page, answers, &mut report).await?;
+        }
+        Ok(report)
     }
 
     /// Fills the form in a tab that is on a posting of this system or on its form.
     /// It never submits.
     pub async fn fill(self, page: &Page, answers: &Answers) -> Result<Report, FillError> {
+        let (_, report) = self.fill_resolved(page, answers, &AtomicBool::new(false)).await?;
+        Ok(report)
+    }
+
+    /// Like `fill`, and also reports which system actually ran when `System::Generic` detected
+    /// and handed off to a configured application system.
+    pub async fn fill_resolved(
+        self,
+        page: &Page,
+        answers: &Answers,
+        may_submit: &AtomicBool,
+    ) -> Result<(System, Report), FillError> {
         match self {
-            Self::Ashby => ashby::fill(page, answers).await,
-            Self::Greenhouse => greenhouse::fill(page, answers).await,
-            Self::Lever => lever::fill(page, answers).await,
-            Self::Workday => workday::fill(page, answers).await,
-            Self::Icims => icims::fill(page, answers).await,
-            Self::Amazon => amazon::fill(page, answers).await,
-            Self::Eightfold => eightfold::fill(page, answers).await,
+            Self::Generic => generic::fill_or_handoff(page, answers, may_submit).await,
+            configured => Ok((configured, configured.fill_configured(page, answers, may_submit).await?)),
         }
     }
 }
@@ -285,6 +610,8 @@ pub enum FillError {
     /// The posting is no longer listed.
     Closed,
     UnexpectedForm(String),
+    /// Stop all page loops when a model answer no longer belongs to the current page.
+    Changed(String),
     /// The application is behind an account, and Maverick has no sign-in stored for the system.
     /// `service` is the name of the Keychain item it looks for.
     SignInNeeded {
@@ -320,7 +647,9 @@ impl fmt::Display for FillError {
                  in Terminal and type the password at the prompt. Then click Fill form again. \
                  Or sign in to {system} in that tab yourself."
             ),
-            Self::Busy(what_happened) | Self::SignIn(what_happened) => f.write_str(what_happened),
+            Self::Changed(what_happened) | Self::Busy(what_happened) | Self::SignIn(what_happened) => {
+                f.write_str(what_happened)
+            }
             Self::Page(error) => write!(f, "{error}"),
             Self::Interrupted { during, error } => write!(f, "{error} This happened while {during}."),
         }
@@ -384,17 +713,18 @@ impl Outcome {
 impl Report {
     /// Why the submit is left to the user, or `None` when Maverick may submit the form itself.
     ///
-    /// Maverick submits a form only when every answer in it is the user's own or follows from
-    /// the user's facts. A draft, an answer that did not go in and an open required field each
-    /// leave the form for the user.
+    /// Written answers pass the same submission checks as other answers. The fill checks
+    /// their quality before entry and reports an unsuccessful attempt as a failure.
     pub fn held_for_the_user(&self) -> Option<String> {
         let count = |holds: fn(&Outcome) -> bool| self.outcomes.iter().filter(|outcome| holds(outcome)).count();
         let fields = |count: usize, one: &str, many: &str| match count {
             1 => format!("1 {one}"),
             count => format!("{count} {many}"),
         };
-        if let End::Stopped(why) = &self.end {
-            return Some(why.clone());
+        match &self.end {
+            End::Stopped(why) => return Some(why.clone()),
+            End::Sent => return None,
+            End::Page | End::Review => {}
         }
         if let Some(problem) = &self.model_problem {
             return Some(format!("The model could not be asked: {problem}"));
@@ -402,6 +732,13 @@ impl Report {
         let failed = count(|outcome| matches!(outcome.result, FieldResult::Failed(_)));
         if failed > 0 {
             return Some(format!("{} could not be entered.", fields(failed, "answer", "answers")));
+        }
+        if self
+            .outcomes
+            .iter()
+            .any(|o| o.required && matches!(o.result, FieldResult::Left(Unanswered::NeedsUser)))
+        {
+            return Some("A required question needs your decision.".into());
         }
         // A form of several pages checked its own required fields on the way to its last page.
         let open = match self.end {
@@ -414,19 +751,6 @@ impl Report {
                 "{} {needs} your answer.",
                 fields(open, "required field", "required fields")
             ));
-        }
-        let drafts = count(|outcome| {
-            matches!(
-                outcome.result,
-                FieldResult::Filled {
-                    by: Source::Draft { .. },
-                    ..
-                }
-            )
-        });
-        if drafts > 0 {
-            let is = if drafts == 1 { "is a draft" } else { "are drafts" };
-            return Some(format!("{} {is} for you to read.", fields(drafts, "answer", "answers")));
         }
         None
     }
@@ -455,6 +779,8 @@ pub enum End {
     Stopped(String),
     /// The form has several pages, and the fill reached the last one, which only asks to submit.
     Review,
+    /// The site confirmed submission while Maverick was advancing through the form.
+    Sent,
 }
 
 /// Where an answer came from.
@@ -465,7 +791,7 @@ pub enum Source {
     Model {
         basis: String,
     },
-    /// A model drafted it from the user's resume. The user should read it before submitting.
+    /// The model wrote this answer from the resume and facts. It passed the writing checks.
     Draft {
         basis: String,
     },
@@ -494,120 +820,217 @@ pub enum FieldResult {
     Failed(String),
 }
 
-/// Fills every field of a form that is on screen and reports on each field, in the form's order.
-///
-/// The standard answers go in first. A model then answers what they left, from the user's facts,
-/// and drafts the essay questions from the user's resume.
+/// The same sequence applies to every platform, including forms discovered by the General Filler.
 pub async fn fill_form(page: &Page, answers: &Answers, form: Form, system: &impl Enter) -> Result<Report, FillError> {
-    let Form {
-        job,
-        description,
-        fields,
-    } = form;
-    let planned: Vec<Result<Answer, Unanswered>> = fields.iter().map(|field| answers.answer(&field.question)).collect();
-    let open = |essays: bool| open_for_a_model(&fields, &planned, essays);
-    let (factual, essays) = (open(false), open(true));
-    let mut results: Vec<Option<FieldResult>> = vec![None; fields.len()];
+    fill_form_with(page, answers, form, system, model::ask).await
+}
 
-    let requirements = description.clone();
-    // Drafting takes the model longest, so it starts first and runs beside everything else.
-    let drafting = (!answers.background.is_empty() && !essays.is_empty()).then(|| {
-        let (background, facts, voice, job) = (
-            answers.background.clone(),
-            answers.facts.clone(),
-            answers.voice.clone(),
-            job.clone(),
-        );
-        let questions: Vec<Question> = essays.iter().map(|&index| fields[index].question.clone()).collect();
-        tokio::spawn(async move {
-            let questions: Vec<&Question> = questions.iter().collect();
-            model::draft(&background, &facts, &voice, &job, &description, &questions).await
-        })
-    });
-    // The model works out the factual answers while the standard answers go in.
-    let asking = async {
-        if answers.facts.is_empty() || factual.is_empty() {
-            return None;
+/// The caller can supply recorded model replies to exercise the entire fill without sending
+/// applicant data anywhere. Only the platform and the generic controls can interact with the page.
+pub async fn fill_form_with<F>(
+    page: &Page,
+    answers: &Answers,
+    form: Form,
+    system: &impl Enter,
+    ask: impl Fn(String, String, usize) -> F,
+) -> Result<Report, FillError>
+where
+    F: Future<Output = Result<Vec<model::ModelAnswer>, String>>,
+{
+    let fields = &form.fields;
+    let mut planned: Vec<_> = fields.iter().map(|field| answers.answer(&field.question)).collect();
+    let mut results = vec![FieldResult::Left(Unanswered::NoRule); fields.len()];
+    // A resume upload may populate or redraw the rest of the page.
+    let mut order: Vec<_> = (0..fields.len()).collect();
+    order.sort_by_key(|&i| fields[i].question.role != Some(Role::Resume));
+    for i in order {
+        // Never overwrite a decision already present on the form. Only a
+        // deliberate handback establishes that the user reviewed it.
+        if fields[i].held && fields[i].question.decision(answers.standing).is_some() {
+            results[i] = FieldResult::Left(if answers.handed_back {
+                Unanswered::Held
+            } else {
+                Unanswered::NeedsUser
+            });
+            continue;
         }
-        let facts = facts_for_a_model(answers);
-        let ask = |asked: &[usize]| {
-            let questions: Vec<&Question> = asked.iter().map(|&index| &fields[index].question).collect();
-            let required: Vec<bool> = asked.iter().map(|&index| fields[index].required).collect();
-            let (facts, job, requirements) = (&facts, &job, &requirements);
-            async move { model::answer(facts, answers.standing, job, requirements, &questions, &required).await }
+        results[i] = match &planned[i] {
+            Ok(answer) => entered(system, page, &fields[i], answer, Source::StandardAnswer).await?,
+            Err(Unanswered::NeedsUser) => FieldResult::Left(Unanswered::NeedsUser),
+            Err(_) if fields[i].held => FieldResult::Left(Unanswered::Held),
+            Err(why) => FieldResult::Left(why.clone()),
         };
-        let mut said = ask(&factual).await;
-        // The model leaves a question it can answer now and then. A required one left blank
-        // keeps the form from going in, so those are asked once more on their own.
-        if let Ok(first) = &said {
-            let again: Vec<usize> = (0..factual.len())
-                .filter(|&at| fields[factual[at]].required && first.get(at).is_some_and(|said| said.answer.is_none()))
-                .collect();
-            if !again.is_empty() {
-                let asked: Vec<usize> = again.iter().map(|&at| factual[at]).collect();
-                if let (Ok(second), Ok(first)) = (ask(&asked).await, said.as_mut()) {
-                    for (&at, answer) in again.iter().zip(second) {
-                        if answer.answer.is_some() {
-                            first[at] = answer;
-                        }
-                    }
-                }
-            }
-        }
-        Some(said)
-    };
-    let entering = async {
-        // The resume goes first, because Ashby can fill other fields from it.
-        let resume_first = (0..fields.len()).filter(|&index| fields[index].question.role == Some(Role::Resume));
-        let rest = (0..fields.len()).filter(|&index| fields[index].question.role != Some(Role::Resume));
-        for index in resume_first.chain(rest) {
-            if let Ok(answer) = &planned[index] {
-                results[index] = Some(entered(system, page, &fields[index], answer, Source::StandardAnswer).await?);
-            }
-        }
-        Ok::<_, FillError>(())
-    };
-    let (said, entered_standard) = tokio::join!(asking, entering);
-    entered_standard?;
-
-    let mut model_problem = None;
-    let drafted = match drafting {
-        Some(drafting) => Some(drafting.await.unwrap_or_else(|stopped| Err(stopped.to_string()))),
-        None => None,
-    };
-    let from_model: [FromModel<'_>; 2] = [
-        (&factual, said, |basis| Source::Model { basis }),
-        (&essays, drafted, |basis| Source::Draft { basis }),
-    ];
-    for (asked, said, by) in from_model {
-        match said {
-            None => {}
-            Some(Err(problem)) => model_problem = Some(problem),
-            Some(Ok(said)) => {
-                for (&index, said) in asked.iter().zip(said) {
-                    let Some(stated) = said.answer else { continue };
-                    results[index] = Some(match fields[index].question.kind.answer_from(&stated) {
-                        Ok(answer) => entered(system, page, &fields[index], &answer, by(said.basis)).await?,
-                        Err(why) => FieldResult::Left(why),
-                    });
-                }
-            }
-        }
     }
 
-    let outcomes = fields
+    let mut model_problem = None;
+    let mut previous = vec![String::new(); fields.len()];
+    let mut snapshot = inspect(page, fields, &mut results).await?;
+    // When the platform reports an unfamiliar widget, the DOM may still identify
+    // a standard input. Try the user's saved answers against that input first.
+    let mut changed = false;
+    for (i, field) in fields.iter().enumerate() {
+        if !matches!(field.question.kind, Kind::Unsupported(_)) || !can_try(field, &results[i]) {
+            continue;
+        }
+        let Some(control) = snapshot.control(field) else {
+            continue;
+        };
+        if control.held || control.widget == "file" {
+            continue;
+        }
+        let mut target = field.clone();
+        target.question.kind = generic::infer_kind(control, target.question.role);
+        if let Ok(answer) = answers.answer(&target.question) {
+            let result = generic::enter_control(page, control, &target, &answer).await;
+            results[i] = entry_result(result, field, Source::StandardAnswer)?;
+            planned[i] = Ok(answer);
+            changed = true;
+        }
+    }
+    if changed {
+        snapshot = inspect(page, fields, &mut results).await?;
+    }
+    // Normal fills and corrections use the same disclosures, including on employer forms.
+    let mut facts = facts_for_a_model(answers);
+    facts.extend(answers.disclosures.iter().cloned());
+    // First ask about every unresolved field. One fresh look at the page and one recovery
+    // attempt are enough. Never repeat successful entries or advance the page in this loop.
+    for recovery in [false, true] {
+        let pending: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| {
+                let question = model_question(
+                    field,
+                    &results[i],
+                    &planned[i],
+                    snapshot.control(field),
+                    recovery.then_some(previous[i].as_str()),
+                )?;
+                Some((i, question))
+            })
+            .collect();
+        if pending.is_empty()
+            || (facts.is_empty()
+                && answers.background.is_empty()
+                && answers.standing == Default::default()
+                && pending.iter().all(|(i, _)| planned[*i].is_err()))
+        {
+            break;
+        }
+        let questions: Vec<_> = pending.iter().map(|(_, q)| q).collect();
+        let mut request = model::form_request(
+            &answers.background,
+            &facts,
+            &answers.voice,
+            &form.job,
+            &form.description,
+            &questions,
+        );
+        request.push_str(&model::required_line(
+            &pending.iter().map(|(i, _)| fields[*i].required).collect::<Vec<_>>(),
+        ));
+        let replies = match ask(model::form_instructions(answers.standing), request, pending.len()).await {
+            Ok(replies) if replies.len() != pending.len() => {
+                model_problem = Some("The model returned the wrong number of answers.".into());
+                continue;
+            }
+            Ok(replies) => {
+                model_problem = None;
+                replies
+            }
+            Err(problem) => {
+                model_problem = Some(problem);
+                if recovery {
+                    break;
+                }
+                snapshot = inspect(page, fields, &mut results).await?;
+                continue;
+            }
+        };
+        // A model call can outlast a redirect or redraw. Never put an answer for
+        // one page into a different page, or replace a value the user just entered.
+        let current = inspect(page, fields, &mut results).await?;
+        if !snapshot.url.is_empty() && (snapshot.url != current.url || snapshot.document_id != current.document_id) {
+            return Err(FillError::Changed(
+                "The page changed while Maverick was answering. Check the new page.".into(),
+            ));
+        }
+        for ((i, question), reply) in pending.into_iter().zip(replies) {
+            let field = &fields[i];
+            if !can_try(field, &results[i]) {
+                continue;
+            }
+            if let Some(before) = snapshot.control(field)
+                && current.control(field).is_none_or(|now| {
+                    before.id != now.id
+                        || before.form_id != now.form_id
+                        || before.label != now.label
+                        || before.widget != now.widget
+                        || before.value != now.value
+                        || before.options != now.options
+                        || before.constraints != now.constraints
+                })
+            {
+                return Err(FillError::Changed(format!(
+                    "The field {:?} changed while Maverick was answering. Check it in the tab.",
+                    field.question.title
+                )));
+            }
+            let Some(stated) = reply.answer else {
+                previous[i] = format!("no answer. {}", reply.basis);
+                if recovery && !matches!(results[i], FieldResult::Failed(_)) {
+                    let reason = if reply.basis.trim().is_empty() {
+                        "the model gave no answer".into()
+                    } else {
+                        limited(&reply.basis)
+                    };
+                    results[i] = FieldResult::Left(Unanswered::Unresolved(reason));
+                }
+                continue;
+            };
+            previous[i] = stated.clone();
+            let written = is_written(&field.question, reply.written);
+            let proposed = match model_value(&question.kind, &stated, written, planned[i].as_ref().ok()) {
+                Ok(value) => value,
+                Err(why) => {
+                    previous[i].push_str(&format!(" rejected: {why}"));
+                    if !matches!(results[i], FieldResult::Failed(_)) {
+                        results[i] = FieldResult::Failed(why);
+                    }
+                    continue;
+                }
+            };
+            let by = if written {
+                Source::Draft { basis: reply.basis }
+            } else {
+                Source::Model { basis: reply.basis }
+            };
+            // A failed platform interaction can use the same generic controls as an
+            // unfamiliar site. The browser, never the model, identifies the target.
+            let alternate = matches!(field.question.kind, Kind::Unsupported(_))
+                || matches!(results[i], FieldResult::Failed(_)) && recovery;
+            results[i] = if alternate && let Some(control) = current.control(field) {
+                let target = Field {
+                    question,
+                    ..field.clone()
+                };
+                let result = generic::enter_control(page, control, &target, &proposed).await;
+                entry_result(result, field, by)?
+            } else {
+                entered(system, page, field, &proposed, by).await?
+            };
+        }
+        snapshot = inspect(page, fields, &mut results).await?;
+    }
+    let outcomes = form
+        .fields
         .into_iter()
         .zip(results)
-        .zip(planned)
-        .map(|((field, result), planned)| Outcome {
+        .map(|(field, result)| Outcome {
             title: field.question.title,
             required: field.required,
-            result: match (result, planned) {
-                (Some(result), _) => result,
-                (None, Err(_)) if field.held => FieldResult::Left(Unanswered::Held),
-                (None, Err(why)) => FieldResult::Left(why),
-                (None, Ok(_)) => unreachable!("every planned answer was entered above"),
-            },
+            result,
         })
         .collect();
     Ok(Report {
@@ -618,15 +1041,211 @@ pub async fn fill_form(page: &Page, answers: &Answers, form: Form, system: &impl
     })
 }
 
+fn model_question(
+    field: &Field,
+    result: &FieldResult,
+    plan: &Result<Answer, Unanswered>,
+    control: Option<&generic::ScannedField>,
+    retry: Option<&str>,
+) -> Option<Question> {
+    if !can_try(field, result) || field.question.decision(Default::default()).is_some() {
+        return None;
+    }
+    let mut question = field.question.clone();
+    if matches!(question.kind, Kind::Unsupported(_)) {
+        let control = control?;
+        question.kind = generic::infer_kind(control, question.role);
+        if matches!(question.kind, Kind::File | Kind::Unsupported(_)) {
+            return None;
+        }
+    }
+    if let Some(control) = control {
+        if control.widget == "file" {
+            return None;
+        }
+        if retry.is_some()
+            && !control.options.is_empty()
+            && matches!(question.kind, Kind::Choice { .. } | Kind::Choices { .. })
+        {
+            let updated = generic::infer_kind(control, question.role);
+            if std::mem::discriminant(&updated) == std::mem::discriminant(&question.kind) {
+                question.kind = updated;
+            }
+        }
+        question
+            .title
+            .push_str(&format!(" [input: {} {}]", control.widget, control.constraints));
+        if !control.validation.is_empty() {
+            question
+                .title
+                .push_str(&format!(" [validation: {}]", control.validation));
+        }
+    }
+    if question.decision(Default::default()).is_some() {
+        return None;
+    }
+    if let Some(role) = question.role {
+        let label = match role {
+            Role::Work(index, part) => format!("Job {} {part:?}", index + 1),
+            Role::School(index, part) => format!("School {} {part:?}", index + 1),
+            role => format!("{role:?}"),
+        };
+        question.title.push_str(&format!(" [field: {label}]"));
+    }
+    if let Err(Unanswered::NoSuchOption(value)) = plan {
+        question.title.push_str(&format!(
+            " [match this saved value to an equivalent option only: {}]",
+            limited(value)
+        ));
+    }
+    if let Ok(answer) = plan {
+        question
+            .title
+            .push_str(&format!(" [saved answer: {answer:?}, reformat only]"));
+    }
+    if let FieldResult::Failed(problem) = result {
+        question
+            .title
+            .push_str(&format!(" [entry failed: {}]", limited(problem)));
+    }
+    if let Some(previous) = retry {
+        question.title.push_str(&format!(" [retry: {}]", limited(previous)));
+    }
+    Some(question)
+}
+
+fn limited(text: &str) -> String {
+    text.chars().take(240).collect()
+}
+
+/// Some controls accept keystrokes but reject the value. Check the browser's validation
+/// result before considering such a field finished, even when the displayed value matched.
+async fn inspect(page: &Page, fields: &[Field], results: &mut [FieldResult]) -> Result<generic::Snapshot, FillError> {
+    if fields.is_empty() {
+        return Ok(generic::Snapshot::default());
+    }
+    let snapshot = match generic::scan_page(page).await {
+        Ok(snapshot) => snapshot,
+        Err(FillError::Interrupted { during, error }) if error.ends_the_work() => {
+            return Err(FillError::Interrupted { during, error });
+        }
+        // A platform can still read its own controls when a generic scan is unavailable.
+        Err(_) => return Ok(generic::Snapshot::default()),
+    };
+    for (field, result) in fields.iter().zip(results) {
+        if let Some(control) = snapshot.control(field) {
+            if matches!(result, FieldResult::Filled { .. }) && !control.validation.is_empty() {
+                *result = FieldResult::Failed(control.validation.clone());
+            } else if matches!(
+                result,
+                FieldResult::Left(Unanswered::NoRule | Unanswered::Unsupported(_))
+            ) && control.held
+                && control.validation.is_empty()
+            {
+                // A resume upload or another answer may have populated it during this pass.
+                *result = FieldResult::Left(Unanswered::Held);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+fn can_try(field: &Field, result: &FieldResult) -> bool {
+    if matches!(
+        result,
+        FieldResult::Filled { .. } | FieldResult::Left(Unanswered::Held | Unanswered::NotNeeded)
+    ) {
+        return false;
+    }
+    let q = &field.question;
+    let title = q.title.to_lowercase();
+    if matches!(q.kind, Kind::File)
+        || matches!(&q.kind, Kind::Unsupported(name) if name.to_lowercase().contains("signature"))
+        || ["signature", "password", "verification code", "one-time code"]
+            .iter()
+            .any(|word| title.contains(word))
+    {
+        return false;
+    }
+    // Never invent a missing job, school record or identity field. A known value
+    // which failed to go in can still be reformatted or entered another way.
+    matches!(
+        result,
+        FieldResult::Failed(_) | FieldResult::Left(Unanswered::NoSuchOption(_) | Unanswered::Unsupported(_))
+    ) || q.role.is_none_or(Role::takes_a_model_answer)
+}
+
+fn is_written(question: &Question, written: bool) -> bool {
+    let title = question.title.to_lowercase();
+    matches!(question.kind, Kind::LongText)
+        || matches!(question.kind, Kind::Text | Kind::Unsupported(_))
+            && (written
+                || [
+                    "describe ",
+                    "tell us about",
+                    "explain ",
+                    "why do you",
+                    "why are you",
+                    "why us",
+                ]
+                .iter()
+                .any(|phrase| title.contains(phrase)))
+}
+
+fn model_value(kind: &Kind, stated: &str, written: bool, saved: Option<&Answer>) -> Result<Answer, String> {
+    let stated = if written {
+        model::check_essay(stated)?
+    } else {
+        stated.trim().to_owned()
+    };
+    if stated.is_empty() {
+        return Err("empty answer".into());
+    }
+    let answer = if let Kind::Choices { options } = kind {
+        let mut selected = Vec::new();
+        for label in stated.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(option) = options.iter().find(|s| s.as_str() == label) else {
+                return Err("a selection was not among the available options".into());
+            };
+            if !selected.contains(option) {
+                selected.push(option.clone());
+            }
+        }
+        Answer::Choices(selected)
+    } else {
+        kind.answer_from(&stated).map_err(|why| why.to_string())?
+    };
+    if let Some(saved) = saved
+        && saved != &answer
+    {
+        // Formatting a phone number is fine. Changing a saved answer to get past
+        // validation is not.
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        if !matches!((kind, saved, &answer), (Kind::Phone, Answer::Text(a), Answer::Text(b))
+            if !digits(a).is_empty() && digits(a) == digits(b) && b.chars().all(|c| c.is_ascii_digit() || "+- ().".contains(c)))
+        {
+            return Err("the proposed correction changes a saved answer".into());
+        }
+    }
+    Ok(answer)
+}
+
 /// The user's facts, with the address a form can ask for in words of its own, such as "ZIP code".
-fn facts_for_a_model(answers: &Answers) -> Vec<String> {
+pub fn facts_for_a_model(answers: &Answers) -> Vec<String> {
     let address = answers.address.as_ref().map(|at| {
         format!(
             "Mailing address: {}, {}, {} {}, {}.",
             at.street, at.city, at.region, at.postal_code, at.country
         )
     });
-    answers.facts.iter().cloned().chain(address).collect()
+    let mut facts: Vec<_> = answers.facts.iter().cloned().chain(address).collect();
+    for (i, job) in answers.work.iter().enumerate() {
+        facts.push(format!("Job {}: {}", i + 1, serde_json::json!(job)));
+    }
+    for (i, school) in answers.education.iter().enumerate() {
+        facts.push(format!("School {}: {}", i + 1, serde_json::json!(school)));
+    }
+    facts
 }
 
 /// The fact that says where the user applied before, from the applications on record. A model
@@ -644,7 +1263,7 @@ pub fn applied_before(applications: &[Application]) -> Option<String> {
 }
 
 /// The places of the questions the standard answers left for a model: the essays, or the rest.
-/// Essays go to their own model call.
+/// The gaps rehearsal skips writing essays.
 fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], essays: bool) -> Vec<usize> {
     (0..fields.len())
         .filter(|&index| {
@@ -652,16 +1271,19 @@ fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], es
             let supported = !matches!(kind, Kind::File | Kind::Unsupported(_));
             // An answer the form holds came from the user, so no model replaces it.
             let for_a_model = fields[index].question.role.is_none_or(Role::takes_a_model_answer);
-            let open = planned[index].is_err() && !fields[index].held && for_a_model;
-            open && supported && matches!(kind, Kind::LongText) == essays
+            let open = fields[index].question.decision(Default::default()).is_none()
+                && planned[index].is_err()
+                && !fields[index].held
+                && for_a_model;
+            open && supported && is_written(&fields[index].question, false) == essays
         })
         .collect()
 }
 
 /// What a fill of `form` would do, worked out without a page. Nothing is entered anywhere.
 ///
-/// The model answers the factual questions as it would in a fill. An essay is reported as a
-/// draft and is not written.
+/// The rehearsal checks factual answers only. A required essay stays unverified until
+/// an actual fill generates and checks it.
 pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     let Form {
         job,
@@ -670,15 +1292,10 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     } = form;
     let planned: Vec<Result<Answer, Unanswered>> = fields.iter().map(|field| answers.answer(&field.question)).collect();
     let factual = open_for_a_model(&fields, &planned, false);
-    let essays = match answers.background.is_empty() {
-        true => Vec::new(),
-        false => open_for_a_model(&fields, &planned, true),
-    };
     let would = |shown: String, by| FieldResult::Filled { shown, by };
     let mut results: Vec<Option<FieldResult>> = vec![None; fields.len()];
-    for &index in &essays {
-        let basis = "not written in a rehearsal".to_owned();
-        results[index] = Some(would(String::new(), Source::Draft { basis }));
+    for index in open_for_a_model(&fields, &planned, true) {
+        results[index] = Some(FieldResult::Left(Unanswered::NotRehearsed));
     }
     let mut model_problem = None;
     if !answers.facts.is_empty() && !factual.is_empty() {
@@ -697,10 +1314,12 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
             Ok(said) => {
                 for (&index, said) in factual.iter().zip(said) {
                     let Some(stated) = said.answer else { continue };
-                    results[index] = Some(match fields[index].question.kind.answer_from(&stated) {
-                        Ok(_) => would(stated, Source::Model { basis: said.basis }),
-                        Err(why) => FieldResult::Left(why),
-                    });
+                    results[index] = Some(
+                        match model_value(&fields[index].question.kind, &stated, said.written, None) {
+                            Ok(_) => would(stated, Source::Model { basis: said.basis }),
+                            Err(why) => FieldResult::Failed(why),
+                        },
+                    );
                 }
             }
         }
@@ -727,13 +1346,6 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     }
 }
 
-/// The fields a model call was asked about, what it said, and how to label its answers.
-type FromModel<'a> = (
-    &'a Vec<usize>,
-    Option<Result<Vec<model::ModelAnswer>, String>>,
-    fn(String) -> Source,
-);
-
 /// Enters one answer. An error means the link to the tab is gone, so no later field can work either.
 async fn entered(
     system: &impl Enter,
@@ -742,12 +1354,17 @@ async fn entered(
     answer: &Answer,
     by: Source,
 ) -> Result<FieldResult, FillError> {
-    match system.enter(page, field, answer).await {
+    entry_result(system.enter(page, field, answer).await, field, by)
+}
+
+fn entry_result(result: Result<String, Problem>, field: &Field, by: Source) -> Result<FieldResult, FillError> {
+    match result {
         Ok(shown) => Ok(FieldResult::Filled { shown, by }),
         Err(Problem::Page(error)) if error.ends_the_work() => {
             Err(during(format!("filling {:?}", field.question.title))(error))
         }
         Err(Problem::NotNeeded) => Ok(FieldResult::Left(Unanswered::NotNeeded)),
+        Err(Problem::NoSuchRow(answer)) if !field.required => Ok(FieldResult::Left(Unanswered::NoSuchOption(answer))),
         Err(problem) => Ok(FieldResult::Failed(problem.to_string())),
     }
 }
@@ -758,6 +1375,8 @@ pub enum Problem {
     /// The field does not show what was entered.
     Shows(String),
     Mismatch(&'static str),
+    /// A searchable list has no matching row for this answer.
+    NoSuchRow(String),
     /// The page took the field away because of another answer.
     NotNeeded,
 }
@@ -769,6 +1388,7 @@ impl fmt::Display for Problem {
             Self::Shows(shown) if shown.is_empty() => f.write_str("the field stayed empty"),
             Self::Shows(shown) => write!(f, "the field shows {shown:?} instead"),
             Self::Mismatch(problem) => f.write_str(problem),
+            Self::NoSuchRow(answer) => write!(f, "the list has no row for {answer:?}"),
             Self::NotNeeded => Unanswered::NotNeeded.fmt(f),
         }
     }
@@ -853,6 +1473,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_preserves_saved_values_and_rejects_invented_options() {
+        let phone = Answer::Text("+1 234 567".into());
+        assert!(model_value(&Kind::Phone, "1234567", false, Some(&phone)).is_ok());
+        assert!(model_value(&Kind::Phone, "1234568", false, Some(&phone)).is_err());
+        assert!(model_value(&Kind::YesNo, "yes", false, Some(&Answer::YesNo(false))).is_err());
+        let choices = Kind::Choices {
+            options: vec!["Rust".into(), "C++".into()],
+        };
+        assert!(model_value(&choices, "Rust\nGo", false, None).is_err());
+        assert_eq!(
+            model_value(&choices, "C++\nRust\nRust", false, None).unwrap(),
+            Answer::Choices(vec!["C++".into(), "Rust".into()])
+        );
+    }
+
+    #[test]
+    fn a_repeated_question_needs_a_unique_target_for_recovery() {
+        let mut snapshot = generic::Snapshot::default();
+        for name in ["school_1", "school_2"] {
+            snapshot.fields.push(generic::ScannedField {
+                label: "School".into(),
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut field = Field {
+            path: String::new(),
+            required: true,
+            held: false,
+            question: Question {
+                title: "School".into(),
+                kind: Kind::Text,
+                role: None,
+            },
+        };
+        assert!(snapshot.control(&field).is_none());
+        field.path = "school_2".into();
+        assert_eq!(snapshot.control(&field).unwrap().name, "school_2");
+    }
+
+    #[test]
     fn the_applications_on_record_say_where_the_user_applied_before() {
         assert_eq!(applied_before(&[]), None);
         let sent = |role: Option<&str>| Application {
@@ -921,10 +1582,14 @@ mod tests {
             held(vec![own(), left(true)]).as_deref(),
             Some("1 required field needs your answer.")
         );
-        // A draft holds the form back even where the question is optional: the user has not read it.
-        assert_eq!(
-            held(vec![own(), draft(false)]).as_deref(),
-            Some("1 answer is a draft for you to read.")
+        assert_eq!(held(vec![own(), draft(false), draft(true)]), None);
+        assert!(held(vec![draft(true), left(true)]).is_some());
+        assert!(
+            held(vec![
+                draft(true),
+                outcome(true, FieldResult::Failed("invalid essay".into()))
+            ])
+            .is_some()
         );
         assert_eq!(
             held(vec![
@@ -934,13 +1599,41 @@ mod tests {
             .as_deref(),
             Some("1 answer could not be entered.")
         );
-        let mut unasked = report(vec![own()], End::Page);
+        let mut unasked = report(vec![own(), draft(true)], End::Page);
         unasked.model_problem = Some("no model is set up".into());
         assert!(unasked.held_for_the_user().is_some());
     }
 
+    #[tokio::test]
+    async fn a_rehearsal_cannot_count_an_unwritten_required_essay_as_filled() {
+        let form = Form {
+            job: "Engineer".into(),
+            description: String::new(),
+            fields: vec![Field {
+                path: "experience".into(),
+                required: true,
+                held: false,
+                question: Question {
+                    title: "Describe your Python experience".into(),
+                    kind: Kind::Text,
+                    role: None,
+                },
+            }],
+        };
+        let answers = Answers {
+            background: vec!["Built Python tools.".into()],
+            ..Answers::default()
+        };
+        let report = rehearse(&answers, form).await;
+        assert!(matches!(
+            report.outcomes[0].result,
+            FieldResult::Left(Unanswered::NotRehearsed)
+        ));
+        assert!(report.held_for_the_user().is_some());
+    }
+
     #[test]
-    fn a_form_of_several_pages_is_submitted_only_from_its_last_page() {
+    fn a_form_of_several_pages_can_finish_at_review_or_with_a_confirmed_submission() {
         let own = || outcome(true, filled(Source::StandardAnswer));
         let left = || outcome(true, FieldResult::Left(Unanswered::NoRule));
         // The system let every page through, so it holds an answer Maverick did not see.
@@ -957,6 +1650,10 @@ mod tests {
                 basis: "the resume".into(),
             }),
         );
-        assert!(report(vec![own(), draft], End::Review).held_for_the_user().is_some());
+        assert_eq!(
+            report(vec![own(), draft.clone()], End::Review).held_for_the_user(),
+            None
+        );
+        assert_eq!(report(vec![own(), left(), draft], End::Sent).held_for_the_user(), None);
     }
 }

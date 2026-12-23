@@ -505,6 +505,8 @@ impl Connections {
             return;
         };
         change(&mut self.scope);
+        self.browser
+            .update(cx, |browser, _| browser.restrict_auto_apply(Some(&self.scope)));
         if let Err(error) = self.scope.save(&database) {
             self.problem = Some(format!("Could not save what auto-apply covers: {error}"));
         }
@@ -573,8 +575,7 @@ impl Connections {
             .child(h_flex().w_full().gap(px(4.)).flex_wrap().children(platforms))
             .child(
                 ui::serif(
-                    "Maverick fills forms on Ashby, Greenhouse and Workday. On the others an approved posting \
-                     opens in a tab for you to finish.",
+                    "Maverick can submit on Ashby, Greenhouse, Lever, Workday, Eightfold and iCIMS. Other sites may need you to submit.",
                 )
                 .text_color(palette.muted)
                 .max_w(px(620.)),
@@ -1702,15 +1703,7 @@ impl Connections {
         let database = self.browser.read(cx).database();
         let on = database.as_deref().is_some_and(maverick_core::auto::is_on);
         let state = if on { "on" } else { "off" };
-        let explained = if on {
-            "Each hour Maverick sends a LinkedIn draft to the best two people in the US found at approved \
-             postings on the platforms and at the companies below, at most two people per company a day, and \
-             sends the waiting hiring-post drafts, up to 20 a day in all, without your review. Maverick never \
-             approves a posting itself."
-        } else {
-            "Every LinkedIn draft waits for you. Turn this on to let Maverick message people at the postings you \
-             approve, and send hiring-post drafts."
-        };
+        let explained = "Maverick fills applications you approve or start with Run queue. With Auto-apply on, it also submits completed applications on supported sites within the selection below. Otherwise it waits for you. LinkedIn messages always require your approval.";
         v_flex()
             .gap(px(10.))
             .child(
@@ -1734,12 +1727,15 @@ impl Connections {
                         h_flex()
                             .gap(px(8.))
                             .child(checkbox(on, palette))
-                            .child(ui::serif("When I approve a posting, reach out for me")),
+                            .child(ui::serif("Submit completed applications for jobs I approve")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(database) = this.browser.read(cx).database() else {
                             return;
                         };
+                        if on {
+                            this.browser.update(cx, |browser, _| browser.restrict_auto_apply(None));
+                        }
                         if let Err(error) = maverick_core::auto::set_on(&database, !on) {
                             this.problem = Some(format!("Could not save the auto-apply choice: {error}"));
                         }

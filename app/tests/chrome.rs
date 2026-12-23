@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use maverick_core::answers::Answers;
@@ -15,6 +16,7 @@ use maverick_core::ashby;
 use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab};
 use maverick_core::credentials::{Password, SignIn};
 use maverick_core::extension::{NATIVE_HOST, native_host_manifest};
+use maverick_core::generic::{self, ScreenAction, ScreenDecider, Snapshot};
 use maverick_core::greenhouse;
 use maverick_core::linkedin::{First, Reader, posts_page};
 use maverick_core::page::{Locator, Page, PageError};
@@ -91,6 +93,10 @@ fn launch(start_page: &str) -> Running {
 
 /// `launch`, in a Chrome that also runs the extensions `others` writes under the folder it is given.
 fn launch_beside(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>) -> Running {
+    launch_with_args(start_page, others, &[])
+}
+
+fn launch_with_args(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>, args: &[&str]) -> Running {
     let chrome = std::env::var("MAVERICK_E2E_CHROME").expect("MAVERICK_E2E_CHROME");
     let scratch = tempfile::tempdir().unwrap();
     let socket = scratch.path().join("bridge.sock");
@@ -115,6 +121,7 @@ fn launch_beside(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>) -> Ru
     let extensions: Vec<String> = extensions.iter().map(|folder| folder.display().to_string()).collect();
     let browser = Browser(
         Process::new(chrome)
+            .args(args)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--load-extension={}", extensions.join(",")))
             // A headless Chrome draws every tab. Only a Chrome with a window hides its background tabs.
@@ -960,6 +967,48 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
     );
 }
 
+#[tokio::test]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary"]
+async fn workday_checks_only_the_terms_box_when_the_user_opted_in() {
+    let form = serve(
+        r#"<div data-automation-id="progressBarActiveStep">Voluntary Disclosures</div>
+        <div data-automation-id="formField-terms" data-fkit-id="termsAndConditions--acceptTermsAndConditions">
+        <label for="terms">Yes, I have read and consent to the terms and conditions<abbr>*</abbr></label>
+        <input type="checkbox" id="terms"></div>
+        <div data-automation-id="formField-other" data-fkit-id="other">
+        <label for="other">Yes<abbr>*</abbr></label><input type="checkbox" id="other"></div>"#,
+    )
+    .await;
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    page.navigate(&form).await.unwrap();
+    let mut answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example","email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf","rules":[]
+    }))
+    .unwrap();
+    for enabled in [false, true] {
+        answers.standing.agrees_to_terms = enabled;
+        let job = workday::Job {
+            job: "Engineer".into(),
+            description: String::new(),
+        };
+        let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
+        assert_eq!(
+            page.evaluate("[document.getElementById('terms').checked,document.getElementById('other').checked]")
+                .await
+                .unwrap(),
+            json!([enabled, false]),
+            "{report:?}"
+        );
+    }
+}
+
 /// A reconstruction of the country fields of Workday's "My Information": see the comment at its
 /// top.
 const WORKDAY_COUNTRY: &str = include_str!("workday_country.html");
@@ -1125,6 +1174,7 @@ async fn fill_behind_the_reconstructed_wall(
 ) -> (Result<Report, FillError>, serde_json::Value) {
     page.navigate(&format!("{wall}?{outcome}")).await.unwrap();
     let answers: Answers = serde_json::from_value(json!({
+        "standing": {"agrees_to_terms": outcome.contains("allowTerms=1")},
         "name": "Ada Example",
         "email": "ada@example.com",
         "phone": "+1 415 555 0100",
@@ -1205,6 +1255,11 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
     // The wall opens on the chooser. Workday refuses the sign-in, so the account is created, with
     // the consent box ticked. A notice that shows for a moment is not taken for a stop.
     let outcome = "start=chooser&consent=1&signin=wrong&create=greets";
+    let (blocked, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
+    assert!(matches!(blocked, Err(FillError::SignIn(_))));
+    assert_eq!(seen["presses"], json!([sent("sign-in", json!({}))]));
+
+    let outcome = "start=chooser&consent=1&signin=wrong&create=greets&allowTerms=1";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let note = result.unwrap().note.unwrap();
     assert!(
@@ -1284,21 +1339,20 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     // Workday wants the new account's email address verified, and moves to its sign-in page.
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=wrong&create=verify", &sign_in).await;
     let told = stopped(result);
-    assert!(told.contains("asked it to create your account"), "{told}");
-    assert!(told.contains("We sent an email to verify your account."), "{told}");
-    assert!(
-        told.contains("open the email from Workday and verify. Then click Fill form again."),
-        "{told}"
-    );
+    assert!(told.contains("sent an email to ada@example.com"), "{told}");
+    assert!(told.contains("Open the email from Workday and verify"), "{told}");
     assert_eq!(forms(&seen), [signed_in.clone(), created.clone()]);
     assert_eq!(seen["path"], "/login");
 
     // The account exists and its email address is unverified. No account is created.
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=unverified", &sign_in).await;
     let told = stopped(result);
-    assert!(told.contains("may need its email address verified"), "{told}");
-    assert!(told.contains("your account may need verification"), "{told}");
-    assert_eq!(forms(&seen), std::slice::from_ref(&signed_in));
+    assert!(told.contains("sent an email to ada@example.com"), "{told}");
+    assert!(told.contains("Open the email from Workday and verify"), "{told}");
+    assert_eq!(
+        forms(&seen),
+        [signed_in.clone(), ("informationalBlurbButton".to_owned(), true)]
+    );
 
     // Both are refused: a wrong password for an account that exists. Each was tried once.
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=wrong&create=exists", &sign_in).await;
@@ -1312,7 +1366,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(forms(&seen), [signed_in.clone(), created.clone()]);
 
     // The employer's rules refuse the password before anything is sent.
-    let outcome = "consent=1&signin=wrong&create=weak";
+    let outcome = "consent=1&signin=wrong&create=weak&allowTerms=1";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let told = stopped(result);
     assert!(told.contains("The password must hold a made-up thing."), "{told}");
@@ -1672,7 +1726,7 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
             "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
         ],
         "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
-        "standing": { "agrees_to_terms": true },
+        "standing": { "privacy": true },
     }))
     .unwrap();
 
@@ -1708,6 +1762,335 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
     assert!(
         address.as_str().unwrap().contains("/careers/apply"),
         "the tab is still on the application"
+    );
+}
+
+/// A company's own application: a job page, a form behind Apply, and a last page whose button says
+/// Finish. The form shows its two steps. It keeps the ids of the buttons pressed in `window.pressed`.
+const COMPANY_SITE: &str = r##"<!doctype html>
+<title>Backend Engineer - Example Co</title>
+<style> .options { border: 1px solid } .options div { padding: 4px } </style>
+<main id="job">
+  <h1>Backend Engineer</h1>
+  <p>If this position has been filled, see our other openings.</p>
+  <button id="apply" type="button">Apply for this position</button>
+</main>
+<main id="form" hidden>
+  <h1>Your details</h1>
+  <ol class="steps"><li aria-current="step">Your details</li><li>Review</li></ol>
+  <p><label for="first">First name *</label> <input id="first" required></p>
+  <div data-field-path="other"><div role="option" onclick="pressed.push('unrelated')">Springfield, IL</div></div>
+  <p><label for="place">Location</label> <input id="place" autocomplete="off" aria-controls="places"></p>
+  <p><label for="phone">Phone</label><input id="phone" type="tel" required
+     oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(-10)">
+     <button type="button" aria-label="Change country for phone number, currently selected United States (+1)">+1</button></p>
+  <div id="places" class="options" role="listbox" hidden>
+    <div role="option">Springfield, MO, USA</div>
+    <div role="option">Springfield, IL, USA</div>
+  </div>
+  <div><label id="country-label">Country *</label>
+    <div><button id="country" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="country-label">Select…</button></div>
+  </div>
+  <div id="countries" class="options" hidden>
+    <div class="option">Australia</div><div class="option">United States</div>
+  </div>
+  <p><label for="now">Current position</label> <input id="now"></p>
+  <iframe id="check" src="http://127.0.0.1:1/challenges.cloudflare.com/turnstile" width="300" height="65"></iframe>
+  <p><button id="next" type="button">Next</button></p>
+</main>
+<main id="review" hidden>
+  <h1>Check your answers</h1>
+  <ol class="steps"><li>Your details</li><li aria-current="step">Review</li></ol>
+  <button id="finish" type="button">Finish</button>
+</main>
+<script>
+  window.pressed = [];
+  const $ = (id) => document.getElementById(id);
+  const show = (id) => ["job", "form", "review"].forEach((page) => { $(page).hidden = page !== id; });
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button) pressed.push(button.id);
+  });
+  $("apply").onclick = () => show("form");
+  $("next").onclick = () => show("review");
+  $("place").oninput = () => { $("places").hidden = false; };
+  $("places").onclick = (event) => {
+    if (event.target.matches("[role=option]")) { $("place").value = event.target.textContent; $("places").hidden = true; }
+  };
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") $("countries").hidden = true; });
+  $("country").onclick = () => { $("countries").hidden = !$("countries").hidden; };
+  $("countries").onclick = (event) => {
+    if (event.target.matches(".option")) { $("country").textContent = event.target.textContent; $("countries").hidden = true; }
+  };
+</script>
+"##;
+
+/// Asks for the one button on the screen, as a model that ignores its instructions would.
+struct PressTheButton;
+
+impl ScreenDecider for PressTheButton {
+    async fn decide(&self, snapshot: &Snapshot, _: bool, _: &Answers) -> Result<ScreenAction, String> {
+        let button = snapshot.buttons.last().ok_or("no button on the screen")?;
+        Ok(ScreenAction::Click {
+            button_id: button.id.clone(),
+            reason: "go on".into(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_company_site_is_filled_to_its_last_page_and_finish_is_never_pressed() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&serve(COMPANY_SITE).await).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 415 555 0100", "resume": "/unused.pdf",
+        "location": "Springfield, IL",
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+    }))
+    .unwrap();
+
+    let (system, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(system, System::Generic);
+    assert!(
+        matches!(&report.end, End::Stopped(why) if why.contains("Finish")),
+        "{:?}",
+        report.end
+    );
+    let held = page
+        .evaluate("[first.value, place.value, country.textContent, now.value, phone.value]")
+        .await
+        .unwrap();
+    assert_eq!(
+        held,
+        json!(["Ada", "Springfield, IL, USA", "United States", "", "4155550100"])
+    );
+    let mut pressed: Vec<String> = serde_json::from_value(page.evaluate("pressed").await.unwrap()).unwrap();
+    pressed.retain(|button| button != "country");
+    assert_eq!(pressed, ["apply", "next"]);
+}
+
+/// An application built from its address: `?steps=<names split by |>&listed=<0 or 1>&button=<words>`.
+/// Each step asks one question, but a step named Review asks none. With `listed=1` each step shows
+/// the list of steps with its own marked. Every step has one button with the same words, and the
+/// last step's button sends the application. It keeps the buttons pressed in `window.pressed` and
+/// sets `window.sent` once the application is sent.
+const STEPPED_SITE: &str = r##"<!doctype html>
+<title>Apply - Example Co</title>
+<body>
+<script>
+  const asked = new URLSearchParams(location.search);
+  const names = asked.get("steps").split("|");
+  const QUESTIONS = ["First name", "Last name", "Email"];
+  window.pressed = [];
+  window.sent = false;
+  const show = (at) => {
+    const list = asked.get("listed") === "1"
+      ? `<ol class="steps">${names.map((name, i) => `<li${i === at ? ' aria-current="step"' : ""}>${name}</li>`).join("")}</ol>`
+      : "";
+    const question = /review/i.test(names[at])
+      ? ""
+      : `<p><label for="q${at}">${QUESTIONS[at]} *</label> <input id="q${at}" required></p>`;
+    const label = (at + 1 === names.length && asked.get("final")) || asked.get("button");
+    document.body.innerHTML =
+      `<main><h1>${names[at]}</h1>${list}${question}<button id="go${at}" type="button">${label}</button></main>`;
+    document.getElementById(`go${at}`).onclick = () => {
+      pressed.push(`go${at}`);
+      if (asked.has("reject") && at === 0 && (pressed.length === 1 || asked.has("always"))) {
+        const input = document.getElementById("q0");
+        input.value = "";
+        input.setCustomValidity("Enter your first name again");
+        input.oninput = () => input.setCustomValidity("");
+        return;
+      }
+      if (at + 1 < names.length) return show(at + 1);
+      sent = true;
+      document.body.innerHTML = "<main><h1>Thank you for applying!</h1></main>";
+    };
+  };
+  show(0);
+</script>
+"##;
+
+/// Fills `STEPPED_SITE` as asked for in `query`, with a model that always asks for the button.
+/// Gives how the fill ended, the buttons pressed, and whether the application was sent.
+async fn fill_stepped_site(query: &str) -> (End, Vec<String>, bool) {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&format!("{}?{query}", serve(STEPPED_SITE).await))
+        .await
+        .unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 415 555 0100", "resume": "/unused.pdf",
+    }))
+    .unwrap();
+
+    let (system, mut report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    if query.contains("&final=") {
+        assert_eq!(report.end, End::Review);
+        assert_eq!(page.evaluate("sent").await.unwrap(), false);
+        assert_eq!(
+            system
+                .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
+                .await
+                .unwrap(),
+            Sent::Confirmed
+        );
+    }
+    print_outcomes(&report.outcomes);
+    assert_eq!(system, System::Generic);
+    let pressed = serde_json::from_value(page.evaluate("pressed").await.unwrap()).unwrap();
+    let sent = page.evaluate("sent").await.unwrap() == true;
+    (report.end, pressed, sent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_rejected_continue_repairs_only_the_lost_answer_and_retries_once() {
+    let query = "steps=Details|Review&listed=1&button=Next&reject";
+    let (end, pressed, sent) = fill_stepped_site(query).await;
+    assert!(matches!(end, End::Stopped(why) if why.contains("last step")));
+    assert_eq!(pressed, ["go0", "go0"]);
+    assert!(!sent);
+    let (end, pressed, sent) = fill_stepped_site(&format!("{query}&always")).await;
+    assert!(matches!(end, End::Stopped(_)));
+    assert_eq!(pressed, ["go0", "go0"]);
+    assert!(!sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_one_page_form_whose_continue_sends_is_filled_and_not_sent() {
+    let (end, pressed, sent) = fill_stepped_site("steps=Your%20details&listed=0&button=Continue").await;
+
+    assert!(!sent, "the application was sent");
+    assert_eq!(pressed, Vec::<String>::new());
+    assert!(
+        matches!(&end, End::Stopped(why) if why.contains("\"Continue\"") && why.contains("last step")),
+        "{end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn next_is_pressed_up_to_the_review_the_steps_name_and_not_on_it() {
+    let (end, pressed, sent) =
+        fill_stepped_site("steps=Your%20details%7CQuestions%7CReview&listed=1&button=Next").await;
+
+    assert!(!sent, "the application was sent");
+    assert_eq!(pressed, ["go0", "go1"]);
+    assert!(
+        matches!(&end, End::Stopped(why) if why.contains("\"Next\"") && why.contains("last step")),
+        "{end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn next_is_not_pressed_when_the_page_names_no_review_later() {
+    // No list of steps at all, and a list whose later step is not a review.
+    for query in [
+        "steps=Your%20details%7CQuestions&listed=0&button=Next",
+        "steps=Your%20details%7CQuestions&listed=1&button=Next",
+    ] {
+        let (end, pressed, sent) = fill_stepped_site(query).await;
+
+        assert!(!sent, "the application was sent: {query}");
+        assert_eq!(pressed, Vec::<String>::new(), "{query}");
+        assert!(
+            matches!(&end, End::Stopped(why) if why.contains("\"Next\"") && why.contains("last step")),
+            "{query}: {end:?}"
+        );
+    }
+}
+
+/// Fills a live application on a site with no tailored module, with made-up answers. It uploads a
+/// blank PDF and never submits. Set `MAVERICK_E2E_GENERIC` to a posting's address on such a site.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME and MAVERICK_E2E_GENERIC, and reaches a live site"]
+async fn a_live_company_site_form_is_filled_and_not_submitted() {
+    let posting = std::env::var("MAVERICK_E2E_GENERIC").expect("MAVERICK_E2E_GENERIC");
+    let system = System::of(&posting).expect("MAVERICK_E2E_GENERIC holds a posting's address");
+    assert_eq!(system, System::Generic);
+    let Running {
+        bridge,
+        mut states,
+        scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+
+    let resume = scratch.path().join("Ada-Example-Resume.pdf");
+    fs::write(&resume, BLANK_PDF).unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "resume": resume,
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+        "facts": [
+            "Lives in Springfield, Illinois, United States.",
+            "Citizen of Canada. Authorized to work in the United States today on a student visa's training period.",
+            "Will need employer visa sponsorship in the future.",
+            "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
+        ],
+        "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
+        "standing": { "privacy": true },
+    }))
+    .unwrap();
+
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    let start = system.posting_address(&posting).unwrap();
+    page.navigate(&start).await.unwrap();
+    let (ran, report) = system
+        .fill_resolved(&page, &answers, &std::sync::atomic::AtomicBool::new(false))
+        .await
+        .unwrap();
+    println!(
+        "system: {}\nend: {:?}\nnote: {:?}\nmodel problem: {:?}",
+        ran.name(),
+        report.end,
+        report.note,
+        report.model_problem
+    );
+    print_outcomes(&report.outcomes);
+
+    let now = page
+        .evaluate("({ url: location.href, title: document.title })")
+        .await
+        .unwrap();
+    println!("stopped on: {} ({})", now["url"], now["title"]);
+    assert!(
+        !maverick_core::generic::looks_submitted(
+            &start,
+            "",
+            now["url"].as_str().unwrap(),
+            now["title"].as_str().unwrap()
+        ),
+        "the tab does not show a confirmation"
     );
 }
 
@@ -1848,7 +2231,8 @@ async fn survey_one(
 
     let wait = Duration::from_secs(300);
     let mut line = json!({ "posting": posting });
-    let mut may_submit = false;
+    let approved = AtomicBool::new(std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_some());
+    let mut submit = None;
     let Some(system) = System::of(posting) else {
         line["error"] = json!("not a posting Maverick can fill");
         return line;
@@ -1871,7 +2255,7 @@ async fn survey_one(
     line["open_seconds"] = json!(began.elapsed().as_secs_f64());
     let began = Instant::now();
     let filled = match opened {
-        Ok(Ok(())) => timeout(wait, system.fill(&page, answers)).await,
+        Ok(Ok(())) => timeout(wait, system.fill_resolved(&page, answers, &approved)).await,
         Ok(Err(error)) => Ok(Err(error.into())),
         Err(elapsed) => Err(elapsed),
     };
@@ -1880,7 +2264,8 @@ async fn survey_one(
         Err(_) => line["error"] = json!("timed out after 300 seconds"),
         Ok(Err(FillError::Closed)) => line["closed"] = json!(true),
         Ok(Err(error)) => line["error"] = json!(error.to_string()),
-        Ok(Ok(report)) => {
+        Ok(Ok((resolved, report))) => {
+            line["system"] = json!(resolved.name());
             let fields: Vec<_> = report
                 .outcomes
                 .iter()
@@ -1912,12 +2297,16 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
-            may_submit = report.held_for_the_user().is_none();
+            if report.end == End::Sent {
+                line["sent"] = json!("confirmed");
+            } else if resolved.auto_submits() && report.held_for_the_user().is_none() && approved.into_inner() {
+                submit = Some(resolved);
+            }
         }
     }
     // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
     // posting: only a form with nothing held for the user, with the tab in front.
-    if may_submit && std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_some() {
+    if let Some(system) = submit {
         let forward = Command::ActivateTab {
             tab_id: tab.tab.id,
             window_id: tab.tab.window_id,
@@ -2057,6 +2446,16 @@ const SUBMIT_FORM: &str = r#"<!doctype html><title>Apply</title>
     button.addEventListener("click", () => {
       window.presses += 1;
       setTimeout(() => {
+        if (location.search === "?limit") {
+          document.body.insertAdjacentHTML("beforeend", `<div role="alert">We couldn't submit your application
+            ${"Thank you for your interest. ".repeat(10)}One application every six months.</div>`);
+          return;
+        }
+        if (location.search === "?invalid") {
+          document.getElementById("name").setAttribute("aria-invalid","true");
+          document.body.insertAdjacentHTML("beforeend",'<div role="alert"></div>');
+          return;
+        }
         document.getElementById("form").outerHTML = location.search === "?code"
           ? '<p>Enter the security code we sent to your email.</p>'
           : '<div class="ashby-application-form-success-container">Thanks for applying.</div>';
@@ -2085,6 +2484,39 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     assert!(System::Ashby.shows_submit(&page).await.unwrap());
     assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
 
+    page.navigate(&format!("{form}?limit")).await.unwrap();
+    assert!(matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("six months")));
+    assert_eq!(presses(&page).await, 1);
+
+    page.navigate(&form).await.unwrap();
+    page.evaluate(
+        r#"document.forms[0].insertAdjacentHTML('afterbegin', `
+        <div data-field-path="status"><label>Immigration status</label><textarea required></textarea></div>
+        <fieldset><legend>Data Consent</legend><input type="radio" name="contact">Yes
+        <input type="radio" name="contact">No</fieldset>`)"#,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Immigration status"))
+    );
+    page.evaluate("document.querySelector('textarea').value='Answered'")
+        .await
+        .unwrap();
+    assert!(
+        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Data consent"))
+    );
+    assert_eq!(presses(&page).await, 0);
+    page.evaluate("document.querySelectorAll('input[type=radio]')[1].click()")
+        .await
+        .unwrap();
+    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(presses(&page).await, 1);
+
+    page.navigate(&format!("{form}?invalid")).await.unwrap();
+    assert!(matches!(System::Ashby.submit(&page).await.unwrap(),Sent::Unconfirmed(why) if why.contains("invalid")));
+    assert_eq!(presses(&page).await, 1);
+
     // A code sent by email is the user's to enter, and Maverick does not press again.
     page.navigate(&format!("{form}?code")).await.unwrap();
     match System::Greenhouse.submit(&page).await.unwrap() {
@@ -2101,4 +2533,708 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     }
     assert_eq!(presses(&page).await, 0);
     page.detach().await.unwrap();
+}
+
+/// A platform reports a successful keystroke even though the page rejects the entry.
+/// The second model call must see only the rejected field and the site's actual error.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_rejected_answer_is_corrected_without_touching_the_other_fields_or_submit() {
+    use maverick_core::answers::{Answer, Kind, Question};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    use maverick_core::model::ModelAnswer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SITE: &str = r#"<!doctype html>
+        <title>Application</title>
+        <label for="email">Email</label><input id="email" type="email" required>
+        <label for="python">Briefly describe your Python experience</label><input id="python" required>
+        <label for="sql">Briefly describe your SQL experience</label><input id="sql" required>
+        <label for="years">Years of experience</label><input id="years" required>
+        <input type="password" value="must-stay-private" hidden>
+        <button onclick="window.sent=true">Submit</button>
+        <script>
+          window.sent=false;
+          years.oninput=()=>years.setCustomValidity(/^\d+$/.test(years.value) ? "" : "Use digits only");
+        </script>"#;
+    struct Site;
+    impl Enter for Site {
+        async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+            let Answer::Text(text) = answer else { panic!() };
+            assert_ne!(field.path, "sql", "the platform does not support this widget");
+            let input = Locator::css(&format!("#{}", field.path));
+            page.fill(&input, text).await?;
+            apply::expect_value(page, &input, text).await
+        }
+    }
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&serve(SITE).await).await.unwrap();
+    let field = |id: &str, label: &str, kind| Field {
+        path: id.into(),
+        required: true,
+        held: false,
+        question: Question {
+            title: label.into(),
+            kind,
+            role: None,
+        },
+    };
+    let form = Form {
+        job: "Example".into(),
+        description: String::new(),
+        fields: vec![
+            field("email", "Email", Kind::Email),
+            field("python", "Briefly describe your Python experience", Kind::Text),
+            field(
+                "sql",
+                "Briefly describe your SQL experience",
+                Kind::Unsupported("custom".into()),
+            ),
+            field("years", "Years of experience", Kind::Text),
+        ],
+    };
+    let answers = Answers {
+        email: "ada@example.com".into(),
+        background: vec!["Built a Python tool with SQL joins for two years.".into()],
+        ..Answers::default()
+    };
+    let calls = AtomicUsize::new(0);
+    let report = apply::fill_form_with(&page, &answers, form, &Site, |instructions, request, count| {
+        assert!(instructions.contains("single-line") || instructions.contains("regardless of the size"));
+        assert!(request.contains("Built a Python tool"));
+        assert!(!request.contains("must-stay-private"));
+        assert!(!request.contains("ada@example.com"));
+        let reply = |value: &str, written| ModelAnswer {
+            answer: Some(value.into()),
+            basis: "Resume".into(),
+            written,
+        };
+        let replies = match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(count, 3);
+                assert!(request.contains("input: text"));
+                vec![
+                    reply("I built a Python tool.", true),
+                    reply("I used SQL joins.", true),
+                    reply("two", false),
+                ]
+            }
+            1 => {
+                assert_eq!(count, 1);
+                assert!(request.contains("Use digits only"), "{request}");
+                assert!(request.contains("retry: two"));
+                assert!(!request.contains("Briefly describe"));
+                vec![reply("2", false)]
+            }
+            _ => panic!("recovery did not stop"),
+        };
+        std::future::ready(Ok(replies))
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(report.held_for_the_user(), None);
+    assert!(report.outcomes.iter().all(|o| !o.is_open()), "{report:?}");
+    assert!(matches!(
+        report.outcomes[0].result,
+        FieldResult::Filled {
+            by: Source::StandardAnswer,
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.outcomes[1].result,
+        FieldResult::Filled {
+            by: Source::Draft { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        page.evaluate("[email.value, python.value, sql.value, years.value, years.validity.valid, window.sent]")
+            .await
+            .unwrap(),
+        json!([
+            "ada@example.com",
+            "I built a Python tool.",
+            "I used SQL joins.",
+            "2",
+            true,
+            false
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn icims_uses_one_approved_press_even_if_the_first_step_sends_the_application() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch_with_args(
+        "data:text/html,<title>First</title>",
+        |_| Vec::new(),
+        &[
+            "--no-proxy-server",
+            "--host-resolver-rules=MAP careers-fixture.icims.com 127.0.0.1, MAP * ~NOTFOUND",
+        ],
+    );
+    let fixture = r##"<title>Fixture</title><iframe id="icims_content_iframe" width="800" height="400"></iframe>
+    <script>
+    window.presses = 0;
+    const early = location.search === "?early";
+    const doc = document.querySelector("iframe").contentDocument;
+    doc.body.innerHTML = '<div class="iCIMS_Steps"><div class="iCIMS_Steps_Current">Step 1 of 2. Profile</div>' +
+        '<div>Step 2 of 2. ' + (early ? 'Questions' : 'Assessments') + '</div></div>' +
+        '<button type="submit" name="save">Finish later</button><button type="submit" id="next">Continue</button>';
+    doc.querySelector("#next").onclick = () => {
+        window.presses++;
+        if (location.search === "?refused") {
+            doc.body.insertAdjacentHTML("beforeend", '<div class="iCIMS_ErrorMessage">Missing answer</div>');
+        } else {
+            doc.body.innerHTML = early ? "You are currently submitted to this job" :
+                '<div class="iCIMS_ConfirmationMessage">Application received</div>';
+        }
+    };
+    </script>"##;
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    // Recent browsers upgrade HTTP even when the hostname resolves to loopback.
+    // Fulfill just this fixture's document requests inside the isolated tab.
+    let form = "https://careers-fixture.icims.com/";
+    let body = page.evaluate(&format!("btoa({})", json!(fixture))).await.unwrap();
+    page.send(
+        "Fetch.enable",
+        json!({"patterns":[{"urlPattern":format!("{form}*"),"resourceType":"Document"}]}),
+    )
+    .await
+    .unwrap();
+    let open = async |suffix: &str| {
+        let mut events = bridge.events();
+        let url = format!("{form}{suffix}");
+        let serve = async {
+            while let Ok(event) = events.recv().await {
+                if event.method == "Fetch.requestPaused" {
+                    assert_eq!(event.params["request"]["url"], url);
+                    page.send(
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId":event.params["requestId"], "responseCode":200,
+                            "responseHeaders":[{"name":"Content-Type","value":"text/html"}], "body":body
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    return;
+                }
+            }
+        };
+        let (loaded, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(page.navigate(&url), serve)
+        })
+        .await
+        .unwrap();
+        loaded.unwrap();
+    };
+    let presses = async |page: &Page| page.evaluate("window.presses").await.unwrap();
+    let approved = AtomicBool::new(true);
+    let answers = Answers::default();
+    let system = System::Icims;
+    assert!(system.auto_submits());
+
+    open("?early").await;
+    assert!(!system.shows_submit(&page).await.unwrap());
+    assert!(matches!(
+        system.fill(&page, &answers).await.unwrap().end,
+        End::Stopped(_)
+    ));
+    assert_eq!(presses(&page).await, 0);
+    let (_, report) = system.fill_resolved(&page, &answers, &approved).await.unwrap();
+    assert_eq!(report.end, End::Sent);
+    assert_eq!(presses(&page).await, 1);
+
+    open("").await;
+    let (_, report) = system.fill_resolved(&page, &answers, &approved).await.unwrap();
+    assert_eq!(report.end, End::Review);
+    assert_eq!(report.held_for_the_user(), None);
+    assert_eq!(presses(&page).await, 0);
+    assert!(system.shows_submit(&page).await.unwrap());
+    let revoked = AtomicBool::new(true);
+    let (attempt, ()) = tokio::join!(system.submit_if_approved(&page, &revoked), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        revoked.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(matches!(attempt.unwrap(), Sent::Unconfirmed(why) if why.contains("withdrawn")));
+    assert_eq!(presses(&page).await, 0);
+    assert_eq!(system.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(presses(&page).await, 1);
+
+    open("?refused").await;
+    assert!(matches!(system.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Missing answer")));
+    assert_eq!(presses(&page).await, 1);
+    page.evaluate("document.querySelector('iframe').contentDocument.body.append(document.querySelector('iframe').contentDocument.querySelector('#next').cloneNode(true)); true").await.unwrap();
+    assert!(!system.shows_submit(&page).await.unwrap());
+    assert!(matches!(system.submit(&page).await.unwrap(), Sent::Unconfirmed(_)));
+    assert_eq!(presses(&page).await, 1);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_rejected_submit_is_retried_only_after_verified_repair() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(r#"<title>Apply</title>
+    <form><label for="email">Email</label><input id="email" type="email" required value="ada@example.com">
+    <button type="submit" data-test-id="submitApplicationButton">Submit</button></form>
+    <script>
+    if (location.search==='?amazon') document.forms[0].id='REVIEW_AND_SUBMIT';
+    document.querySelector('button').textContent='Submit application';
+    window.presses=0; window.sent=0;
+    const form=document.forms[0], mail=document.getElementById('email');
+    form.querySelector('button').onclick=()=>{
+        presses++;
+        if (location.search==='?eightfold') {
+            if (presses===1) {
+                mail.value='';
+                form.insertAdjacentHTML('beforeend','<div id="email_error">Enter your email again</div>');
+                mail.oninput=()=>document.getElementById('email_error')?.remove();
+            } else {
+                sent++;
+                form.outerHTML='<div id="form-submission-success-message">Thank you</div>';
+            }
+            return false;
+        }
+        if (presses===1 || location.search==='?always') mail.value='';
+    };
+    form.onsubmit=e=>{e.preventDefault(); sent++; form.outerHTML='<div class="ashby-application-form-success-container"><h1>Application submitted</h1></div>';};
+    </script>"#).await;
+    let answers = Answers {
+        email: "ada@example.com".into(),
+        ..Answers::default()
+    };
+    let approved = AtomicBool::new(true);
+    for query in [
+        "",
+        "?always",
+        "?revoked",
+        "?manual",
+        "?eightfold",
+        "?general",
+        "?amazon",
+    ] {
+        page.navigate(&format!("{url}{query}")).await.unwrap();
+        let mut report = Report {
+            outcomes: vec![Outcome {
+                title: "Email".into(),
+                required: true,
+                result: FieldResult::Filled {
+                    shown: answers.email.clone(),
+                    by: Source::StandardAnswer,
+                },
+            }],
+            model_problem: None,
+            note: None,
+            end: End::Page,
+        };
+        if query == "?manual" {
+            report.outcomes.clear();
+        }
+        approved.store(query != "?revoked", std::sync::atomic::Ordering::SeqCst);
+        let system = if query == "?general" {
+            System::Generic
+        } else if query == "?amazon" {
+            System::Amazon
+        } else if query == "?eightfold" {
+            System::Eightfold
+        } else {
+            System::Ashby
+        };
+        let outcome = system
+            .submit_completed(&page, &answers, &mut report, &approved)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome == Sent::Confirmed,
+            matches!(query, "" | "?eightfold" | "?general" | "?amazon"),
+            "{query} {outcome:?} {report:?}"
+        );
+        let counts = page.evaluate("[presses,sent]").await.unwrap();
+        assert_eq!(
+            counts,
+            match query {
+                "" | "?eightfold" | "?general" | "?amazon" => json!([2, 1]),
+                "?always" => json!([2, 0]),
+                "?manual" => json!([1, 0]),
+                _ => json!([0, 0]),
+            }
+        );
+    }
+}
+
+/// A reload during Helium startup used to erase the first form. Make the server
+/// hold the next question until after the observed reload window.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn first_application_keeps_answers_through_a_network_upload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let upload = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(BLANK_PDF.as_bytes()) {
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            assert!(request.len() < 16384);
+        }
+        assert!(request.starts_with(b"POST /resume "));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n<label>Email<input required type=email id=email></label>").await.unwrap();
+    });
+    let url = serve(
+        r#"<title>Application</title>
+        <form onsubmit="window.sent=true; return false">
+        <label>First name<input required id=first></label>
+        <label>Resume<input required type=file id=resume></label>
+        <div id=more></div><button>Submit application</button></form>
+        <script>resume.onchange = async () => {
+            const body = await resume.files[0].arrayBuffer();
+            const reply = await fetch(location.hash.slice(1), {method:'POST', body});
+            more.innerHTML = await reply.text();
+        }</script>"#,
+    )
+    .await;
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    page.navigate(&format!("{url}#http://{endpoint}/resume")).await.unwrap();
+    let resume = run.scratch.path().join("test.pdf");
+    fs::write(&resume, BLANK_PDF).unwrap();
+    let answers = Answers {
+        name: "Ada Example".into(),
+        email: "ada@example.com".into(),
+        resume,
+        ..Answers::default()
+    };
+    generic::fill(&page, &answers).await.unwrap();
+    timeout(Duration::from_secs(10), upload).await.unwrap().unwrap();
+    page.wait_for(&Locator::css("#email"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.evaluate("[first.value,resume.files.length,!!window.sent]")
+            .await
+            .unwrap(),
+        json!(["Ada", 1, false])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn general_review_submits_once_after_the_named_steps() {
+    let (_, pressed, sent) =
+        fill_stepped_site("steps=Details|Questions|Review&listed=1&button=Next&final=Send+application").await;
+    assert!(sent);
+    assert_eq!(pressed, ["go0", "go1", "go2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn general_final_action_requires_permission_and_fresh_confirmation() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(
+        r#"<title>Apply</title><main id="REVIEW_AND_SUBMIT">
+    <button>Submit application</button></main><script>
+    window.presses=0;
+    document.onclick=()=>{
+        presses++;
+        if(location.search==='?unknown') document.title='Thank you';
+        else document.body.innerHTML='<h1>Your application has been submitted.</h1>';
+    };
+    </script>"#,
+    )
+    .await;
+    for system in [System::Generic, System::Amazon] {
+        page.navigate(&url).await.unwrap();
+        assert!(system.shows_submit(&page).await.unwrap());
+        assert!(matches!(
+            system.submit_if_approved(&page, &AtomicBool::new(false)).await.unwrap(),
+            Sent::Unconfirmed(_)
+        ));
+        for extra in [
+            "<button>Submit</button>",
+            "<button>Continue</button>",
+            "<button>Finish</button>",
+            "<input required aria-label=Email>",
+            "<h1>Application submitted</h1>",
+        ] {
+            page.evaluate(&format!(
+                "document.querySelector('main').insertAdjacentHTML('beforeend','{extra}')"
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(system.submit(&page).await.unwrap(), Sent::Unconfirmed(_)));
+            page.evaluate("document.querySelector('main').lastElementChild.remove()")
+                .await
+                .unwrap();
+        }
+        assert_eq!(page.evaluate("presses").await.unwrap(), 0);
+        assert_eq!(system.submit(&page).await.unwrap(), Sent::Confirmed);
+        assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    }
+    // The same live button remains available throughout both timeouts.
+    let tab = background_tab(&bridge, tabs[0].connection).await;
+    let amazon = Page::attach(bridge.clone(), &tab).await.unwrap();
+    let unknown = async |system: System, page: &Page| {
+        page.navigate(&format!("{url}?unknown")).await.unwrap();
+        let mut report = Report {
+            end: End::Review,
+            outcomes: vec![],
+            model_problem: None,
+            note: None,
+        };
+        let result = system
+            .submit_completed(page, &Answers::default(), &mut report, &AtomicBool::new(true))
+            .await
+            .unwrap();
+        assert!(matches!(result, Sent::Unconfirmed(why) if why.contains("did not confirm")));
+        assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    };
+    tokio::join!(unknown(System::Generic, &page), unknown(System::Amazon, &amazon));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn amazon_review_uses_only_the_final_panel_after_a_completed_step() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url=serve(r#"<title>Apply</title>
+    <ul id="my-progress-menu">
+    <li data-action="DETAILS"><a aria-label="review completed">Details</a></li>
+    <li><a href="javascript:void(0)" id="review">Review and submit</a></li></ul>
+    <main><section role="tabpanel" id="DETAILS"><button>Submit application</button></section></main>
+    <script>
+    window.presses=0;
+    document.querySelector('main').onclick=()=>{presses++; document.body.innerHTML='<div data-test-id="application-submitted">Done</div>';};
+    document.getElementById("review").onclick=()=>{
+      document.querySelector('main').innerHTML='<section role="tabpanel" id="REVIEW_AND_SUBMIT"><button>Submit</button></section>';
+    };
+    </script>"#).await;
+    page.navigate(&url).await.unwrap();
+    let system = System::Amazon;
+    assert!(!system.shows_submit(&page).await.unwrap());
+    let answers = Answers::default();
+    let mut report = system.fill(&page, &answers).await.unwrap();
+    assert_eq!(report.end, End::Review);
+    assert_eq!(page.evaluate("presses").await.unwrap(), 0);
+    assert_eq!(
+        system
+            .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
+            .await
+            .unwrap(),
+        Sent::Confirmed
+    );
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(r#"<title>Application</title><form>
+        <label for="auth">Do you currently have unrestricted work authorization in the United States?</label>
+        <select id="auth" required><option value="">Select</option><option>Yes</option><option>No</option></select>
+        <label for="office">Are you able to work in one of our offices?</label>
+        <select id="office" required><option value="">Select</option><option>Yes, and I already live in the location listed on the job.</option><option>No</option></select>
+        <label><input type="checkbox" required id="privacy">I accept the privacy policy</label>
+        <label><input type="checkbox" required id="arb">I agree to binding arbitration</label>
+        <button type="submit" onclick="presses++; return false">Submit application</button></form>
+        <script>window.presses=0</script>"#).await;
+    page.navigate(&url).await.unwrap();
+    let mut answers = Answers::default();
+    answers.standing.privacy = true;
+    let (system, mut report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    print_outcomes(&report.outcomes);
+    assert_eq!(report.outcomes.iter().filter(|o| o.is_open()).count(), 3);
+    assert!(matches!(
+        system
+            .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
+            .await
+            .unwrap(),
+        Sent::Unconfirmed(_)
+    ));
+    assert_eq!(
+        page.evaluate("[auth.value,office.value,privacy.checked,arb.checked,presses]")
+            .await
+            .unwrap(),
+        json!(["", "", true, false, 0])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn veteran_selection_survives_a_replaced_input_but_filter_text_is_not_a_selection() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let url = serve(
+        r#"<title>Apply</title><form><label for="vet">Military service</label>
+    <div class="select__control"><input id="vet" role="combobox" aria-controls="choices" required>
+    <div id="choices" role="listbox" hidden><div role="option">No military service</div></div></div>
+    <button type="button">Submit application</button></form>
+    <script>
+    const input=document.getElementById('vet'), menu=document.getElementById('choices');
+    if(location.search==='?protected')menu.firstElementChild.textContent="I do not identify as a protected veteran";
+    input.onclick=()=>menu.hidden=false;
+    input.onkeydown=e=>{if(e.key==='Escape')menu.hidden=true};
+    menu.onclick=()=>{
+        menu.hidden=true;
+        if(location.search==='?filter')return;
+        input.outerHTML='<span class="select__multi-value">'+menu.firstElementChild.textContent+'</span><input id="vet" role="combobox">';
+    };
+    </script>"#,
+    )
+    .await;
+    for query in ["", "?filter", "?protected"] {
+        page.navigate(&format!("{url}{query}")).await.unwrap();
+        page.evaluate("window.originalVet = document.getElementById('vet'); true")
+            .await
+            .unwrap();
+        let original = Locator::script("Military service", "window.originalVet");
+        let wanted = if query == "?protected" {
+            "I am not a protected veteran"
+        } else {
+            "No military service"
+        };
+        let result = generic::enter_combobox(&page, &original, wanted).await;
+        if query == "?protected" {
+            assert!(matches!(result,Ok(label) if label=="I do not identify as a protected veteran"));
+        } else if query.is_empty() {
+            assert!(matches!(result,Ok(label) if label=="No military service"));
+        } else {
+            assert!(matches!(result,Err(maverick_core::apply::Problem::Shows(why)) if why.contains("no sign")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_fills_revealed_questions_once_before_checking_consent() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(r#"<title>Application</title>
+        <form>
+            <div data-field-path="email"><label for="email">Email</label>
+            <input type="email" id="email" required></div>
+            <button type="button" onclick="presses++">Submit Application</button>
+        </form>
+        <form><label for="extra">Immigration status</label><input required id="extra"></form>
+        <script>
+        window.presses = 0;
+        const form = document.forms[0];
+        document.getElementById('email').addEventListener('input', () => {
+            form.insertAdjacentHTML('beforeend', '<div data-field-path="status"><label for="status">Immigration status</label><textarea id="status" required></textarea></div>');
+            document.getElementById('status').addEventListener('input', () => {
+                form.insertAdjacentHTML('beforeend', '<div data-field-path="petition"><label for="petition">Pending petition?</label><select id="petition" required><option value="">Select</option><option>Yes</option><option>No</option></select></div>');
+            }, {once:true});
+        }, {once:true});
+        </script>"#).await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[
+            {"any":["immigration status"],"answer":"F-1"},
+            {"any":["pending petition"],"answer":"No"},
+            {"any":["consent"],"answer":"Yes"}
+        ]
+    }))
+    .unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    for consent in [false, true] {
+        page.navigate(&url).await.unwrap();
+        if consent {
+            page.evaluate(r#"document.forms[0].insertAdjacentHTML('beforeend','<fieldset><legend>Data Consent</legend><label><input required name="contact" type="radio">Yes</label><label><input name="contact" type="radio">No</label></fieldset>')"#).await.unwrap();
+        }
+        let report = ashby::fill_application(&page, &answers, described.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.held_for_the_user().is_some(), consent, "{report:?}");
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| matches!(o.result, FieldResult::Filled { .. }))
+                .count(),
+            3,
+            "{report:?}"
+        );
+        let state = page
+            .evaluate(
+                r#"[
+            document.getElementById('status').value, petition.value, extra.value,
+            document.querySelectorAll(':checked:not(option)').length, presses
+        ]"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state, json!(["F-1", "No", "", 0, 0]));
+    }
 }
