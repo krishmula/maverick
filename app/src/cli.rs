@@ -331,7 +331,7 @@ pub fn models(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Provider::ALL
             .into_iter()
             .find(|provider| provider.name().to_lowercase().replace(' ', "") == wanted)
-            .ok_or_else(|| format!("no provider is called {name}; use one of claude-code, codex, opencode, anthropic, openai, openrouter").into())
+            .ok_or_else(|| format!("no provider is called {name}; use one of claude-code, codex, opencode, anthropic, openai, gemini, mistral, openrouter").into())
     };
     let runtime = runtime()?;
     let show = |provider: Provider, status: Status| {
