@@ -98,7 +98,20 @@ const NO_EXTENSION_FRAMES = `(() => {
   };
 })()`;
 
-function connect() {
+// Helium can reload tabs opened while its built-in blocker initializes. The
+// browser exposes no ready event for it. Hold the first tab report back once
+// per session so startup reloads cannot interrupt the first application.
+const STARTUP_GRACE_MS = 4000;
+const browserReady = (async () => {
+  const key = "startupGraceComplete";
+  if ((await chrome.storage.session.get(key).catch(() => ({})))[key]) return;
+  await new Promise((resolve) => setTimeout(resolve, STARTUP_GRACE_MS));
+  await chrome.storage.session.set({ [key]: true }).catch(() => {});
+})();
+
+async function connect() {
+  if (port) return;
+  await browserReady;
   if (port || Date.now() - lastAttempt < RETRY_GAP_MS) return;
   lastAttempt = Date.now();
   const opened = chrome.runtime.connectNative(HOST);

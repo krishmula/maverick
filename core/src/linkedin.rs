@@ -667,7 +667,7 @@ pub fn apply_link(text: &str, links: &[String], role: &str) -> Option<String> {
                 None => String::new(),
             };
             let mut score = 0;
-            if crate::apply::System::of(link).is_some() || link.contains("linkedin.com/jobs/view/") {
+            if crate::apply::System::configured(link).is_some() || link.contains("linkedin.com/jobs/view/") {
                 score += 3;
             } else {
                 let host = host_of(link);

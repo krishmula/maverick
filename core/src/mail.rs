@@ -22,7 +22,25 @@ pub async fn sign_in_code(email: &str, query: &str, since: Timestamp) -> Result<
     newest(email, query, since, code).await
 }
 
-/// The first link that `wanted` accepts in a mail to `email` that matches the Gmail search
+/// The code in the mails to `email` that match the Gmail search `query` and arrived after `since`.
+/// Waits for the mail to arrive. `None` when no code came in time, when two mails hold different
+/// codes, or when `email` is not a connected Gmail account that can read mail.
+pub(crate) async fn only_code(email: &str, query: &str, since: Timestamp) -> Result<Option<String>, String> {
+    let Some(token) = read_token(email).await? else {
+        return Ok(None);
+    };
+    let deadline = Timestamp::now() + CODE_WAIT;
+    while Timestamp::now() < deadline {
+        let codes = found(&token, query, since, code).await?;
+        if let Some(first) = codes.first() {
+            return Ok(codes.iter().all(|other| other == first).then(|| first.clone()));
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    Ok(None)
+}
+
+/// The unique link that `wanted` accepts in a mail to `email` that matches the Gmail search
 /// `query` and arrived after `since`. Waits for the mail to arrive. `None` when `email` is not a
 /// connected Gmail account that can read mail, or no such link came in time.
 pub async fn link(
@@ -31,12 +49,222 @@ pub async fn link(
     since: Timestamp,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
-    newest(email, query, since, |message| {
-        links_in(&body(&message["payload"]))
+    newest(email, query, since, |message| addressed_link(message, email, &wanted)).await
+}
+
+fn addressed_link(message: &Value, email: &str, wanted: impl Fn(&str) -> bool) -> Option<String> {
+    let payload = &message["payload"];
+    let mut recipients = payload["headers"]
+        .as_array()?
+        .iter()
+        .filter(|h| h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("To")));
+    let to = recipients.next()?["value"].as_str()?.trim();
+    let address = to
+        .strip_suffix('>')
+        .and_then(|v| v.split_once('<'))
+        .map_or(to, |(_, address)| address);
+    if recipients.next().is_some() || !address.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    // A multipart email may repeat the same link in its text and HTML versions.
+    let mut links = links_in(&body(payload)).into_iter().filter(|link| wanted(link));
+    let first = links.next()?;
+    links.all(|link| link == first).then_some(first)
+}
+
+async fn read_token(email: &str) -> Result<Option<crate::credentials::Password>, String> {
+    let file = google::accounts_path().ok_or("this system has no application data directory")?;
+    let connected = google::accounts(&file)?
+        .iter()
+        .any(|account| account.email.eq_ignore_ascii_case(email) && account.can(GMAIL_READ));
+    if !connected {
+        return Ok(None);
+    }
+    let client = Client::stored().await?.ok_or("Google is not set up")?;
+    google::access_token(&client, email).await.map(Some)
+}
+
+/// An earlier employer-only code can belong to another posting or a resend.
+pub(crate) const APPLICATION_WINDOW: Duration = Duration::from_secs(600);
+
+/// Application codes must be unique across the entire fresh result set.
+/// Never reuse the newest sign-in code or guess between simultaneous applications.
+pub(crate) async fn application_code(
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    employer: Option<&str>,
+    since: Timestamp,
+) -> Result<Option<String>, String> {
+    let Some(token) = read_token(email).await? else {
+        return Ok(None);
+    };
+    let query = crate::http::form_encoded(&format!(
+        "{{from:greenhouse.io from:no-reply@us.greenhouse-mail.io}} after:{} code",
+        (since - APPLICATION_WINDOW).as_second() - 1
+    ));
+    let search = format!("{MESSAGES}?maxResults=10&q={query}");
+    loop {
+        let found = google::call(&token, "GET", &search, None).await?;
+        if found.get("nextPageToken").is_some() {
+            return Ok(None);
+        }
+        let mut messages = Vec::new();
+        for id in found["messages"]
+            .as_array()
             .into_iter()
-            .find(|link| wanted(link))
-    })
-    .await
+            .flatten()
+            .filter_map(|m| m["id"].as_str())
+        {
+            messages.push(google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?);
+        }
+        if let Some(result) = application_match(&messages, email, board, job, title, employer, since) {
+            return Ok(result);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// No match yet keeps polling. An ambiguous match stops immediately.
+fn application_match(
+    messages: &[Value],
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    employer: Option<&str>,
+    since: Timestamp,
+) -> Option<Option<String>> {
+    let mut matches = messages.iter().filter_map(|m| {
+        after(m, since - APPLICATION_WINDOW, |m| {
+            let fresh = after(m, since, |_| Some(())).is_some();
+            application_message(m, email, board, job, title, employer, fresh.then_some(since))
+        })
+    });
+    let first = matches.next()?;
+    Some(first.filter(|_| matches.next().is_none()))
+}
+
+// A relevant message without one clear code also makes the result ambiguous.
+fn application_message(
+    message: &Value,
+    email: &str,
+    board: &str,
+    job: &str,
+    title: &str,
+    employer: Option<&str>,
+    fresh: Option<Timestamp>,
+) -> Option<Option<String>> {
+    let headers = message["payload"]["headers"].as_array()?;
+    let header = |key: &str| {
+        let mut values = headers
+            .iter()
+            .filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(key)));
+        let value = values.next()?["value"].as_str()?.trim().to_lowercase();
+        values.next().is_none().then_some(value)
+    };
+    let mailbox = |value: String| {
+        let address = value
+            .strip_suffix('>')
+            .and_then(|s| s.rsplit_once('<'))
+            .map_or(value.as_str(), |(_, a)| a);
+        address.to_owned()
+    };
+    let sender = mailbox(header("From")?);
+    if !mailbox(header("To")?).eq_ignore_ascii_case(email) {
+        return None;
+    }
+    let subject = header("Subject")?;
+    let content = crate::apply::plain_text(&body(&message["payload"]));
+    if sender == "no-reply@us.greenhouse-mail.io" {
+        let company = subject.strip_prefix("security code for your application to ")?;
+        if company.is_empty() || company != employer?.trim().to_lowercase() {
+            return None;
+        }
+        // Gmail may deliver an older message after Submit. Check the sender's
+        // timestamp as well as Gmail's delivery time, at email precision.
+        let sent = headers
+            .iter()
+            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("date")))
+            .and_then(|h| jiff::fmt::rfc2822::parse(h["value"].as_str()?).ok())
+            .map(|date| date.timestamp().as_second());
+        let Some(since) = fresh else { return Some(None) };
+        if !sent.is_some_and(|t| (since.as_second()..=since.as_second() + 40).contains(&t)) {
+            return Some(None);
+        }
+        return Some(security_code(&content));
+    }
+    fresh?;
+    if !matches!(
+        sender.split_once('@')?.1,
+        "greenhouse.io" | "us.greenhouse.io" | "eu.greenhouse.io"
+    ) {
+        return None;
+    }
+    let text = format!(
+        "{subject} {}",
+        if content.trim().is_empty() {
+            message["snippet"].as_str()?
+        } else {
+            &content
+        }
+    )
+    .to_lowercase();
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let normalized = format!(" {} ", words(&text));
+    let mentions = |s: &str| normalized.contains(&format!(" {} ", words(&s.to_lowercase())));
+    if !mentions(board)
+        || !(mentions(job) || (title.len() >= 5 && mentions(&format!("for {title} at {board}"))))
+        || !mentions("application")
+        || !(mentions("verification code") || mentions("security code"))
+        || ["sign in", "login", "password", "log in"].iter().any(|s| mentions(s))
+    {
+        return None;
+    }
+    if text.split("/jobs/").skip(1).any(|suffix| {
+        let linked = suffix.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+        !linked.is_empty() && linked != job
+    }) {
+        return Some(None);
+    }
+    let mut codes = normalized
+        .split_whitespace()
+        .filter(|w| w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit()) && *w != job);
+    let first = codes.next();
+    Some(
+        first
+            .filter(|first| codes.all(|other| other == *first))
+            .map(str::to_owned),
+    )
+}
+
+/// Greenhouse repeats the same code in the plain text and HTML alternatives.
+/// Only accept digits immediately following the application instruction.
+fn security_code(content: &str) -> Option<String> {
+    let text = content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let marker = "security code field on your application:";
+    let mut found = None;
+    for tail in text.split(marker).skip(1) {
+        let code = tail.split_whitespace().next()?;
+        if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) || found.is_some_and(|prior| prior != code) {
+            return None;
+        }
+        found = Some(code);
+    }
+    let code = found?;
+    if text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()) && n != code)
+    {
+        return None;
+    }
+    Some(code.to_owned())
 }
 
 /// What `read` finds in the newest mail that arrived after `since` and holds it.
@@ -46,36 +274,42 @@ async fn newest(
     since: Timestamp,
     read: impl Fn(&Value) -> Option<String>,
 ) -> Result<Option<String>, String> {
-    let file = google::accounts_path().ok_or("this system has no application data directory")?;
-    let connected = google::accounts(&file)?
-        .iter()
-        .any(|account| account.email.eq_ignore_ascii_case(email) && account.can(GMAIL_READ));
-    if !connected {
+    let Some(token) = read_token(email).await? else {
         return Ok(None);
-    }
-    let client = Client::stored().await?.ok_or("Google is not set up")?;
-    let token = google::access_token(&client, email).await?;
-    let search = format!(
-        "{MESSAGES}?maxResults=5&q={}",
-        crate::http::form_encoded(&format!("{query} newer_than:1h"))
-    );
+    };
     let deadline = Timestamp::now() + CODE_WAIT;
     while Timestamp::now() < deadline {
-        let found = google::call(&token, "GET", &search, None).await?;
-        for id in found["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["id"].as_str())
-        {
-            let message = google::call(&token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?;
-            if let Some(found) = after(&message, since, &read) {
-                return Ok(Some(found));
-            }
+        if let Some(newest) = found(&token, query, since, &read).await?.into_iter().next() {
+            return Ok(Some(newest));
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
     Ok(None)
+}
+
+/// What `read` finds in each mail that arrived after `since`, the newest first.
+async fn found(
+    token: &crate::credentials::Password,
+    query: &str,
+    since: Timestamp,
+    read: impl Fn(&Value) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    let search = format!(
+        "{MESSAGES}?maxResults=5&q={}",
+        crate::http::form_encoded(&format!("{query} newer_than:1h"))
+    );
+    let listed = google::call(token, "GET", &search, None).await?;
+    let mut all = Vec::new();
+    for id in listed["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+    {
+        let message = google::call(token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?;
+        all.extend(after(&message, since, &read));
+    }
+    Ok(all)
 }
 
 /// An outgoing email to save into Gmail's Drafts folder. Maverick never sends it directly.
@@ -242,7 +476,7 @@ fn wrap_base64(encoded: &str) -> String {
 }
 
 /// What `read` finds in a message that arrived at or after `since`.
-fn after(message: &Value, since: Timestamp, read: impl Fn(&Value) -> Option<String>) -> Option<String> {
+fn after<T>(message: &Value, since: Timestamp, read: impl Fn(&Value) -> Option<T>) -> Option<T> {
     let arrived: i64 = message["internalDate"].as_str()?.parse().ok()?;
     (arrived >= since.as_millisecond()).then(|| read(message)).flatten()
 }
@@ -290,6 +524,157 @@ fn code_in(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn activation_mail_must_be_fresh_unambiguous_and_addressed_to_the_applicant() {
+        let mut message = security_message("Company", "00000000");
+        let encode = |text: &str| json!(base64::engine::general_purpose::URL_SAFE.encode(text));
+        message["payload"]["body"]["data"] = encode("https://example.org/a https://example.org/a");
+        let read = |message: &Value| addressed_link(message, "ada@example.org", |_| true);
+        assert_eq!(
+            after(&message, Timestamp::from_second(100).unwrap(), read).as_deref(),
+            Some("https://example.org/a")
+        );
+        assert!(after(&message, Timestamp::from_second(102).unwrap(), read).is_none());
+        message["payload"]["body"]["data"] = encode("https://example.org/a https://example.org/b");
+        assert!(read(&message).is_none());
+        message["payload"]["body"]["data"] = encode("https://example.org/a");
+        message["payload"]["headers"][1]["value"] = json!("Other <other@example.org>");
+        assert!(read(&message).is_none());
+    }
+
+    fn security_message(company: &str, digits: &str) -> Value {
+        let body = format!("Copy and paste this code into the security code field on your application:\n{digits}\n");
+        let encoded = base64::engine::general_purpose::URL_SAFE.encode(body);
+        json!({"internalDate":"101000","payload":{"headers":[
+            {"name":"From","value":"Greenhouse <no-reply@us.greenhouse-mail.io>"},
+            {"name":"To","value":"Ada <ada@example.org>"},
+            {"name":"Subject","value":format!("Security code for your application to {company}")},
+            {"name":"Date","value":"Thu, 01 Jan 1970 00:01:41 +0000"}
+        ],"mimeType":"text/plain","body":{"data":encoded}}})
+    }
+
+    #[test]
+    fn employer_only_codes_match_the_posting_name_and_preserve_leading_zeros() {
+        let companies = [
+            ("cssmerge", "ATOMS Careers page"),
+            ("bandwidth", "Bandwidth"),
+            ("wasabi", "Wasabi Technologies"),
+        ];
+        let messages = companies
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| security_message(name, &format!("{i:08}")))
+            .collect::<Vec<_>>();
+        for (i, (board, company)) in companies.iter().enumerate() {
+            let result = application_match(
+                &messages,
+                "ada@example.org",
+                board,
+                "7777777",
+                "Engineer",
+                Some(company),
+                Timestamp::from_second(100).unwrap(),
+            );
+            assert_eq!(result, Some(Some(format!("{i:08}"))));
+        }
+    }
+
+    #[test]
+    fn employer_only_codes_require_one_fresh_message_for_the_exact_employer() {
+        let select = |messages: &[Value]| {
+            application_match(
+                messages,
+                "ada@example.org",
+                "wasabi",
+                "7777777",
+                "Engineer",
+                Some("Wasabi Technologies"),
+                Timestamp::from_second(100).unwrap(),
+            )
+        };
+        let good = security_message("Wasabi Technologies", "01234567");
+        let other = security_message("Wasabi Technologies Europe", "87654321");
+        assert_eq!(select(&[other]), None);
+        let mut stale = good.clone();
+        stale["internalDate"] = json!("99000");
+        assert_eq!(select(&[stale.clone()]), Some(None));
+        assert_eq!(select(&[stale, good.clone()]), Some(None));
+        assert_eq!(
+            select(&[good.clone(), security_message("Wasabi Technologies", "12345678")]),
+            Some(None)
+        );
+        for (index, wrong) in [
+            (0, "no-reply@us.greenhouse-mail.io.example.org"),
+            (0, "someone@us.greenhouse-mail.io"),
+            (1, "different@example.org"),
+            (2, "Security code for login to Wasabi Technologies"),
+            (3, "Thu, 01 Jan 1970 00:01:39 +0000"),
+        ] {
+            let mut msg = good.clone();
+            msg["payload"]["headers"][index]["value"] = json!(wrong);
+            assert_eq!(select(&[msg]).flatten(), None);
+        }
+        for invalid in ["123456", "123456789", "12345678 23456789", "12345678A", ""] {
+            assert_eq!(select(&[security_message("Wasabi Technologies", invalid)]), Some(None));
+        }
+    }
+
+    #[test]
+    fn application_verification_is_bound_to_time_employer_job_and_recipient() {
+        let since = Timestamp::from_second(100).unwrap();
+        let message = json!({"internalDate":"100001","payload":{"headers":[
+            {"name":"From","value":"Hiring <no-reply@greenhouse.io>"},
+            {"name":"To","value":"ada@example.org"},
+            {"name":"Subject","value":"Application verification code"}
+        ]},"snippet":"For Software Engineer at ExampleCo 123456"});
+        let read = |m: &Value| {
+            after(m, since, |m| {
+                application_message(
+                    m,
+                    "ada@example.org",
+                    "exampleco",
+                    "7777777",
+                    "Software Engineer",
+                    None,
+                    Some(since),
+                )
+            })
+        };
+        assert_eq!(read(&message), Some(Some("123456".into())));
+        let mut stale = message.clone();
+        stale["internalDate"] = json!("99999");
+        assert_eq!(read(&stale), None);
+        let select = |messages: &[Value]| {
+            application_match(
+                messages,
+                "ada@example.org",
+                "exampleco",
+                "7777777",
+                "Software Engineer",
+                None,
+                since,
+            )
+        };
+        assert_eq!(select(&[stale, message.clone()]), Some(Some("123456".into())));
+        assert_eq!(select(&[message.clone(), message.clone()]), Some(None));
+        for bad in [
+            "For Software Engineer at ExampleCo /jobs/4444444 123456",
+            "For Software Engineer at WrongCo 123456",
+            "For Software Engineer II at ExampleCo 123456",
+            "ExampleCo Product Designer 123456",
+            "For Software Engineer at ExampleCo 123456 654321",
+        ] {
+            let mut m = message.clone();
+            m["snippet"] = json!(bad);
+            assert_eq!(read(&m).flatten(), None);
+        }
+        for (index, value) in [(0, "fake@notgreenhouse.io"), (1, "other@example.org")] {
+            let mut m = message.clone();
+            m["payload"]["headers"][index]["value"] = json!(value);
+            assert_eq!(read(&m), None);
+        }
+    }
 
     #[test]
     fn links_are_read_from_text_and_from_html() {

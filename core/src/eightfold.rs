@@ -1,4 +1,5 @@
-//! Fills an application on an Eightfold career site and stops before Submit. It never submits.
+//! Fills an application on an Eightfold career site. The fill presses no button that sends the
+//! application: `System::submit` presses "Submit application" afterwards.
 //!
 //! Eightfold hosts career sites at `<company>.eightfold.ai`, and some companies, such as
 //! Microsoft, under a name of their own. A posting is `/careers/job/<pid>`, and its application
@@ -13,25 +14,32 @@
 //! Most sites take applications without an account. Microsoft's does not, and its sign-in goes
 //! through Microsoft, LinkedIn, Google or Facebook, which Maverick leaves to the user.
 //!
-//! Verified on one live form without an account, without submitting: the resume upload and its
-//! privacy agreement, text fields, the phone, yes or no questions and drop-down lists. Dates,
-//! tick boxes, signed-in forms and what Eightfold shows after a submission are not verified.
+//! Verified on live forms without an account: the resume upload and its privacy agreement, text
+//! fields, the phone as a number box, a date, yes or no questions, drop-down lists, tick boxes,
+//! and one submitted application with what Eightfold shows after it. Signed-in forms and the
+//! message for a form that Eightfold's own check refused are not verified.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use jiff::civil::Date;
 use serde::Deserialize;
 
 use crate::answers::{Answer, Answers, Kind, Question, Role};
 use crate::apply::{
-    self, End, Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles,
+    self, End, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, during, expect_value, plain_text,
+    quoted, settles,
 };
 use crate::page::{Key, Locator, Page, PageError};
 
-/// What Eightfold shows once an application went through. Not seen on a live site yet.
-pub const SUBMITTED: &str =
-    r#"[data-test-id*="application-success" i], [class*="applicationSuccess"], [class*="application-success"]"#;
+/// What Eightfold shows once an application went through: the thanks over its success page at
+/// `/careers/apply/success`, and the picture on that page.
+pub const SUBMITTED: &str = r#"#form-submission-success-message, [data-test-id="success-page-svg"], [data-test-id="multistage-success-page-svg"]"#;
+
+/// Script for the messages Eightfold writes under the fields its own check refused, after a
+/// press on Submit.
+pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].filter(error => error.getClientRects().length && getComputedStyle(error).visibility !== "hidden").map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
 
 /// How long the application gets to show its form, or a sign-in, after it opens.
 const SCREEN_WAIT: Duration = Duration::from_secs(30);
@@ -40,10 +48,11 @@ const UPLOAD_WAIT: Duration = Duration::from_secs(45);
 /// How long the privacy agreement gets to close after a click, before Maverick clicks again.
 const AGREEMENT_GAP: Duration = Duration::from_millis(1500);
 /// How many times the fill reads the page again for questions that an answer brought out.
-const MOST_ROUNDS: usize = 4;
-
-const UNVERIFIED: &str = "Check every answer before you submit: Maverick's Eightfold filling is verified on one live \
-                          form only.";
+const MOST_ROUNDS: usize = 5;
+/// How long Eightfold gets to read an uploaded resume into the form.
+const PARSE_WAIT: Duration = Duration::from_secs(15);
+/// How often in a row the form's fields must look the same before the resume counts as read.
+const STEADY_LOOKS: u32 = 5;
 
 /// True for an address on an Eightfold career site that names a posting.
 pub fn is_posting(address: &str) -> bool {
@@ -132,21 +141,8 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         }
     }
 
-    // An Eightfold form asks its voluntary questions beside the rest, so the model reads the
-    // user's disclosures with the facts. Its instructions keep them to the questions that ask.
-    let disclosing;
-    let answers = match answers.disclosures.is_empty() {
-        true => answers,
-        false => {
-            disclosing = Answers {
-                facts: [answers.disclosures.as_slice(), answers.facts.as_slice()].concat(),
-                ..answers.clone()
-            };
-            &disclosing
-        }
-    };
     let eightfold = Eightfold {
-        agrees_to_terms: answers.standing.agrees_to_terms,
+        privacy: answers.standing.privacy,
         controls: Mutex::new(HashMap::new()),
         notes: Mutex::new(Vec::new()),
     };
@@ -157,6 +153,9 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         end: End::Page,
     };
     let mut done: HashSet<String> = HashSet::new();
+    // The questions in the order the fill took them, each with what happened to it last.
+    let mut taken: Vec<(String, Outcome)> = Vec::new();
+    let mut tried_again: HashSet<String> = HashSet::new();
     for _ in 0..MOST_ROUNDS {
         let seen = page.evaluate(READ).await.map_err(during("reading the form"))?;
         let seen: Vec<Seen> = Vec::deserialize(seen)
@@ -165,6 +164,16 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         if new.is_empty() {
             break;
         }
+        // Eightfold reads an uploaded resume into the form a moment after it shows the file. On a
+        // live form that wiped the phone number typed meanwhile, so the resume goes in alone.
+        // The agreement can show after the resume's file does, and it then covers the whole form.
+        eightfold
+            .accept_agreement(page)
+            .await
+            .map_err(during("accepting the privacy agreement"))?;
+        let resume = |seen: &Seen| seen.control == "resume" && !seen.held;
+        let alone = new.iter().any(resume) && new.len() > 1;
+        let new: Vec<Seen> = new.into_iter().filter(|seen| !alone || resume(seen)).collect();
         {
             let mut controls = eightfold
                 .controls
@@ -187,15 +196,50 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         )
         .await?;
         whole.model_problem = whole.model_problem.or(report.model_problem);
-        whole.outcomes.extend(report.outcomes);
+        for (seen, outcome) in new.iter().zip(report.outcomes) {
+            // An answer that did not go in gets one more try on the next round: the page may
+            // have drawn the field anew while Maverick typed.
+            if matches!(outcome.result, FieldResult::Failed(_)) && tried_again.insert(seen.path.clone()) {
+                done.remove(&seen.path);
+            }
+            match taken.iter_mut().find(|(path, _)| *path == seen.path) {
+                Some((_, last)) => *last = outcome,
+                None => taken.push((seen.path.clone(), outcome)),
+            }
+        }
+        if alone {
+            parsed(page).await?;
+        }
     }
-    let mut notes = eightfold
+    whole.outcomes = taken.into_iter().map(|(_, outcome)| outcome).collect();
+    let notes = eightfold
         .notes
         .into_inner()
         .expect("no code panics while holding this lock");
-    notes.push(UNVERIFIED.to_owned());
-    whole.note = Some(notes.join(" "));
+    whole.note = (!notes.is_empty()).then(|| notes.join(" "));
     Ok(whole)
+}
+
+/// Waits until Eightfold has read the uploaded resume: the form's fields hold still for a
+/// while. Eightfold gives no sign of its own, and a resume it reads nothing from changes nothing.
+async fn parsed(page: &Page) -> Result<(), FillError> {
+    const FIELDS: &str = r#"[...document.querySelectorAll("input, select, textarea")]
+        .map((field) => field.id + "=" + (field.value ?? "").length).join(" ")"#;
+    let deadline = Instant::now() + PARSE_WAIT;
+    let (mut last, mut steady) = (None::<serde_json::Value>, 0);
+    while Instant::now() < deadline && steady < STEADY_LOOKS {
+        tokio::time::sleep(LOOK_GAP).await;
+        let now = match page.evaluate(FIELDS).await {
+            Ok(now) => now,
+            Err(error) if error.ends_the_work() => {
+                return Err(during("waiting for Eightfold to read the resume")(error));
+            }
+            Err(_) => continue,
+        };
+        steady = if last.as_ref() == Some(&now) { steady + 1 } else { 1 };
+        last = Some(now);
+    }
+    Ok(())
 }
 
 fn sign_in_needed() -> FillError {
@@ -398,8 +442,12 @@ const READ: &str = r#"(() => {
         } else if (control?.tagName === "TEXTAREA") {
             out.push({ ...base, control: "textarea", held: control.value.trim() !== "" });
         } else if (control?.tagName === "INPUT") {
-            const kind = type === "phone" || label.tagName === "LEGEND" && /phone/i.test(path) ? "phone"
-                : type === "date" ? "date" : "text";
+            // A box that takes only digits, as a number box does, gets the number without its code.
+            const digits = control.type === "number" || control.type === "tel";
+            // So does a plain box named for the number, which sits beside a list of country codes.
+            const named = /^((mobile|cell|home|work|primary|contact|daytime) )?(tele)?phone( (number|no\.?))?$/i.test(title);
+            const kind = type === "phone" || named || /phone/i.test(path) && (label.tagName === "LEGEND" || digits)
+                ? "phone" : type === "date" ? "date" : "text";
             out.push({ ...base, control: kind, held: control.value.trim() !== "" });
         } else {
             out.push({ ...base, control: type || control?.tagName?.toLowerCase() || "unknown", held: false });
@@ -410,6 +458,8 @@ const READ: &str = r#"(() => {
 
 fn fields(seen: &[Seen]) -> Vec<Field> {
     seen.iter()
+        // The user has a phone number without an extension, and the phone number would fill it.
+        .filter(|seen| seen.required || !asks_for_extension(&seen.title))
         .map(|seen| {
             let (kind, role) = question_of(seen);
             Field {
@@ -426,6 +476,12 @@ fn fields(seen: &[Seen]) -> Vec<Field> {
         .collect()
 }
 
+/// True for a box that takes a phone number's extension, such as "Phone Extension".
+fn asks_for_extension(title: &str) -> bool {
+    let title = title.to_lowercase();
+    title.contains("phone") && title.contains("extension")
+}
+
 fn question_of(seen: &Seen) -> (Kind, Option<Role>) {
     let title = seen.title.to_lowercase();
     let title = title.trim();
@@ -439,6 +495,10 @@ fn question_of(seen: &Seen) -> (Kind, Option<Role>) {
             "postal code" | "zip code" | "zip" | "zip/postal code" => Some(Role::PostalCode),
             "country" => Some(Role::Country),
             _ if title.starts_with("state") => Some(Role::Region),
+            // "Phone Device Type" asks for the kind of phone, not for the number.
+            _ if title.contains("phone") && (title.contains("type") || title.contains("device")) => {
+                Some(Role::PhoneKind)
+            }
             _ => None,
         },
     };
@@ -463,6 +523,23 @@ fn question_of(seen: &Seen) -> (Kind, Option<Role>) {
     (kind, role)
 }
 
+/// True when `shown` is `date`, in any of the ways a date field writes one.
+fn says_date(shown: &str, date: Date) -> bool {
+    [
+        "%m/%d/%Y",
+        "%-m/%-d/%Y",
+        "%d %b %Y",
+        "%-d %b %Y",
+        "%d %B %Y",
+        "%-d %B %Y",
+        "%b %-d, %Y",
+        "%B %-d, %Y",
+        "%Y-%m-%d",
+    ]
+    .iter()
+    .any(|format| date.strftime(format).to_string().eq_ignore_ascii_case(shown.trim()))
+}
+
 fn is_yes_or_no(options: &[String]) -> bool {
     let mut words: Vec<String> = options.iter().map(|option| option.to_lowercase()).collect();
     words.sort();
@@ -470,7 +547,7 @@ fn is_yes_or_no(options: &[String]) -> bool {
 }
 
 struct Eightfold {
-    agrees_to_terms: bool,
+    privacy: bool,
     /// The control of each question the fill has read, by its id in the page.
     controls: Mutex<HashMap<String, String>>,
     /// What the user should know about the fill, such as an agreement Maverick accepted.
@@ -502,7 +579,15 @@ impl Enter for Eightfold {
                 let written = date.strftime("%m/%d/%Y").to_string();
                 page.fill(&input, &written).await?;
                 page.press(Key::Escape).await?;
-                expect_value(page, &input, &written).await
+                // The field shows the date its own way. A live form showed "18 Dec 2026".
+                let value = format!("({})?.value?.trim() ?? ''", input.as_script());
+                settles(page, &format!("({value}) !== ''")).await?;
+                let shown = page.evaluate(&value).await?.as_str().unwrap_or_default().to_owned();
+                if says_date(&shown, *date) {
+                    Ok(shown)
+                } else {
+                    Err(Problem::Shows(shown))
+                }
             }
             (Answer::YesNo(yes), "check") => tick(page, path, *yes).await,
             (Answer::YesNo(yes), _) => choose(page, path, &control, if *yes { "Yes" } else { "No" }).await,
@@ -517,7 +602,45 @@ impl Enter for Eightfold {
     }
 }
 
+/// How often Maverick clicks an agreement that stays on screen.
+const AGREEMENT_TRIES: usize = 4;
+const AGREED: &str = "Maverick accepted the site's privacy agreement for the resume, as your standing answers allow.";
+
 impl Eightfold {
+    /// Accepts the privacy agreement when it is on screen and the user's standing answers allow
+    /// it. On live forms it came up after the uploaded file already showed, and then every
+    /// click on the form met it.
+    async fn accept_agreement(&self, page: &Page) -> Result<(), PageError> {
+        let button = Locator::script(
+            "the privacy agreement's I Agree button",
+            r#"(() => {
+                const button = document.getElementById("confirmUploadResume");
+                const box = button?.getBoundingClientRect();
+                if (!box || box.width === 0) return null;
+                const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+                return top && button.contains(top) ? button : null;
+            })()"#,
+        );
+        for _ in 0..AGREEMENT_TRIES {
+            let asks = page.evaluate(&format!("!!({})", button.as_script())).await? == true;
+            if !asks || !self.privacy {
+                break;
+            }
+            match page.click(&button).await {
+                Ok(()) => {
+                    let mut notes = self.notes.lock().expect("no code panics while holding this lock");
+                    if !notes.iter().any(|note| note == AGREED) {
+                        notes.push(AGREED.to_owned());
+                    }
+                }
+                Err(PageError::Covered { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(AGREEMENT_GAP).await;
+        }
+        Ok(())
+    }
+
     /// Uploads the resume. Eightfold then asks to accept its privacy agreement before it reads
     /// the resume, which Maverick does only when the user's standing answers allow it.
     async fn upload_resume(&self, page: &Page, path: &str, file: &std::path::Path) -> Result<String, Problem> {
@@ -546,7 +669,7 @@ impl Eightfold {
                 return Ok(name);
             }
             if asks {
-                if !self.agrees_to_terms {
+                if !self.privacy {
                     page.click(&Locator::css("#cancelUploadResume")).await?;
                     return Err(Problem::Mismatch(
                         "the site asks you to accept its privacy agreement before it takes a resume, and your \
@@ -558,11 +681,10 @@ impl Eightfold {
                 match page.click(&agreement).await {
                     Ok(()) if !agreed => {
                         agreed = true;
-                        self.notes.lock().expect("no code panics while holding this lock").push(
-                            "Maverick accepted the site's privacy agreement for the resume, as your standing \
-                             answers allow."
-                                .into(),
-                        );
+                        self.notes
+                            .lock()
+                            .expect("no code panics while holding this lock")
+                            .push(AGREED.into());
                     }
                     Ok(()) | Err(PageError::Covered { .. }) => {}
                     Err(error) => return Err(error.into()),
@@ -827,6 +949,47 @@ mod tests {
             held: false,
             options: options.iter().map(|&option| option.to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn a_date_field_may_show_the_date_its_own_way() {
+        let date = Date::constant(2026, 3, 5);
+        for shown in ["03/05/2026", "5 Mar 2026", "05 Mar 2026", "March 5, 2026", "2026-03-05"] {
+            assert!(says_date(shown, date), "{shown}");
+        }
+        assert!(!says_date("5 Apr 2026", date));
+        assert!(!says_date("", date));
+    }
+
+    #[test]
+    fn a_question_about_the_kind_of_phone_is_not_one_about_the_number() {
+        let kind = seen(
+            "Application_questions_q_device",
+            "q_device",
+            "select",
+            "Phone Device Type",
+            &["Mobile", "Landline"],
+        );
+        assert_eq!(question_of(&kind).1, Some(Role::PhoneKind));
+        let number = seen("Contact_Information_phone", "phone", "phone", "Phone", &[]);
+        assert_eq!(question_of(&number), (Kind::Phone, None));
+    }
+
+    #[test]
+    fn an_optional_box_for_a_phone_extension_is_left_out() {
+        let optional = |path: &str, title: &str| Seen {
+            required: false,
+            ..seen(path, "", "phone", title, &[])
+        };
+        let asked = fields(&[
+            optional("Contact_Information_phone", "Phone Number"),
+            optional("Contact_Information_ext", "Phone Extension"),
+        ]);
+        let paths: Vec<_> = asked.iter().map(|field| field.path.as_str()).collect();
+        assert_eq!(paths, ["Contact_Information_phone"]);
+        // A required one stays, so that the form's own check does not surprise the user.
+        let required = seen("Contact_Information_ext", "", "phone", "Phone Extension", &[]);
+        assert_eq!(fields(&[required]).len(), 1);
     }
 
     #[test]

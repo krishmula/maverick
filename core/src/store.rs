@@ -337,6 +337,13 @@ pub struct Summary {
 }
 
 impl Store {
+    /// Read an existing database without creating it, migrating it or changing its journal mode.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            db: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+        })
+    }
+
     /// Opens the database at `path`, creating it or bringing its schema up to date first.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let mut db = Connection::open(path)?;

@@ -250,15 +250,8 @@ fn field(outcome: &Outcome, signal: Signal, palette: &Palette) -> Div {
         ),
         FieldResult::Failed(problem) => (outcome.title.clone(), format!("{required}{}", sentence(problem))),
         FieldResult::Filled {
-            by: Source::Draft { basis },
-            ..
-        } => (
-            outcome.title.clone(),
-            format!("Draft. Read it before you submit. {basis}"),
-        ),
-        FieldResult::Filled {
             shown,
-            by: Source::Model { basis },
+            by: Source::Model { basis } | Source::Draft { basis },
         } => (format!("{} / {shown}", outcome.title), basis.clone()),
         FieldResult::Filled { .. } => (outcome.title.clone(), String::new()),
     };
