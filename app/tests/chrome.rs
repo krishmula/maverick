@@ -2182,16 +2182,21 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                     && let Some(database) = &database
                 {
                     let mut store = maverick_core::store::Store::open(database).unwrap();
-                    let same = |address: &str| address.trim_end_matches('/').eq_ignore_ascii_case(&posting);
-                    let known = store
+                    // Matched as the app does, so a tracking link and a company page count as the posting.
+                    let own = maverick_core::platform::application_key(&posting);
+                    let same = |address: &str| maverick_core::platform::application_key(address) == own;
+                    let known: Vec<_> = store
                         .postings()
                         .unwrap()
                         .into_iter()
-                        .find(|known| same(&known.link) || same(&maverick_core::platform::address_of(known)));
-                    if let Some(known) = known {
-                        let sent = maverick_core::jobs::Application::submitted_today(&known.title, &known.link);
-                        store.record_application(&[known.link], &sent).unwrap();
-                    }
+                        .filter(|known| same(&known.link) || same(&maverick_core::platform::address_of(known)))
+                        .collect();
+                    let (title, link) = known.first().map_or((posting.as_str(), posting.as_str()), |known| {
+                        (known.title.as_str(), known.link.as_str())
+                    });
+                    let sent = maverick_core::jobs::Application::submitted_today(title, link);
+                    let links: Vec<String> = known.iter().map(|known| known.link.clone()).collect();
+                    store.record_application(&links, &sent).unwrap();
                 }
                 if line.get("closed").is_none() {
                     open.fetch_add(1, Ordering::SeqCst);
@@ -3331,4 +3336,107 @@ async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own
             .unwrap();
         assert_eq!(ticked, json!([agreed, false]));
     }
+}
+
+/// Oracle's career sites show a posting beside the site's job search and keep their idle warning in
+/// the page while it is hidden. The search box once passed for the whole application, and the
+/// warning's heading for the page's own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_search_box_beside_a_posting_is_not_the_application() {
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let url = serve(
+        r#"<title>Example careers</title>
+        <div role=dialog style="display:none"><h1>Are You Still With Us?</h1><button>Stay</button></div>
+        <main id=main><h1>Backend Engineer</h1><label>Search jobs<input id=search></label>
+        <button id=open hidden>Apply Now</button></main>
+        <script>
+        window.presses = []; window.sent = false;
+        setTimeout(() => { document.getElementById('open').hidden = false; }, 2500);
+        document.getElementById('open').onclick = () => {
+            presses.push('apply');
+            main.innerHTML = `<h1>Your details</h1>
+                <form onsubmit="window.sent=true; return false">
+                <label>First name<input required id=first></label>
+                <label>Email<input required type=email id=email></label>
+                <label for=terms><input required type=checkbox id=terms style="opacity:0;width:0;height:0;margin:0">
+                <span>I agree with the <a href="javascript:void presses.push('terms opened')">terms and
+                conditions</a></span></label></form>
+                <footer><button onclick="presses.push('submit')">Submit application</button>
+                <form><input type=hidden><button>Continue to newsletter</button></form></footer>`;
+        };
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    let answers = Answers {
+        name: "Ada Example".into(),
+        email: "ada@example.com".into(),
+        standing: serde_json::from_value(json!({ "agrees_to_terms": true })).unwrap(),
+        ..Answers::default()
+    };
+    struct Headings(std::sync::Mutex<Vec<String>>);
+    impl ScreenDecider for Headings {
+        async fn decide(&self, snapshot: &Snapshot, filled: bool, answers: &Answers) -> Result<ScreenAction, String> {
+            self.0.lock().unwrap().push(snapshot.heading.clone());
+            PressTheButton.decide(snapshot, filled, answers).await
+        }
+    }
+    let headings = Headings(Default::default());
+    let (_, report) = generic::fill_with(&page, &answers, &headings).await.unwrap();
+    assert_eq!(*headings.0.lock().unwrap(), ["Backend Engineer"]);
+    assert_eq!(
+        page.evaluate("[presses, first.value, email.value, terms.checked, sent]")
+            .await
+            .unwrap(),
+        json!([["apply"], "Ada", "ada@example.com", true, false])
+    );
+    assert_eq!(report.end, End::Page);
+    assert!(
+        report.outcomes.iter().all(|outcome| !outcome.title.contains("Search")),
+        "the job search is no part of the application"
+    );
+}
+
+/// Some employers' Workday sends a finished application back to the job list and reads that page's
+/// name out as an alert. That is no refusal, and a second press could send the application twice.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_workday_that_returns_to_its_job_list_is_not_pressed_again_or_called_confirmed() {
+    let mut run = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
+    let tab = background_tab(&run.bridge, tabs[0].connection).await;
+    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let url = serve(
+        r#"<title>Review</title><main id=main><h1>Review</h1>
+        <button data-automation-id="pageFooterNextButton">Submit</button></main>
+        <script>
+        window.presses = 0;
+        document.querySelector('button').onclick = () => {
+            presses++;
+            main.insertAdjacentHTML('beforeend', '<div role=alert>Search for Jobs page is loaded</div>');
+            setTimeout(() => history.pushState(null, '', '?Job_Application_ID=1'), 1500);
+        };
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    let mut report = Report {
+        end: End::Review,
+        outcomes: vec![],
+        model_problem: None,
+        note: None,
+    };
+    let sent = System::Workday
+        .submit_completed(&page, &Answers::default(), &mut report, &AtomicBool::new(true))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sent, Sent::Unconfirmed(why) if why.contains("probably went through")),
+        "{sent:?}"
+    );
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
 }
