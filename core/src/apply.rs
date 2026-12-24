@@ -1080,7 +1080,7 @@ where
     // Normal fills and corrections use the same disclosures, including on employer forms.
     let mut facts = facts_for_a_model(answers);
     facts.extend(answers.disclosures.iter().cloned());
-    let saved = Saved::new(answers, &facts, &form.description);
+    let saved = Saved::new(answers, &facts, &form.job, &form.description);
     // Where two rules disagree, the model may say which one the wording fits.
     let rivals: Vec<Vec<&str>> = fields
         .iter()
@@ -1606,7 +1606,7 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     let mut model_problem = None;
     let facts = facts_for_a_model(answers);
     if !facts.is_empty() && !factual.is_empty() {
-        let saved = Saved::new(answers, &facts, &description);
+        let saved = Saved::new(answers, &facts, &job, &description);
         let questions: Vec<&Question> = factual.iter().map(|&index| &fields[index].question).collect();
         let request = model::form_request(
             &saved,

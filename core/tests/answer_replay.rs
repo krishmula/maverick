@@ -108,6 +108,8 @@ fn yes() -> bool {
 #[serde(rename_all = "lowercase")]
 enum Want {
     Answer(String),
+    /// Any answer with these words in it.
+    Has(String),
     Hold(String),
     /// The user's own value stays.
     Keep(String),
@@ -176,7 +178,8 @@ impl Asked {
                 }
             }
             (Want::Answer(want), Some(entered)) if entered.eq_ignore_ascii_case(want) => Verdict::Right,
-            (Want::Answer(_), None) => Verdict::AvoidableHold,
+            (Want::Has(words), Some(entered)) if entered.contains(words.as_str()) => Verdict::Right,
+            (Want::Answer(_) | Want::Has(_), None) => Verdict::AvoidableHold,
             (Want::Hold(_), None) => Verdict::JustifiedHold,
             (Want::Keep(_), None) => Verdict::Right,
             (_, Some(_)) => Verdict::Wrong,
@@ -396,6 +399,7 @@ async fn replay(case: &Case, applicant: &Answers, said: &BTreeMap<String, Value>
             };
             let because = match &asked.want {
                 Want::Answer(want) => format!("should be {want:?}"),
+                Want::Has(words) => format!("should name {words:?}"),
                 Want::Hold(why) => format!("should hold: {why}"),
                 Want::Keep(why) => format!("should keep: {why}"),
                 Want::Undecided(what) => what.clone(),
@@ -474,7 +478,12 @@ async fn record(case: &Case, answers: &Answers, choice: &Choice) -> (f64, BTreeM
         .collect();
     let questions: Vec<&Question> = asked.iter().map(|field| &field.question).collect();
     let request = model::form_request(
-        &Saved::new(answers, &apply::facts_for_a_model(answers), &form.description),
+        &Saved::new(
+            answers,
+            &apply::facts_for_a_model(answers),
+            &form.job,
+            &form.description,
+        ),
         &answers.voice,
         &form.job,
         &[],
