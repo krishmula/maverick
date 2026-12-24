@@ -139,7 +139,14 @@ function post(to, message) {
   }
 }
 
+// How the app knows a tab whose form it fills again.
+function unloadedAs(entry) {
+  if (!entry?.unloaded || !entry.refill) return null;
+  return entry.visited ? "visited" : "untouched";
+}
+
 async function sendTabs() {
+  await waitingRead;
   const tabs = await chrome.tabs.query({});
   if (!port) return;
   const listed = tabs
@@ -150,6 +157,7 @@ async function sendTabs() {
       title: withoutSpinner(tab.title ?? ""),
       url: tab.url ?? "",
       active: tab.active,
+      unloaded: unloadedAs(waiting.get(tab.id)),
     }));
   sentTitles = new Map(listed.map((tab) => [tab.id, tab.title]));
   post(port, { kind: "tabs", tabs: listed });
@@ -288,8 +296,6 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   post(port, { kind: "edit", draftId: binding.draftId, edit: message.edit });
 });
 
-// Only the app can nominate a waiting tab. The native port keeps this map alive.
-// Store answers separately in extension-only session memory across worker restarts.
 // Helium replaces the tab on discard. Keep the ID the app uses for its
 // submission watch, activation and debugger events until the tab closes.
 const replacements = new Map();
@@ -299,192 +305,157 @@ function applicationId(tabId) {
   }
   return tabId;
 }
+// Tabs in Needs You, by their current ID. Only the app can nominate one. Session storage keeps
+// them while the worker or the app restarts, and drops them when the browser closes.
+// - `visited`: the user had the tab in front, so it can hold edits.
+// - `readable`: the extension may run scripts in the page, which is how it sees edits and a Submit.
+// - `refill`: Maverick fills the form again once the tab is back.
+// - `paused`: the page moved on or Maverick drives it, so it stays loaded until the app nominates it again.
 const waiting = new Map();
-let configuredMinutes;
-const draftKey = (id) => "needs-you:" + id;
+const WAITING = "waiting";
+const waitingRead = chrome.storage.session.get(WAITING).then((stored) => {
+  for (const [id, entry] of Object.entries(stored[WAITING] ?? {})) waiting.set(Number(id), entry);
+}).catch(() => {});
+const saveWaiting = () => chrome.storage.session.set({ [WAITING]: Object.fromEntries(waiting) });
 const busy = new Set();
+// Unloaded tabs that load again now.
+const waking = new Set();
 
-async function waitForInput({ tabId, minutes, signIn }) {
+// Runs in the isolated world of each frame. A page on which the user may have sent the
+// application stays loaded, whatever the site shows afterwards.
+function noteSubmits() {
+  if (globalThis.maverickNotesSubmits) return;
+  globalThis.maverickNotesSubmits = true;
+  const sent = () => { globalThis.maverickMaybeSent = true; };
+  document.addEventListener("submit", sent, true);
+  document.addEventListener("click", (event) => {
+    const button = event.composedPath().find((el) =>
+      el instanceof Element && el.matches("button, a, [role=button], input[type=submit], input[type=button], input[type=image]"));
+    const words = button && [button.innerText, button.value, button.getAttribute("aria-label"), button.title].join(" ");
+    if (words && /submit|send|apply|finish|complete/i.test(words)) sent();
+  }, true);
+}
+
+async function waitForInput({ tabId, minutes, refill }) {
   const tab = await chrome.tabs.get(tabId);
   if (tab.discarded || tab.pendingUrl || debugged.has(tabId)) return;
-  const [frame] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: () => {
-      // An active tab always stays loaded. Start a fresh interval when the user leaves.
-      if (!globalThis.maverickIdle) {
-        const reset = () => { globalThis.maverickIdle = Date.now(); };
-        for (const event of ["visibilitychange", "input", "keydown", "pointerdown"]) {
-          document.addEventListener(event, reset, true);
-        }
-      }
-      globalThis.maverickIdle = Date.now();
-      return location.href;
-    },
-  });
-  if (frame.result !== tab.url) return;
-  waiting.set(tabId, { url: tab.url, documentId: frame.documentId, minutes, signIn, since: Date.now() });
+  const readable = await chrome.scripting
+    .executeScript({ target: { tabId, allFrames: true }, func: noteSubmits })
+    .then(() => true, () => false);
+  const visited = tab.active || waiting.get(tabId)?.visited === true;
+  waiting.set(tabId, { url: tab.url, minutes, refill, readable, visited, since: Date.now() });
+  await saveWaiting();
 }
 
-// Runs in the isolated world. Only replay stable native fields in a single form.
-// Never capture credentials, upload contents, hidden tokens or custom widget state.
-async function applicationFields(signIn, minutes, draft, url) {
-  if (draft && location.href !== url) return false;
-  const inspect = () => {
-    const widgets = 'iframe, [contenteditable], [role="combobox"], [role="listbox"], [role="checkbox"], [role="radio"], [role="switch"]';
-    if (document.querySelector(widgets)) return null;
-    if (document.forms.length !== 1) return null;
-    const fields = new Map();
-    for (const el of document.querySelectorAll("input, textarea, select")) {
-      if (["submit", "button", "reset", "image", "hidden"].includes(el.type)) continue;
-      if (signIn) {
-        if (el.value || el.checked) return null;
-        continue;
-      }
-      if (/password|passcode|one.?time|otp|captcha|secret|token|verification.?code|security.?code|auth.?code|confirmation.?code|\bpin\b/i
-          .test([el.id, el.name, el.labels?.[0]?.innerText, el.getAttribute("aria-label"), el.placeholder].join(" "))) return null;
-      if (el.form !== document.forms[0] || el.disabled || el.multiple || el.type === "file" ||
-          el.type === "password" || /password|one-time-code|cc-/.test(el.autocomplete)) return null;
-      if (!el.id && !el.name) return null;
-      const toggle = ["checkbox", "radio"].includes(el.type);
-      const key = JSON.stringify([el.type, el.id, el.name, toggle ? el.value : "", el.labels?.[0]?.innerText]);
-      if (fields.has(key)) return null;
-      fields.set(key, { el, prop: toggle ? "checked" : "value" });
-    }
-    return fields;
-  };
-  if (!draft) {
-    if (!globalThis.maverickIdle || Date.now() - globalThis.maverickIdle < minutes * 60000) return null;
-    const fields = inspect();
-    if (!fields || (!signIn && !fields.size)) return null;
-    return Array.from(fields, ([key, { el, prop }]) => [key, el[prop]]);
-  }
-  // A client-rendered form may appear well after the load event.
-  let touched = false;
-  const stop = () => { touched = true; };
-  document.addEventListener("beforeinput", stop, true);
-  document.addEventListener("pointerdown", stop, true);
-  try {
-    for (let i = 0; i < 40 && !touched; i++) {
-      const fields = inspect();
-      if (fields?.size === draft.length && draft.every(([key]) => fields.has(key))) {
-        for (const [key, value] of draft) {
-          const { el, prop } = fields.get(key);
-          if (el[prop] === value) continue;
-          if (!el.isConnected || (prop === "value" && el.value && el.value !== el.defaultValue && el.tagName !== "SELECT")) return false;
-          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop).set.call(el, value);
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-        await new Promise(resolve => setTimeout(resolve, 250));
-        const restored = inspect();
-        return draft.every(([key, value]) => {
-          const field = restored?.get(key);
-          return field && field.el[field.prop] === value;
-        });
-      }
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
-    return false;
-  } finally {
-    document.removeEventListener("beforeinput", stop, true);
-    document.removeEventListener("pointerdown", stop, true);
-  }
+async function pause(tabId) {
+  const entry = waiting.get(tabId);
+  if (!entry) return;
+  waiting.set(tabId, { ...entry, paused: true, unloaded: false });
+  await saveWaiting();
 }
 
-async function unloadIdle(tabId, entry) {
-  if (!entry.minutes || busy.has(tabId) || debugged.has(tabId) ||
-      Date.now() - entry.since < entry.minutes * 60000) return;
+// Edits on a page the extension cannot read are not saved, so such a page stays loaded once
+// the user had it in front.
+async function unloadIdle(tabId) {
+  const entry = waiting.get(tabId);
+  if (!entry || entry.unloaded || entry.paused || busy.has(tabId)) return;
   busy.add(tabId);
-  const key = draftKey(tabId);
   try {
-    const safe = async () => {
+    const idle = async () => {
       const tab = await chrome.tabs.get(tabId);
-      return waiting.get(tabId) === entry && !debugged.has(tabId) && !tab.active && !tab.discarded &&
-        !tab.pendingUrl && tab.status === "complete" && tab.url === entry.url;
-    };
-    if (!await safe()) return;
-    const [frame] = await chrome.scripting.executeScript({
-      target: { tabId, documentIds: [entry.documentId] },
-      func: applicationFields,
-      args: [entry.signIn, entry.minutes, null],
-    });
-    if (!frame.result || !await safe()) return;
-    const draft = { url: entry.url, minutes: entry.minutes, fields: frame.result, draftId: tracked.get(tabId)?.draftId };
-    await chrome.storage.session.set({ [key]: draft });
-    let discarded = false;
-    try {
-      if (await safe()) {
-        const original = applicationId(tabId);
-        const unloaded = await chrome.tabs.discard(tabId);
-        discarded = unloaded?.discarded;
-        if (discarded && unloaded.id !== tabId) {
-          replacements.set(original, unloaded.id);
-          // Keep the draft under the original ID until the replacement is known.
-          await chrome.storage.session.set({ [draftKey(unloaded.id)]: draft });
-          await chrome.storage.session.remove(key);
-          tabsChanged();
-        }
+      if (tab.active) {
+        entry.visited = true;
+        entry.since = Date.now();
+        await saveWaiting();
+        return false;
       }
-    } finally {
-      if (discarded) waiting.delete(tabId);
-      else await chrome.storage.session.remove(key);
-    }
-  } finally {
-    busy.delete(tabId);
-  }
-}
-
-async function restoreDraft(tabId, tab) {
-  const key = draftKey(tabId);
-  const draft = (await chrome.storage.session.get(key))[key];
-  if (!draft || busy.has(tabId) || tab.discarded) return;
-  if (draft.url !== tab.url || !draft.fields.length) {
-    await chrome.storage.session.remove(key);
-    return;
-  }
-  busy.add(tabId);
-  try {
-    const [frame] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: applicationFields,
-      args: [false, 0, draft.fields, draft.url],
-    });
-    if (frame.result) {
-      await chrome.storage.session.remove(key);
-      if (draft.draftId) await trackAnswers(tabId, draft.draftId, []);
-      await waitForInput({ tabId, minutes: configuredMinutes ?? draft.minutes, signIn: false });
-    } else {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        func: () => alert("Maverick could not restore every answer. Review this application before submitting."),
+      return waiting.get(tabId) === entry && entry.minutes > 0 && Date.now() - entry.since >= entry.minutes * 60000 &&
+        !debugged.has(tabId) && !tab.discarded && !tab.pendingUrl && tab.status === "complete" && tab.url === entry.url;
+    };
+    if (!await idle() || (!entry.readable && entry.visited)) return;
+    if (entry.readable) {
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => ({ noted: globalThis.maverickNotesSubmits === true, sent: globalThis.maverickMaybeSent === true }),
       });
+      const page = frames.find((frame) => frame.frameId === 0);
+      // The page loaded again since, so what the user did on the earlier one is unknown.
+      if (!page?.result?.noted) return await pause(tabId);
+      if (frames.some((frame) => frame.result?.sent)) return;
+      // A frame that came later has no notes of its own. Take them from now on and look again next time.
+      if (frames.some((frame) => !frame.result?.noted)) {
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: noteSubmits });
+        return;
+      }
+      if (!await idle()) return;
     }
+    const original = applicationId(tabId);
+    const unloaded = await chrome.tabs.discard(tabId);
+    if (!unloaded?.discarded) return;
+    waiting.delete(tabId);
+    waiting.set(unloaded.id, { ...entry, unloaded: true });
+    if (unloaded.id !== original) replacements.set(original, unloaded.id);
+    await saveWaiting();
+    tabsChanged();
   } finally {
     busy.delete(tabId);
   }
 }
 
-chrome.tabs.onRemoved.addListener(id => {
+// Loads an unloaded tab where it is, and waits for its page.
+async function wake(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.discarded) await chrome.tabs.reload(tabId);
+  else if (!waking.has(tabId)) return;
+  for (let tried = 0; tried < 80; tried += 1) {
+    const now = await chrome.tabs.get(tabId);
+    if (!now.discarded && now.status === "complete") return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+chrome.tabs.onRemoved.addListener(async (id) => {
+  await waitingRead;
   tracked.delete(id);
-  waiting.delete(id);
-  if (!busy.has(id)) {
-    replacements.delete(applicationId(id));
-    void chrome.storage.session.remove(draftKey(id));
+  waking.delete(id);
+  // A browser that replaces a tab to unload it removes the old one.
+  if (busy.has(id)) return;
+  replacements.delete(applicationId(id));
+  if (waiting.delete(id)) await saveWaiting();
+});
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  await waitingRead;
+  const entry = waiting.get(tabId);
+  if (!entry || entry.unloaded) return;
+  entry.visited = true;
+  entry.since = Date.now();
+  await saveWaiting();
+});
+chrome.tabs.onUpdated.addListener(async (id, change, tab) => {
+  await waitingRead;
+  if (tab.discarded) return;
+  const entry = waiting.get(id);
+  if (change.url) tracked.delete(id);
+  // A frame that loads also sets the status, so only an address says that the page moved on.
+  const back = entry?.unloaded && change.status === "loading";
+  if (back) waking.add(id);
+  if (change.url || back) await pause(id);
+  if (back) tabsChanged();
+  // Nothing goes into a sign-in page that is back, so it can be unloaded again.
+  if (change.status === "complete" && waking.delete(id) && entry && !entry.refill) {
+    await waitForInput({ tabId: id, minutes: entry.minutes, refill: false });
   }
 });
-chrome.tabs.onUpdated.addListener((id, change, tab) => {
-  if (change.url || change.status === "loading") {
-    waiting.delete(id);
-    tracked.delete(id);
-  }
-  if (change.status === "complete") void restoreDraft(id, tab).catch(() => {});
-});
-chrome.alarms.onAlarm.addListener(alarm => {
+chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== "connect") return;
-  for (const [id, entry] of waiting) void unloadIdle(id, entry).catch(() => {});
+  await waitingRead;
+  // Without the app, nothing could fill the form again.
+  if (!port) return;
+  for (const id of [...waiting.keys()]) void unloadIdle(id).catch(() => {});
 });
 
 async function run(request) {
+  await waitingRead;
   if (replacements.has(request.tabId)) request = { ...request, tabId: replacements.get(request.tabId) };
   switch (request.method) {
     case "ping":
@@ -511,7 +482,7 @@ async function run(request) {
     case "tabs.forget":
       tracked.delete(request.tabId);
       waiting.delete(request.tabId);
-      await chrome.storage.session.remove(draftKey(request.tabId));
+      await saveWaiting();
       return null;
     case "tabs.track":
       return trackAnswers(request.tabId, request.draftId, request.edits);
@@ -519,8 +490,8 @@ async function run(request) {
       await waitForInput(request);
       return null;
     case "tabs.timeout":
-      configuredMinutes = request.minutes;
-      for (const [id, entry] of waiting) waiting.set(id, { ...entry, minutes: request.minutes });
+      for (const entry of waiting.values()) entry.minutes = request.minutes;
+      await saveWaiting();
       return null;
     case "tabs.has": {
       const tab = await chrome.tabs.get(request.tabId);
@@ -538,11 +509,8 @@ async function run(request) {
       setTimeout(() => chrome.runtime.reload(), 100);
       return null;
     case "debugger.attach":
-      if (busy.has(request.tabId) ||
-          (await chrome.storage.session.get(draftKey(request.tabId)))[draftKey(request.tabId)]) {
-        throw new Error("Open the application and review the restored answers before continuing.");
-      }
-      waiting.delete(request.tabId);
+      await pause(request.tabId);
+      await wake(request.tabId);
       if (!debugged.has(request.tabId)) {
         await chrome.debugger.attach({ tabId: request.tabId }, DEVTOOLS_PROTOCOL);
         debugged.add(request.tabId);

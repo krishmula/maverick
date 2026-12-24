@@ -65,7 +65,7 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
         // The form's own checks let every page through.
         End::Review => return report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
         End::Sent => return Step::Submitting,
-        End::Stopped(why) => return Step::NeedsYou(why.clone()),
+        End::Stopped(why) | End::MaybeSent(why) => return Step::NeedsYou(why.clone()),
         End::Page => {}
     }
     match report.outcomes.iter().filter(|outcome| outcome.is_open()).count() {
@@ -125,6 +125,8 @@ pub struct Run {
     pub recoverable: bool,
     /// Set while the form waits for nothing but short answers.
     pub asked: Option<Asked>,
+    /// Every answer the user gave away from the form, so a later fill enters them again.
+    pub given: Vec<Given>,
     /// The system whose form the fill ended on. A company page can hand off to one, such as Greenhouse.
     pub system: Option<System>,
 }
@@ -193,6 +195,7 @@ impl Queue {
                 report: None,
                 recoverable: false,
                 asked: None,
+                given: Vec::new(),
                 system: None,
             }),
         }

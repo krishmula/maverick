@@ -1789,7 +1789,11 @@ impl Connections {
             .child(ui::caps("Needs You · unload inactive tabs after").text_color(palette.muted))
             .child(choices)
             .child(
-                ui::serif("Maverick keeps active tabs and forms it cannot restore loaded.").text_color(palette.muted),
+                ui::serif(
+                    "Maverick fills a form again when you open its tab. The tab in front and applications that may \
+                     already be sent stay loaded.",
+                )
+                .text_color(palette.muted),
             )
     }
 

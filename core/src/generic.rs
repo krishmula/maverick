@@ -621,7 +621,7 @@ async fn fill_steps(
                     if looks_submitted(&snapshot.url, &snapshot.title, &after.url, &after.title)
                         || (title_looks_submitted(&after.heading) && !title_looks_submitted(&snapshot.heading))
                     {
-                        break 'screens End::Stopped(format!(
+                        break 'screens End::MaybeSent(format!(
                             "This site took {:?} as the last step, and now says the application went through. Check \
                              the tab, then mark the posting submitted.",
                             button.text

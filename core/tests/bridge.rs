@@ -69,6 +69,7 @@ async fn the_browser_and_the_app_talk_through_the_relay() {
         title: "Careers".into(),
         url: "https://example.com/jobs".into(),
         active: true,
+        unloaded: None,
     };
     next(
         &mut states,
@@ -164,6 +165,7 @@ async fn two_profiles_keep_their_own_tabs() {
             title: title.into(),
             url: String::new(),
             active: true,
+            unloaded: None,
         },
     };
 

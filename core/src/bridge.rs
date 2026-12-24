@@ -38,6 +38,17 @@ pub struct BrowserTab {
     pub title: String,
     pub url: String,
     pub active: bool,
+    /// Set while the extension keeps a form in Needs You unloaded.
+    #[serde(default)]
+    pub unloaded: Option<Unloaded>,
+}
+
+/// Whether the user had an unloaded form in front, where they could change it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unloaded {
+    Untouched,
+    Visited,
 }
 
 /// A tab plus the connection that owns it. Tab ids repeat across profiles.
@@ -66,9 +77,11 @@ pub enum Command {
     /// Opens a tab in the Maverick group for a posting's application.
     #[serde(rename = "tabs.createApplication")]
     OpenApplicationTab { url: String, active: bool },
-    /// Only one-page applications and untouched sign-in pages may be unloaded.
+    /// Lets the extension unload a tab once nobody used it for `minutes`. Never send it for an
+    /// application that may have been sent. `refill` says that Maverick fills the form again
+    /// when the tab is back.
     #[serde(rename = "tabs.wait", rename_all = "camelCase")]
-    WaitForInput { tab_id: i32, minutes: usize, sign_in: bool },
+    WaitForInput { tab_id: i32, minutes: usize, refill: bool },
     #[serde(rename = "tabs.track", rename_all = "camelCase")]
     TrackAnswers {
         tab_id: i32,
@@ -101,7 +114,8 @@ pub enum Command {
 impl Command {
     fn timeout(&self) -> Duration {
         match self {
-            Self::Debug { .. } => PAGE_COMMAND_TIMEOUT,
+            // An unloaded tab loads its page before the debugger goes on it.
+            Self::Debug { .. } | Self::AttachDebugger { .. } => PAGE_COMMAND_TIMEOUT,
             _ => REQUEST_TIMEOUT,
         }
     }

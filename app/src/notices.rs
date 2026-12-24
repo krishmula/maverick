@@ -368,6 +368,7 @@ mod tests {
             tab: None,
             report: None,
             asked: None,
+            given: Vec::new(),
             system: None,
             recoverable: false,
         }
