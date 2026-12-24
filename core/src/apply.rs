@@ -124,6 +124,11 @@ impl System {
         }
     }
 
+    /// Whether the extension may read this system's pages, as its manifest says.
+    pub fn extension_reads(self) -> bool {
+        matches!(self, Self::Ashby | Self::Greenhouse | Self::Workday)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Ashby => "Ashby",
@@ -824,7 +829,7 @@ impl Report {
             count => format!("{count} {many}"),
         };
         match &self.end {
-            End::Stopped(why) => return Some(why.clone()),
+            End::Stopped(why) | End::MaybeSent(why) => return Some(why.clone()),
             End::Sent => return None,
             End::Page | End::Review => {}
         }
@@ -889,6 +894,8 @@ pub enum End {
     Page,
     /// The form has several pages, and the fill stopped before the last one. The text says why.
     Stopped(String),
+    /// The site may have the application already, so nothing may load the form again. The text says why.
+    MaybeSent(String),
     /// The form has several pages, and the fill reached the last one, which only asks to submit.
     Review,
     /// The site confirmed submission while Maverick was advancing through the form.

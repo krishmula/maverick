@@ -10,7 +10,7 @@ use gpui_kit::{Context, Task};
 use maverick_core::answers::{Answers, Given};
 use maverick_core::application_answers::Draft;
 use maverick_core::apply::{self, FillError, Report, Sent, System};
-use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab};
+use maverick_core::bridge::{Bridge, BridgeError, BrowserState, BrowserTab, Command, ConnectionId, Tab, Unloaded};
 use maverick_core::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
 use maverick_core::limits::Limits;
 use maverick_core::page::Page;
@@ -68,6 +68,8 @@ pub struct Browser {
     measures: u64,
     extension_is_outdated: bool,
     queue: Queue,
+    /// The postings whose form the extension unloaded, by address, until Maverick fills it again.
+    unloaded: HashMap<String, Unloaded>,
     pub idle_minutes: usize,
     state: BrowserState,
     latency: Latency,
@@ -146,6 +148,7 @@ impl Browser {
                         title: title.clone(),
                         tab: None,
                         asked: None,
+                        given: Vec::new(),
                         report: None,
                         step: Step::NeedsYou(REOPEN.into()),
                     });
@@ -170,6 +173,7 @@ impl Browser {
             measures: 0,
             extension_is_outdated: false,
             queue,
+            unloaded: HashMap::new(),
             latency: Latency::Measuring,
             failure: None,
             asks_if_closed: true,
@@ -317,7 +321,9 @@ impl Browser {
         }
         let (bridge, database) = (self.bridge.clone(), self.database.clone());
         let recorded = self.background.spawn(async move {
-            let watched = if matches!(system, System::Generic | System::Amazon) {
+            // The extension cannot look inside the pages of the other systems, so their tab's
+            // address and title have to say it.
+            let watched = if !system.extension_reads() {
                 submitted_by_tab(&bridge, tab.connection, tab.tab.id, &tab.tab.url, &tab.tab.title).await
             } else {
                 let confirmation = system.submitted();
@@ -356,6 +362,7 @@ impl Browser {
         if let Some(run) = self.queue.get_mut(address)
             && matches!(run.step, Step::Ready | Step::NeedsYou(_))
         {
+            self.unloaded.remove(address);
             run.step = Step::NeedsYou(REOPEN.into());
             run.recoverable = true;
             run.tab = None;
@@ -575,10 +582,62 @@ impl Browser {
         }) {
             return;
         }
+        if self.unloaded.remove(address).is_some() {
+            self.refill(address, Refill::Review, cx);
+            return;
+        }
         let title = run.title.clone();
         self.queue.get_mut(address).unwrap().step = Step::Filling;
         self.run_fill(address.to_owned(), title, Target::Restore(tab), false, cx);
         cx.notify();
+    }
+
+    /// Fills the form of an unloaded tab again, in that tab and from its first page.
+    fn refill(&mut self, address: &str, refill: Refill, cx: &mut Context<Self>) {
+        let Some(run) = self.queue.get_mut(address) else {
+            return;
+        };
+        let Some(tab) = run.tab.clone() else { return };
+        run.step = Step::Filling;
+        run.asked = None;
+        run.recoverable = refill == Refill::Review;
+        let title = run.title.clone();
+        let target = Target::Unloaded {
+            tab,
+            address: address.to_owned(),
+            given: run.given.clone(),
+            refill,
+        };
+        self.run_fill(address.to_owned(), title, target, false, cx);
+        cx.notify();
+    }
+
+    /// Notes which waiting forms the extension unloaded, and fills each one again once its tab
+    /// is back because the user opened it.
+    fn follow_unloaded(&mut self, cx: &mut Context<Self>) {
+        let BrowserState::Connected { tabs } = &self.state else {
+            return;
+        };
+        let mut back = Vec::new();
+        for run in self.queue.runs() {
+            let (Some(tab), Step::Ready | Step::NeedsYou(_)) = (&run.tab, &run.step) else {
+                continue;
+            };
+            let listed = tabs
+                .iter()
+                .find(|listed| listed.connection == tab.connection && listed.tab.id == tab.tab.id);
+            match listed.map(|listed| listed.tab.unloaded) {
+                Some(Some(unloaded)) => {
+                    self.unloaded.insert(run.address.clone(), unloaded);
+                }
+                Some(None) if self.unloaded.contains_key(&run.address) => back.push(run.address.clone()),
+                _ => {}
+            }
+        }
+        for address in back {
+            self.unloaded.remove(&address);
+            self.refill(&address, Refill::Review, cx);
+        }
     }
 
     /// Starts queued runs while slots are free. Runs wait while Chrome is not connected.
@@ -622,7 +681,7 @@ impl Browser {
         let filled = run
             .report
             .as_ref()
-            .is_some_and(|report| !matches!(report.end, apply::End::Stopped(_)));
+            .is_some_and(|report| !matches!(report.end, apply::End::Stopped(_) | apply::End::MaybeSent(_)));
         let title = run.title.clone();
         let entry = Activity::now(
             address,
@@ -632,6 +691,15 @@ impl Browser {
         );
         self.log(entry, cx);
         self.queue.get_mut(address).unwrap().auto_company = None;
+        if let Some(unloaded) = self.unloaded.remove(address) {
+            // Some edits cannot be saved, so a form the user changed is not sent without a look.
+            let refill = match unloaded {
+                Unloaded::Untouched => Refill::Submit,
+                Unloaded::Visited => Refill::Review,
+            };
+            self.refill(address, refill, cx);
+            return;
+        }
         if !filled {
             if tab.tab.url.is_empty() {
                 tab.tab.url = address.to_owned();
@@ -737,11 +805,20 @@ impl Browser {
         let (Some(tab), Some(asked)) = (run.tab.clone(), run.asked.take()) else {
             return;
         };
+        run.given.extend(asked.given);
+        if let Some(unloaded) = self.unloaded.remove(address) {
+            let refill = match unloaded {
+                Unloaded::Untouched if run.auto_company.is_some() => Refill::Submit,
+                _ => Refill::Review,
+            };
+            self.refill(address, refill, cx);
+            return;
+        }
         let settled = run.report.as_ref().map(Report::settled).unwrap_or_default();
         run.step = Step::Filling;
         let target = Target::Answered {
             tab,
-            given: asked.given,
+            given: run.given.clone(),
             settled,
         };
         self.run_fill(address.to_owned(), title, target, false, cx);
@@ -758,8 +835,23 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
-        let restoring = matches!(target, Target::Restore(_) | Target::Posting { restore: true, .. });
-        let handed_back = matches!(target, Target::HandedBack(_));
+        let restoring = matches!(
+            target,
+            Target::Restore(_)
+                | Target::Posting { restore: true, .. }
+                | Target::Unloaded {
+                    refill: Refill::Review,
+                    ..
+                }
+        );
+        let handed_back = matches!(
+            target,
+            Target::HandedBack(_)
+                | Target::Unloaded {
+                    refill: Refill::Submit,
+                    ..
+                }
+        );
         // Only the first fill of a posting may end without the user. Every other one has their tab.
         let keep_for_review = !matches!(target, Target::Posting { restore: false, .. });
         let may_submit = Arc::new(AtomicBool::new(
@@ -805,13 +897,14 @@ impl Browser {
             }
             let ended = filled.await;
             this.update(cx, |this, cx| {
-                // Never reload a multi-page application or a possibly submitted form.
-                let eligible = match &ended {
-                    Ok(Ok(fill)) => fill.sent.is_none() && matches!(fill.report.end, apply::End::Page),
-                    Ok(Err(stop)) => stop.needs_you && !keep_for_review,
+                // Never unload a form that may have been sent.
+                let may_unload = match &ended {
+                    Ok(Ok(fill)) => fill.sent.is_none() && !matches!(fill.report.end, apply::End::MaybeSent(_)),
+                    Ok(Err(stop)) => stop.needs_you || restoring,
                     Err(_) => false,
                 };
-                let sign_in = matches!(ended, Ok(Err(_)));
+                // A sign-in page holds nothing to fill again.
+                let refill = matches!(ended, Ok(Ok(_)));
                 let watch = match ended {
                     Ok(Ok(filled)) => {
                         let (what, detail) = crate::report::logged(&filled.report);
@@ -879,12 +972,12 @@ impl Browser {
                     .get(&address)
                     .is_some_and(|run| matches!(run.step, Step::Ready | Step::NeedsYou(_)));
                 if let Some((system, tab)) = watch.filter(|_| waits) {
-                    if eligible {
+                    if may_unload {
                         let bridge = this.bridge.clone();
                         let command = Command::WaitForInput {
                             tab_id: tab.tab.id,
                             minutes: this.idle_minutes,
-                            sign_in,
+                            refill,
                         };
                         let connection = tab.connection;
                         this.background.spawn(async move {
@@ -937,6 +1030,7 @@ impl Browser {
             }
         }
         self.watch_again(cx);
+        self.follow_unloaded(cx);
         self.pump(cx);
         cx.notify();
     }
@@ -980,6 +1074,7 @@ impl Browser {
                     tab: Some(tab.clone()),
                     report: None,
                     asked: None,
+                    given: Vec::new(),
                 })
             };
             if adopted {
@@ -1061,11 +1156,27 @@ enum Target {
         given: Vec<Given>,
         settled: Vec<String>,
     },
+    /// A tab the extension unloaded, which holds nothing any more.
+    Unloaded {
+        tab: Tab,
+        address: String,
+        given: Vec<Given>,
+        refill: Refill,
+    },
     /// A new tab. Reopen for review in the foreground, with submission disabled.
     Posting {
         address: String,
         restore: bool,
     },
+}
+
+/// What happens to an unloaded form once Maverick filled it again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refill {
+    /// The user looks it over. Maverick does not submit it.
+    Review,
+    /// Maverick submits it when nothing is left for the user.
+    Submit,
 }
 
 /// A form that was filled and now waits for the user to submit it.
@@ -1355,6 +1466,15 @@ async fn fill_form(
             let source = tab.tab.url.clone();
             (tab, None, source)
         }
+        Target::Unloaded {
+            tab, address, given, ..
+        } => {
+            answers.given = given;
+            let form = System::of(&address)
+                .and_then(|system| system.form_address(&address))
+                .ok_or_else(|| format!("{address} is not a posting Maverick can fill"))?;
+            (tab, Some(form), address)
+        }
         Target::Answered { tab, given, settled } => {
             answers.given = given;
             answers.settled = settled;
@@ -1388,6 +1508,7 @@ async fn fill_form(
                 title: String::new(),
                 url: form.clone(),
                 active,
+                unloaded: None,
             };
             (Tab { connection, tab }, Some(form), address)
         }
@@ -2250,6 +2371,7 @@ mod tests {
                 title: "Apply".into(),
                 url: format!("{address}/application"),
                 active: false,
+                unloaded: None,
             },
         };
         browser.update(cx, |browser, _| {
@@ -2262,6 +2384,7 @@ mod tests {
                 tab: Some(tab),
                 report,
                 asked: None,
+                given: Vec::new(),
                 system: None,
             });
         });
@@ -2364,6 +2487,59 @@ mod tests {
         assert_eq!(logged[0].1, "You handed the form back to Maverick.");
     }
 
+    /// Opening an unloaded form fills it again in its own tab. Handing it back does too, and
+    /// Maverick may submit it only when the user never had it in front.
+    #[gpui_kit::test]
+    fn an_unloaded_form_is_filled_again_before_anything_is_submitted(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let answers = scratch.path().join("answers.json");
+        let resume = scratch.path().join("ada.pdf");
+        std::fs::write(&resume, b"%PDF").unwrap();
+        let file =
+            json!({ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": resume });
+        std::fs::write(&answers, file.to_string()).unwrap();
+        for (unloaded, handed_back, may_submit) in [
+            (Unloaded::Visited, false, false),
+            (Unloaded::Untouched, false, false),
+            (Unloaded::Visited, true, false),
+            (Unloaded::Untouched, true, true),
+        ] {
+            let filled = Report {
+                outcomes: Vec::new(),
+                model_problem: None,
+                note: None,
+                end: apply::End::Page,
+            };
+            let (browser, address, _runtime) = waiting_browser(cx, Some(filled));
+            browser.update(cx, |browser, cx| {
+                browser.answers_file = Some(answers.clone());
+                let mut tab = browser.queue.get(&address).unwrap().tab.clone().unwrap();
+                tab.tab.unloaded = Some(unloaded);
+                browser.set_state(
+                    BrowserState::Connected {
+                        tabs: vec![tab.clone()],
+                    },
+                    cx,
+                );
+                assert!(!browser.queue.get(&address).unwrap().step.is_running());
+                if handed_back {
+                    browser.finish(&address, cx);
+                } else {
+                    tab.tab.unloaded = None;
+                    browser.set_state(BrowserState::Connected { tabs: vec![tab] }, cx);
+                }
+                // A press of Submit on the blank page would show as Submitting.
+                assert_eq!(browser.queue.get(&address).unwrap().step, Step::Filling);
+                assert_eq!(browser.may_submit[&address].load(Ordering::SeqCst), may_submit);
+                assert!(browser.unloaded.is_empty());
+            });
+            // No Chrome is connected here, so the form stays with the user.
+            let (step, _) = settled(cx, &browser, &address);
+            assert!(matches!(step, Step::NeedsYou(_)), "{step:?}");
+        }
+    }
+
     /// A form Maverick stopped short of, handed back, is filled from the tab. A fill that fails
     /// leaves it with the user, not in Errors, since its tab is still open.
     #[gpui_kit::test]
@@ -2429,6 +2605,7 @@ mod tests {
                 title: String::new(),
                 url: String::new(),
                 active: false,
+                unloaded: None,
             },
         };
         let stopped = Report {
@@ -2447,6 +2624,7 @@ mod tests {
                 tab: Some(tab),
                 report: Some(stopped),
                 asked: None,
+                given: Vec::new(),
                 system: None,
             });
         });

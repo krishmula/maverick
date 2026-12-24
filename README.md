@@ -17,9 +17,14 @@ Maverick is built in Rust with [GPUI](https://www.gpui.rs) and connects to the C
 
 Applications that need input or review move here immediately. The queue keeps working.
 
-In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds. It can unload blank sign-in forms and simple one-page forms on sites the extension can read. It leaves active tabs, multi-page applications, file uploads, unsupported controls and uncertain submissions alone. These tabs can still use memory while the queue runs.
+In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds and unloads those nobody used for that long, so they stop using memory. The tab stays in the tab strip. These tabs stay loaded:
 
-When you reopen an unloaded tab, the extension restores its temporary copy of the form. If you close the tab or restart the browser, choose **Reopen application** in **Needs You**. If the browser reopened the tab itself, review it first. **Restore answers** can replace values in that tab. Neither action submits the application.
+- the tab in front of each window
+- an application that may already be sent, such as after a press of Submit
+- a tab you opened on a site other than Ashby, Greenhouse and Workday, because Maverick cannot save your edits there
+- a tab whose page moved on after Maverick stopped, such as after you signed in
+
+When you open an unloaded tab, Maverick fills the form again from its first page and leaves it for your review. **Let Maverick finish** fills an unloaded form again too, and submits it only if you never opened its tab. If you close the tab or restart the browser, choose **Reopen application** in **Needs You**. If the browser reopened the tab itself, review it first. **Restore answers** can replace values in that tab. Neither action submits the application.
 
 Maverick keeps application-specific model answers and supported edits in its local SQLite database. It reuses the original resume and transcript paths, reads your current standard answers and applies your edits last, including fields you cleared. It matches field identifiers and wording before restoring values. Recording a submission or choosing **Skip** removes the application’s saved answers.
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 use maverick_core::answers::{Answers, Given};
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
-use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab};
+use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab, Unloaded};
 use maverick_core::credentials::{Password, SignIn};
 use maverick_core::extension::{NATIVE_HOST, native_host_manifest};
 use maverick_core::generic::{self, ScreenAction, ScreenDecider, Snapshot};
@@ -458,6 +458,7 @@ async fn several_background_tabs_are_driven_at_the_same_time() {
                     title: String::new(),
                     url: String::new(),
                     active: false,
+                    unloaded: None,
                 },
             };
             let page = Page::attach(bridge, &tab).await.unwrap();
@@ -1661,6 +1662,54 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
     assert_eq!(has(system.submitted()).await, false, "the form was not submitted");
 }
 
+/// Takes over a minute, the shortest time the extension takes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_waiting_form_is_unloaded_and_loads_again_when_maverick_drives_it() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let connection = connected(&bridge).await;
+    let url = serve(FORM).await;
+    let mut tab = background_tab(&bridge, connection).await;
+    tab.tab.url = url.clone();
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&url).await.unwrap();
+    page.detach().await.unwrap();
+    let wait = Command::WaitForInput {
+        tab_id: tab.tab.id,
+        minutes: 1,
+        refill: true,
+    };
+    bridge.request(connection, &wait).await.unwrap();
+    let as_listed = |unloaded| {
+        let id = tab.tab.id;
+        move |state: &BrowserState| {
+            matches!(state, BrowserState::Connected { tabs }
+                if tabs.iter().any(|held| held.tab.id == id && held.tab.unloaded == unloaded))
+        }
+    };
+    timeout(
+        Duration::from_secs(120),
+        states.wait_for(as_listed(Some(Unloaded::Untouched))),
+    )
+    .await
+    .expect("the form is unloaded")
+    .unwrap();
+
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(&url).await.unwrap();
+    assert_eq!(page.evaluate("document.title").await.unwrap(), json!("Form"));
+    timeout(Duration::from_secs(5), states.wait_for(as_listed(None)))
+        .await
+        .expect("the tab is back")
+        .unwrap();
+    page.detach().await.unwrap();
+}
+
 /// Opens an empty tab behind the one on screen, as the app does for an approved posting.
 async fn background_tab(bridge: &Bridge, connection: bridge::ConnectionId) -> Tab {
     let blank = Command::OpenTab {
@@ -1686,6 +1735,7 @@ async fn background_tab(bridge: &Bridge, connection: bridge::ConnectionId) -> Ta
             title: String::new(),
             url: String::new(),
             active: false,
+            unloaded: None,
         },
     }
 }

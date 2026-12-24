@@ -306,7 +306,9 @@ pub(crate) async fn fill_steps(
                     ));
                 }
                 Screen::Applied => {
-                    break 'screens stopped("iCIMS says that your application to this job is already in");
+                    break 'screens Ok(End::MaybeSent(
+                        "iCIMS says that your application to this job is already in.".into(),
+                    ));
                 }
                 Screen::Other { says } => {
                     return Err(FillError::UnexpectedForm(format!(

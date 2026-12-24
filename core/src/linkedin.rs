@@ -1012,6 +1012,7 @@ fn opened_tab(connection: crate::bridge::ConnectionId, opened: &Value, active: b
             title: String::new(),
             url: String::new(),
             active,
+            unloaded: None,
         },
     })
 }
