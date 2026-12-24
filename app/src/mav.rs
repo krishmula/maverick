@@ -114,6 +114,9 @@ fn outcome_of(card: &Card) -> String {
 /// How many chats the list shows.
 const CHATS_SHOWN: usize = 50;
 
+pub struct Sent;
+impl gpui_kit::EventEmitter<Sent> for Mav {}
+
 pub struct Mav {
     loaded: Loaded,
     /// When each card reached the state it is in, so its day strip plays once.
@@ -486,6 +489,17 @@ impl Mav {
         cx.notify();
     }
 
+    pub fn loaded(&self) -> &Loaded {
+        &self.loaded
+    }
+
+    pub fn show_today(&mut self, cx: &mut Context<Self>) {
+        self.view.collapsed = false;
+        self.view.week = false;
+        self.view.by_date = true;
+        self.show_day(0, cx);
+    }
+
     /// The tasks that need the user now: overdue and due today.
     pub fn pressing(&self) -> Option<usize> {
         match &self.loaded {
@@ -519,6 +533,7 @@ impl Mav {
             .collect();
         self.push(Item::Said(Speaker::User, message.clone()));
         self.thinking = true;
+        cx.emit(Sent);
         cx.notify();
         let asked = self.background.spawn(async move {
             // A fresh read, so Mav plans around what is true now.
@@ -809,22 +824,36 @@ impl Mav {
                 self.thinking
                     .then(|| ui::caps("mav is thinking").text_color(palette.signal(Signal::Model))),
             );
-        v_flex().flex_1().min_w_0().h_full().child(thread).child(
-            h_flex()
-                .flex_none()
-                .gap(px(12.))
-                .px(px(16.))
-                .py(px(12.))
-                .bg(palette.surface)
-                .border_t_1()
-                .border_color(palette.line)
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.input).id("mav-input").aria_label("Message to Mav")),
-                )
-                .child(ui::caps("enter sends").text_color(palette.muted)),
-        )
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(thread)
+            .child(self.composer(palette))
+    }
+
+    pub fn composer(&self, palette: &Palette) -> Div {
+        h_flex()
+            .flex_none()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(12.))
+            .bg(palette.surface)
+            .border_t_1()
+            .border_color(palette.line)
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.input).id("mav-input").aria_label("Message to Mav")),
+            )
+            .child(
+                ui::caps(if self.thinking {
+                    "Mav is thinking"
+                } else {
+                    "enter sends"
+                })
+                .text_color(palette.muted),
+            )
     }
 
     fn item(&self, index: usize, item: &Item, palette: &Palette, cx: &mut Context<Self>) -> Div {
