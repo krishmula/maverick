@@ -49,6 +49,9 @@ pub enum Section {
     Answers,
 }
 
+/// The version of the running app, as Settings shows it.
+const VERSION: &str = concat!("Maverick ", env!("CARGO_PKG_VERSION"));
+
 /// Which panel of Settings shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Panel {
@@ -1479,6 +1482,12 @@ impl Connections {
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSetup))),
             )
+            .child(
+                div()
+                    .px(px(9.))
+                    .pt(px(6.))
+                    .child(heading("app-version", VERSION.to_owned(), palette.muted)),
+            )
     }
 
     /// The steps to make an OAuth client in the Google Cloud console, each with a link to its page.
@@ -2349,6 +2358,10 @@ mod tests {
             );
             assert_eq!(window.find("ticktick-status").label(), Some("connected · 1 lists"));
             assert!(window.try_find("add-account").is_some());
+            assert_eq!(
+                window.find("app-version").label(),
+                Some(concat!("Maverick ", env!("CARGO_PKG_VERSION")))
+            );
         })
         .unwrap();
     }
