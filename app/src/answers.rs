@@ -72,65 +72,6 @@ impl Part {
     }
 }
 
-/// Something Maverick may agree to for the user on every form.
-struct Permission {
-    id: &'static str,
-    title: &'static str,
-    says: &'static str,
-    of: fn(&mut Standing) -> &mut bool,
-}
-
-const PERMISSIONS: [Permission; 8] = [
-    Permission {
-        id: "answers-terms",
-        title: "Terms and conditions",
-        says: "Routine terms for the application, or for an account on the employer's site.",
-        of: |standing| &mut standing.agrees_to_terms,
-    },
-    Permission {
-        id: "answers-privacy",
-        title: "Privacy notices",
-        says: "The employer may process your personal data for the application.",
-        of: |standing| &mut standing.privacy,
-    },
-    Permission {
-        id: "answers-interview_recording",
-        title: "Interview recording",
-        says: "The employer may record your interviews.",
-        of: |standing| &mut standing.interview_recording,
-    },
-    Permission {
-        id: "answers-confidentiality",
-        title: "Confidentiality agreements",
-        says: "You keep what you learn from the employer private.",
-        of: |standing| &mut standing.confidentiality,
-    },
-    Permission {
-        id: "answers-arbitration",
-        title: "Arbitration agreements",
-        says: "You settle disputes with the employer through an arbitrator instead of a court.",
-        of: |standing| &mut standing.arbitration,
-    },
-    Permission {
-        id: "answers-future-contact",
-        title: "Contact about other jobs",
-        says: "The employer may write to you about its other openings.",
-        of: |standing| &mut standing.future_contact,
-    },
-    Permission {
-        id: "answers-share-transcript",
-        title: "School transcript",
-        says: "Maverick uploads your transcript and agrees to share it when an employer asks.",
-        of: |standing| &mut standing.share_transcript,
-    },
-    Permission {
-        id: "answers-oracle-signature",
-        title: "Signature on Oracle applications",
-        says: "Maverick signs with your full legal name on sites that run on Oracle.",
-        of: |standing| &mut standing.oracle_signature,
-    },
-];
-
 struct WorkRow {
     id: usize,
     title: Entity<InputState>,
@@ -697,10 +638,7 @@ impl AnswersEditor {
                 !self.work_rows.is_empty() || !self.school_rows.is_empty() || !empty(&self.background)
             }
             Part::Search => !empty(&self.target) || self.draft_standing.pay.is_some(),
-            Part::Permissions => {
-                let mut standing = self.draft_standing;
-                PERMISSIONS.iter().any(|permission| *(permission.of)(&mut standing))
-            }
+            Part::Permissions => self.draft_standing.share_transcript,
             Part::Questions => {
                 if self.unfinished_rules(cx) > 0 {
                     return Mark::Needed;
@@ -1132,25 +1070,10 @@ impl AnswersEditor {
     }
 
     fn permissions(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut standing = self.draft_standing;
-        let rows = PERMISSIONS.iter().map(|permission| {
-            let on = *(permission.of)(&mut standing);
-            editing::switch_row(
-                permission.id,
-                permission.title,
-                permission.says,
-                on,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    let allowed = (permission.of)(&mut this.draft_standing);
-                    *allowed = !*allowed;
-                    cx.notify();
-                }),
-            )
-        });
         editing::group(
-            "What Maverick may agree to for you",
-            "On: Maverick agrees on every application. Off: it leaves the question to you.",
+            "What Maverick agrees to for you",
+            "On every application, Maverick accepts the terms and consents, makes the statements and signs with your \
+             full legal name.",
             palette,
         )
         .child(
@@ -1158,12 +1081,17 @@ impl AnswersEditor {
                 .w_full()
                 .border_t_1()
                 .border_color(palette.line)
-                .children(rows.collect::<Vec<_>>()),
-        )
-        .child(
-            ui::serif("Other signatures and certifications are always yours to answer.")
-                .text_size(px(13.))
-                .text_color(palette.muted),
+                .child(editing::switch_row(
+                    "answers-share-transcript",
+                    "School transcript",
+                    "Maverick uploads your transcript and agrees to share it when an employer asks.",
+                    self.draft_standing.share_transcript,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.draft_standing.share_transcript = !this.draft_standing.share_transcript;
+                        cx.notify();
+                    }),
+                )),
         )
     }
 
@@ -1295,8 +1223,8 @@ impl AnswersEditor {
             .collect();
         let exact = editing::group(
             "Exact answers",
-            "For a question that should always get the same answer. These win over your facts. To answer an agreement \
-             or a signature, type the whole question.",
+            "For a question that should always get the same answer. These win over your facts. To change what \
+             Maverick agrees to or signs, type the whole question.",
             palette,
         )
         .child(editing::entries(rows, "No exact answers yet.", palette))
@@ -1455,18 +1383,7 @@ mod tests {
                     &["answers-add-work", "answers-add-school", "answers-background"],
                 ),
                 ("search", &["answers-target", "answers-pay-me", "answers-pay-midpoint"]),
-                (
-                    "permissions",
-                    &[
-                        "answers-terms",
-                        "answers-privacy",
-                        "answers-interview_recording",
-                        "answers-confidentiality",
-                        "answers-arbitration",
-                        "answers-future-contact",
-                        "answers-oracle-signature",
-                    ],
-                ),
+                ("permissions", &["answers-share-transcript"]),
                 (
                     "questions",
                     &["answers-facts", "answers-disclosures", "answers-add-rule"],
@@ -1540,12 +1457,7 @@ mod tests {
 
             // Permissions
             show("permissions", window, cx);
-            window.click("answers-terms", cx);
-            window.click("answers-privacy", cx);
-            window.click("answers-arbitration", cx);
-            window.click("answers-future-contact", cx);
             window.click("answers-share-transcript", cx);
-            window.click("answers-oracle-signature", cx);
 
             // Job search
             show("search", window, cx);
@@ -1669,15 +1581,9 @@ mod tests {
             disclosures: vec!["Prefer not to disclose.".into()],
             target: vec!["Senior Engineer, Backend".into(), "ML Infra".into()],
             standing: Standing {
-                agrees_to_terms: true,
-                privacy: true,
-                arbitration: true,
-                future_contact: true,
                 share_transcript: true,
-                oracle_signature: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: Some(185_000),
-                ..Default::default()
             },
             handed_back: false,
             given: Vec::new(),

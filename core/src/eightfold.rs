@@ -142,7 +142,6 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     }
 
     let eightfold = Eightfold {
-        privacy: answers.standing.privacy,
         controls: Mutex::new(HashMap::new()),
         notes: Mutex::new(Vec::new()),
     };
@@ -547,7 +546,6 @@ fn is_yes_or_no(options: &[String]) -> bool {
 }
 
 struct Eightfold {
-    privacy: bool,
     /// The control of each question the fill has read, by its id in the page.
     controls: Mutex<HashMap<String, String>>,
     /// What the user should know about the fill, such as an agreement Maverick accepted.
@@ -604,11 +602,10 @@ impl Enter for Eightfold {
 
 /// How often Maverick clicks an agreement that stays on screen.
 const AGREEMENT_TRIES: usize = 4;
-const AGREED: &str = "Maverick accepted the site's privacy agreement for the resume, as your standing answers allow.";
+const AGREED: &str = "Maverick accepted the site's privacy agreement for the resume.";
 
 impl Eightfold {
-    /// Accepts the privacy agreement when it is on screen and the user's standing answers allow
-    /// it. On live forms it came up after the uploaded file already showed, and then every
+    /// Accepts the privacy agreement when it is on screen. On live forms it came up after the uploaded file already showed, and then every
     /// click on the form met it.
     async fn accept_agreement(&self, page: &Page) -> Result<(), PageError> {
         let button = Locator::script(
@@ -623,7 +620,7 @@ impl Eightfold {
         );
         for _ in 0..AGREEMENT_TRIES {
             let asks = page.evaluate(&format!("!!({})", button.as_script())).await? == true;
-            if !asks || !self.privacy {
+            if !asks {
                 break;
             }
             match page.click(&button).await {
@@ -642,7 +639,7 @@ impl Eightfold {
     }
 
     /// Uploads the resume. Eightfold then asks to accept its privacy agreement before it reads
-    /// the resume, which Maverick does only when the user's standing answers allow it.
+    /// the resume.
     async fn upload_resume(&self, page: &Page, path: &str, file: &std::path::Path) -> Result<String, Problem> {
         let name = file_name(file);
         page.upload(&file_input(path), &[file]).await?;
@@ -669,13 +666,6 @@ impl Eightfold {
                 return Ok(name);
             }
             if asks {
-                if !self.privacy {
-                    page.click(&Locator::css("#cancelUploadResume")).await?;
-                    return Err(Problem::Mismatch(
-                        "the site asks you to accept its privacy agreement before it takes a resume, and your \
-                         standing answers leave agreements to you",
-                    ));
-                }
                 // A click while the agreement fades in can do nothing, so the click repeats while
                 // the agreement shows.
                 match page.click(&agreement).await {

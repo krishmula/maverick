@@ -18,7 +18,7 @@ use crate::jobs::Application;
 use crate::lever;
 use crate::model;
 use crate::page::{Locator, Page, PageError};
-use crate::plan::{Refused, Saved};
+use crate::plan::{Asks, Refused, Saved};
 use crate::workday;
 
 /// How long a page gets to show an answer after it was entered.
@@ -844,13 +844,7 @@ impl Report {
             .outcomes
             .iter()
             .filter(|o| o.required && matches!(o.result, FieldResult::Left(Unanswered::NeedsUser)))
-            .map(|o| {
-                if o.title.to_lowercase().contains("personally completed this application") {
-                    "whether you personally completed this application".to_owned()
-                } else {
-                    format!("“{}”", limited(&o.title))
-                }
-            })
+            .map(|o| format!("“{}”", limited(&o.title)))
             .collect::<Vec<_>>();
         if !decisions.is_empty() {
             return Some(format!("Your decision is needed on {}.", decisions.join(", ")));
@@ -965,7 +959,7 @@ where
                 planned[i] = Err(Unanswered::Held);
             } else if planned[i].is_err()
                 && !matches!(planned[i], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
-                && field.question.decision(answers.standing).is_none()
+                && field.question.decision().is_none()
                 && let Some((answer, source)) = draft.previous(field)
             {
                 planned[i] = Ok(answer);
@@ -1011,34 +1005,28 @@ where
             results[i] = FieldResult::Left(Unanswered::Held);
             continue;
         }
-        // Never overwrite a decision already present on the form. Only a
-        // deliberate handback establishes that the user reviewed it.
-        if fields[i].held && fields[i].question.decision(answers.standing).is_some() {
-            // A draft the site kept can hold the very decision the user saved.
+        // The user reviewed what a form they hand back holds, so it stays. So does the answer
+        // Maverick would give. A platform can describe a question without what the tab holds.
+        if (fields[i].held || answers.handed_back) && fields[i].question.decision().is_some() {
             let expected = match &planned[i] {
                 Ok(Answer::YesNo(true)) => Some("yes"),
                 Ok(Answer::Choices(saved)) if saved.len() == 1 => Some(saved[0].as_str()),
                 Ok(Answer::Text(saved) | Answer::Choice(saved)) => Some(saved.as_str()),
                 _ => None,
             };
-            let saved = if let Some(expected) = expected {
-                generic::scan_page(page)
-                    .await?
-                    .control(&fields[i])
-                    .is_some_and(|control| {
-                        control.held
-                            && control.validation.is_empty()
-                            && control.value.trim().eq_ignore_ascii_case(expected.trim())
-                    })
-            } else {
-                false
-            };
-            results[i] = FieldResult::Left(if answers.handed_back || saved {
-                Unanswered::Held
-            } else {
-                Unanswered::NeedsUser
-            });
-            continue;
+            let stays = generic::scan_page(page)
+                .await?
+                .control(&fields[i])
+                .is_some_and(|control| {
+                    control.held
+                        && control.validation.is_empty()
+                        && (answers.handed_back
+                            || expected.is_some_and(|ours| control.value.trim().eq_ignore_ascii_case(ours.trim())))
+                });
+            if stays || fields[i].held && answers.handed_back {
+                results[i] = FieldResult::Left(Unanswered::Held);
+                continue;
+            }
         }
         results[i] = match &planned[i] {
             Ok(answer) => entered(system, page, &fields[i], answer, sources[i].clone()).await?,
@@ -1127,7 +1115,10 @@ where
             || (facts.is_empty()
                 && answers.background.is_empty()
                 && answers.standing == Default::default()
-                && pending.iter().all(|(i, _)| planned[*i].is_err()))
+                // A statement rests on nothing the user saved.
+                && pending
+                    .iter()
+                    .all(|(i, _)| planned[*i].is_err() && fields[*i].question.decision().is_none()))
         {
             break;
         }
@@ -1187,7 +1178,9 @@ where
                     field.question.title
                 )));
             }
-            let Some(stated) = reply.answer.clone() else {
+            // The user makes every statement, also one the model would not word.
+            let signed = || answers.signed(&question).filter(|_| reply.asks == Asks::Statement);
+            let Some(stated) = reply.answer.clone().or_else(signed) else {
                 previous[i] = format!("no answer. {}", reply.basis);
                 // Asking again cannot settle what nothing saved settles.
                 if (recovery || reply.missing.is_some()) && !matches!(results[i], FieldResult::Failed(_)) {
@@ -1295,7 +1288,6 @@ fn model_question(
             result,
             FieldResult::Left(Unanswered::NeedsUser | Unanswered::Unresolved(_))
         )
-        || field.question.decision(Default::default()).is_some()
     {
         return None;
     }
@@ -1328,9 +1320,6 @@ fn model_question(
                 .title
                 .push_str(&format!(" [validation: {}]", control.validation));
         }
-    }
-    if question.decision(Default::default()).is_some() {
-        return None;
     }
     if let Some(role) = question.role {
         let label = match role {
@@ -1395,7 +1384,7 @@ fn shown_so_far(fields: &[Field], results: &[FieldResult], snapshot: &generic::S
     fields
         .iter()
         .zip(results)
-        .filter(|(field, _)| field.question.decision(Default::default()).is_none())
+        .filter(|(field, _)| field.question.decision().is_none())
         .filter_map(|(field, result)| {
             let value = match result {
                 FieldResult::Filled { shown, .. } => shown.clone(),
@@ -1463,7 +1452,7 @@ fn can_try(field: &Field, result: &FieldResult) -> bool {
     let title = q.title.to_lowercase();
     if matches!(q.kind, Kind::File)
         || matches!(&q.kind, Kind::Unsupported(name) if name.to_lowercase().contains("signature"))
-        || ["signature", "password", "verification code", "one-time code"]
+        || ["password", "verification code", "one-time code"]
             .iter()
             .any(|word| title.contains(word))
     {
@@ -1576,8 +1565,7 @@ fn open_for_a_model(fields: &[Field], planned: &[Result<Answer, Unanswered>], es
             let supported = !matches!(kind, Kind::File | Kind::Unsupported(_));
             // An answer the form holds came from the user, so no model replaces it.
             let for_a_model = fields[index].question.role.is_none_or(Role::takes_a_model_answer);
-            let open = fields[index].question.decision(Default::default()).is_none()
-                && planned[index].is_err()
+            let open = planned[index].is_err()
                 && !matches!(planned[index], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
                 && !fields[index].held
                 && for_a_model;

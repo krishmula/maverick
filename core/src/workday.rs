@@ -448,7 +448,7 @@ async fn fill_from(
     if screen != Screen::Wall {
         return fill_pages(page, answers, &job, captures).await;
     }
-    let entry = pass_wall(page, sign_ins, answers.standing.agrees_to_terms).await?;
+    let entry = pass_wall(page, sign_ins).await?;
     // The user must learn what was done under their name, also when the fill then fails.
     let after_entry = |error: FillError| FillError::SignIn(format!("{} Then the fill failed: {error}", entry.note()));
     shown(page, &[Screen::Wall, Screen::Choice])
@@ -647,7 +647,7 @@ async fn look(page: &Page) -> Result<(Screen, Wall), PageError> {
 ///
 /// Typing into the wall is verified on live sites. Everything after a press is NOT: see the top
 /// of this module.
-async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> Result<Entry, FillError> {
+async fn pass_wall(page: &Page, sign_ins: &impl SignIns) -> Result<Entry, FillError> {
     let sign_in = sign_ins
         .sign_in(SIGN_IN_SERVICE)
         .await
@@ -664,7 +664,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> 
     let password = sign_in.password.reveal();
     // No step below puts the password in an error. Should Workday or Chrome ever repeat it in
     // their own text, that text is dropped here.
-    enter_account(page, &sign_in, accept_terms).await.map_err(|error| {
+    enter_account(page, &sign_in).await.map_err(|error| {
         if !password.is_empty() && error.to_string().contains(password) {
             FillError::SignIn(
                 "Maverick stopped at Workday's sign-in. What Workday showed held the password, \
@@ -677,7 +677,7 @@ async fn pass_wall(page: &Page, sign_ins: &impl SignIns, accept_terms: bool) -> 
     })
 }
 
-async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Result<Entry, FillError> {
+async fn enter_account(page: &Page, sign_in: &SignIn) -> Result<Entry, FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
     let yourself = "Sign in to Workday in that tab yourself, then click Let Maverick finish.";
 
@@ -702,7 +702,7 @@ async fn enter_account(page: &Page, sign_in: &SignIn, accept_terms: bool) -> Res
         Pressed::Said(wall) => wall.said(),
     };
 
-    let (typed, consented) = create_form(page, email, password, accept_terms).await?;
+    let (typed, consented) = create_form(page, email, password).await?;
     let created_at = Timestamp::now();
     match press(
         page,
@@ -939,18 +939,13 @@ async fn sign_in_form<'a>(page: &Page, email: &'a str, password: &'a str) -> Res
 
 /// Brings up the create-account form, types the sign-in into it and ticks its consent box.
 /// Returns whether there was a box. Verified on live walls.
-async fn create_form<'a>(
-    page: &Page,
-    email: &'a str,
-    password: &'a str,
-    accept_terms: bool,
-) -> Result<(Typed<'a>, bool), FillError> {
+async fn create_form<'a>(page: &Page, email: &'a str, password: &'a str) -> Result<(Typed<'a>, bool), FillError> {
     bring_up(page, WallForm::Create).await?;
     type_in(page, "email", "the email address", email).await?;
     type_in(page, "password", "the password", password).await?;
     type_in(page, "verifyPassword", "the password a second time", password).await?;
     let typed = vec![("email", email), ("password", password), ("verifyPassword", password)];
-    Ok((typed, consent(page, accept_terms).await?))
+    Ok((typed, consent(page).await?))
 }
 
 /// Types into a field of the wall and checks that the field took the text. The check happens in
@@ -984,17 +979,12 @@ fn holds(field: &Locator, text: &str) -> String {
 /// Ticks the consent box of the create-account form, when the employer put one there, and says
 /// whether it did. 10 of 19 live forms had one, and Workday's script creates no account without
 /// it. Verified on live walls.
-async fn consent(page: &Page, accept_terms: bool) -> Result<bool, FillError> {
+async fn consent(page: &Page) -> Result<bool, FillError> {
     let doing = "ticking the consent box of Workday's create-account form";
     let consent_box = in_wall("createAccountCheckbox");
     let present = format!("!!({})", consent_box.as_script());
     if page.evaluate(&present).await.map_err(during(doing))? != true {
         return Ok(false);
-    }
-    if !accept_terms {
-        return Err(FillError::SignIn(
-            "Workday requires your agreement to create an account.".into(),
-        ));
     }
     match tick(page, &consent_box, true).await {
         Ok(()) => Ok(true),
@@ -1023,7 +1013,7 @@ pub struct Rehearsal {
 /// is how the steps before a press are verified without an account.
 pub async fn rehearse_wall(page: &Page, sign_in: &SignIn) -> Result<Rehearsal, FillError> {
     let (email, password) = (sign_in.account.as_str(), sign_in.password.reveal());
-    let (typed, consented) = create_form(page, email, password, true).await?;
+    let (typed, consented) = create_form(page, email, password).await?;
     let create_press = press_lands_on(page, "createAccountSubmitButton", &typed).await?;
     let typed = sign_in_form(page, email, password).await?;
     Ok(Rehearsal {
