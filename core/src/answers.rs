@@ -163,29 +163,12 @@ pub struct LegalName {
 }
 
 /// Answers the user gave once for every form, to questions whose wording differs on each form.
+/// Files from before 1.4 also hold switches for consents, which Maverick now always gives.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Standing {
-    /// Accept routine application and account terms. Other consents have separate choices.
-    #[serde(default)]
-    pub agrees_to_terms: bool,
-    #[serde(default)]
-    pub privacy: bool,
-    #[serde(default)]
-    pub interview_recording: bool,
-    #[serde(default)]
-    pub confidentiality: bool,
-    #[serde(default)]
-    pub arbitration: bool,
-    /// Let a company contact the user about its other jobs.
-    #[serde(default)]
-    pub future_contact: bool,
     /// Share the saved school transcript with an employer that asks for it on an application.
     #[serde(default)]
     pub share_transcript: bool,
-    /// Sign Oracle applications with the full legal name.
-    #[serde(default)]
-    pub oracle_signature: bool,
     /// How a question about expected pay is answered. With none, it is left for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
@@ -329,10 +312,6 @@ pub enum Role {
     Today,
     /// The full name that signs an Oracle application.
     OracleSignature,
-    /// Employer-specific acknowledgements identified by the hosted application board.
-    AnthropicAiPolicy,
-    OpenAiArbitration,
-    OpenAiReadNotice,
     /// A part of the job at this place in the user's list of jobs.
     Work(usize, WorkPart),
     /// A part of the school at this place in the user's list of schools.
@@ -352,9 +331,6 @@ impl Role {
                 | Self::Skills
                 | Self::Today
                 | Self::OracleSignature
-                | Self::AnthropicAiPolicy
-                | Self::OpenAiArbitration
-                | Self::OpenAiReadNotice
                 | Self::Work(..)
                 | Self::School(..)
         )
@@ -463,9 +439,39 @@ impl Kind {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Decision {
-    Personal,
+    /// Takes the user's name, initials or the date as a signature.
+    Sign,
+    /// A consent or a statement the user makes on every application.
+    Agree,
+    /// Sounds like either of those, and can hold a fact or a refusal. Only its whole wording tells.
+    Read,
     Disability,
-    Consent(bool),
+}
+
+/// True for a field that a person fills with a signature.
+fn asks_to_sign(title: &str) -> bool {
+    [
+        "signature",
+        "sign here",
+        "sign below",
+        "sign and date",
+        "sign your name",
+        "type your name",
+        "type your full",
+        "type your legal",
+        "typing your name",
+        "typing your full",
+        "typing your legal",
+        "enter your name and",
+        "enter your full name and",
+        "your initials",
+        "initial here",
+        "please initial",
+        "today's date",
+        "date signed",
+    ]
+    .iter()
+    .any(|phrase| title.contains(phrase))
 }
 
 pub(crate) fn application_terms(title: &str) -> bool {
@@ -611,7 +617,7 @@ impl Question {
             self.kind,
             Kind::Text | Kind::LongText | Kind::YesNo | Kind::Date | Kind::Location | Kind::Choice { .. }
         ) && self.role.is_none_or(Role::takes_a_model_answer)
-            && self.decision(Standing::default()).is_none()
+            && self.decision().is_none()
             && !["signature", "password", "verification code", "one-time code"]
                 .iter()
                 .any(|word| self.title.to_lowercase().contains(word))
@@ -747,7 +753,9 @@ impl Question {
     }
 
     /// Options can make a stronger assertion than the question itself.
-    pub(crate) fn decision(&self, standing: Standing) -> Option<Decision> {
+    ///
+    /// Maverick signs and agrees on every application: the user decided that once, for all of them.
+    pub(crate) fn decision(&self) -> Option<Decision> {
         let title = normalized(own_words(&self.title)).replace(['\u{201c}', '\u{201d}'], "\"");
         let title = [
             "by checking this box, ",
@@ -767,6 +775,10 @@ impl Question {
             text.push(' ');
             text.push_str(&normalized(&options.join(" ")));
         }
+        let written = matches!(self.kind, Kind::Text | Kind::LongText | Kind::Date);
+        if written && !title.ends_with('?') && asks_to_sign(&title.replace('\u{2019}', "'")) {
+            return Some(Decision::Sign);
+        }
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
         let label = title.trim_end_matches(['*', ' ', '.', ':', '?']);
         let plain = match &self.kind {
@@ -781,16 +793,22 @@ impl Question {
             _ => false,
         };
         if application_terms(&title) {
-            return Some(Decision::Consent(plain && standing.agrees_to_terms));
+            return Some(if plain { Decision::Agree } else { Decision::Read });
         }
         if plain {
             if confirms_accuracy(label)
                 || matches!(
                     label,
-                    "i agree" | "i accept" | "i acknowledge" | "i confirm" | "i understand" | "i certify"
+                    "i agree"
+                        | "i accept"
+                        | "i acknowledge"
+                        | "i confirm"
+                        | "i understand"
+                        | "i certify"
+                        | "ai policy for application"
                 )
             {
-                return Some(Decision::Consent(standing.agrees_to_terms));
+                return Some(Decision::Agree);
             }
             if matches!(
                 label,
@@ -800,7 +818,7 @@ impl Question {
                     | "please read the privacy policy"
                     | "please read the privacy notice"
             ) {
-                return Some(Decision::Consent(standing.privacy));
+                return Some(Decision::Agree);
             }
             // Match the object of a confirmation, not just its opening words.
             for prefix in [
@@ -833,11 +851,9 @@ impl Question {
                             | "applicant privacy notice"
                             | "recruiting privacy policy"
                             | "data privacy notice"
-                    ) {
-                        return Some(Decision::Consent(standing.privacy));
-                    }
-                    if application_terms(object) {
-                        return Some(Decision::Consent(standing.agrees_to_terms));
+                    ) || application_terms(object)
+                    {
+                        return Some(Decision::Agree);
                     }
                 }
             }
@@ -848,7 +864,7 @@ impl Question {
                     | "agreement to arbitrate"
                     | "applicant arbitration agreement acknowledgement"
             ) {
-                return Some(Decision::Consent(standing.arbitration));
+                return Some(Decision::Agree);
             }
         }
         if has(&[
@@ -888,10 +904,7 @@ impl Question {
             "my own work",
             "under penalty of perjury",
         ]) {
-            return Some(Decision::Personal);
-        }
-        if matches!(label, "data consent" | "i confirm" | "i understand" | "i certify") {
-            return Some(Decision::Personal);
+            return Some(Decision::Read);
         }
         // Workday labels the disability group "Please check one of the boxes below".
         // Identify the standard form by its options, never by that generic prompt.
@@ -901,36 +914,27 @@ impl Question {
         {
             return Some(Decision::Disability);
         }
-        let categories = [
-            (
-                has(&[
-                    "privacy",
-                    "data processing",
-                    "processing of my personal",
-                    "personal data",
-                    "personal information",
-                    "data policy",
-                    "demographic data",
-                ]),
-                standing.privacy,
-            ),
-            (
-                has(&["recording", "recorded", "record my", "record the"]) && has(&["interview"]),
-                standing.interview_recording,
-            ),
-            (
-                has(&[
-                    "confidentiality",
-                    "confidential information",
-                    "non-disclosure",
-                    "nondisclosure",
-                    "non disclosure",
-                ]) || text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "nda"),
-                standing.confidentiality,
-            ),
-            (has(&["arbitrat"]), standing.arbitration),
+        let consents = [
+            has(&[
+                "privacy",
+                "data processing",
+                "processing of my personal",
+                "personal data",
+                "personal information",
+                "data policy",
+                "demographic data",
+            ]),
+            has(&["recording", "recorded", "record my", "record the"]) && has(&["interview"]),
+            has(&[
+                "confidentiality",
+                "confidential information",
+                "non-disclosure",
+                "nondisclosure",
+                "non disclosure",
+            ]) || text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "nda"),
+            has(&["arbitrat"]),
         ];
-        if categories.iter().any(|(asked, _)| *asked) {
+        if consents.contains(&true) {
             let affirmative = matches!(
                 title.trim_end_matches(['*', ' ', '.']),
                 "agreement to arbitrate"
@@ -972,7 +976,6 @@ impl Question {
                 _ => title.clone(),
             };
             let allowed = affirmative
-                && categories.iter().all(|(asked, on)| !asked || *on)
                 && ![
                     "do not",
                     "never ",
@@ -1002,7 +1005,7 @@ impl Question {
                 ]
                 .iter()
                 .any(|phrase| asked.contains(phrase));
-            return Some(Decision::Consent(allowed));
+            return Some(if allowed { Decision::Agree } else { Decision::Read });
         }
         has(&[
             "i confirm",
@@ -1014,7 +1017,7 @@ impl Question {
             "terms and conditions",
             "i accept",
         ])
-        .then_some(Decision::Personal)
+        .then_some(Decision::Read)
     }
 }
 
@@ -1089,36 +1092,7 @@ impl Answers {
     }
 
     fn standard_answer(&self, question: &Question) -> Result<Answer, Unanswered> {
-        // These rules are keyed by employer and notice. A generic "yes" to terms
-        // cannot assert that someone has reviewed a particular document.
-        let read_notice;
-        let notice = match question.role {
-            Some(Role::OpenAiReadNotice) => {
-                // A change to the statement requires a new acknowledgement.
-                read_notice = format!("[OpenAI] {}", question.title.trim());
-                Some(read_notice.as_str())
-            }
-            Some(Role::AnthropicAiPolicy) => Some("[Anthropic] AI Policy for Application"),
-            Some(Role::OpenAiArbitration) if self.standing.arbitration => {
-                Some("[OpenAI] Applicant Arbitration Agreement Acknowledgement")
-            }
-            Some(Role::OpenAiArbitration) => return Err(Unanswered::NeedsUser),
-            _ => None,
-        };
-        if let Some(notice) = notice {
-            let mut rules = self.rules.iter().filter(|rule| {
-                rule.not.is_empty() && rule.any.iter().any(|phrase| phrase.eq_ignore_ascii_case(notice))
-            });
-            let rule = rules.next().ok_or(Unanswered::NeedsUser)?;
-            if rules.next().is_some() {
-                return Err(Unanswered::NeedsUser);
-            }
-            return question
-                .kind
-                .answer_from(&rule.answer)
-                .map_err(|_| Unanswered::NeedsUser);
-        }
-        let decision = question.decision(self.standing);
+        let decision = question.decision();
         let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
         if decision.is_some() || unshared && question.kind != Kind::File || question.needs_the_whole_question() {
             // A rule that holds the whole question is the user's own decision on it.
@@ -1136,37 +1110,21 @@ impl Answers {
                 };
                 return question.kind.answer_from(decided.ok_or(open)?);
             };
-            let signed = self.name_asked("Full legal name", None);
-            let value = decided.or_else(|| match decision {
-                Decision::Personal
-                    if self.standing.oracle_signature && question.role == Some(Role::OracleSignature) =>
-                {
-                    signed.as_deref().filter(|name| !name.trim().is_empty())
-                }
-                Decision::Disability => self.disability_choice(),
-                Decision::Consent(true) => match &question.kind {
-                    Kind::YesNo => Some("yes"),
-                    Kind::Choice { options } | Kind::Choices { options } => options
-                        .iter()
-                        .find(|label| {
-                            let label = normalized(label);
-                            accepts(&label)
-                                || arbitration_option(&title, &label)
-                                || matches!(
-                                    label.strip_prefix("yes, ").unwrap_or(&label).trim_end_matches('.'),
-                                    "i agree to the terms of the arbitration agreement"
-                                        | "i acknowledge receipt of the applicant privacy notice"
-                                        | "i acknowledge receipt of the candidate privacy notice"
-                                )
-                        })
-                        .map(String::as_str),
-                    _ => None,
-                },
-                _ => None,
-            });
-            return value
-                .and_then(|v| question.kind.answer_from(v).ok())
-                .ok_or(Unanswered::NeedsUser);
+            let ours = match decision {
+                Decision::Disability => self.disability_choice().map(str::to_owned),
+                Decision::Sign | Decision::Agree => self.signed(question),
+                Decision::Read => None,
+            };
+            let open = match (&question.kind, decision) {
+                (Kind::Unsupported(kind), _) => Unanswered::Unsupported(kind.clone()),
+                (_, Decision::Disability) => Unanswered::NeedsUser,
+                // A model reads the wording.
+                _ => Unanswered::NoRule,
+            };
+            return decided
+                .or(ours.as_deref())
+                .and_then(|value| question.kind.answer_from(value).ok())
+                .ok_or(open);
         }
 
         match (&question.kind, question.role) {
@@ -1256,6 +1214,59 @@ impl Answers {
             },
         };
         question.kind.answer_from(stated)
+    }
+
+    /// What agrees to `question`, or signs it: yes, the option that accepts, the day, or the name
+    /// on the user's papers.
+    pub(crate) fn signed(&self, question: &Question) -> Option<String> {
+        let title = normalized(own_words(&question.title)).replace('\u{2019}', "'");
+        match &question.kind {
+            Kind::YesNo => Some("yes".to_owned()),
+            Kind::Choice { options } | Kind::Choices { options } => options
+                .iter()
+                .find(|label| {
+                    let label = normalized(label);
+                    accepts(&label)
+                        || arbitration_option(&title, &label)
+                        || matches!(
+                            label.strip_prefix("yes, ").unwrap_or(&label).trim_end_matches('.'),
+                            "i agree to the terms of the arbitration agreement"
+                                | "i acknowledge receipt of the applicant privacy notice"
+                                | "i acknowledge receipt of the candidate privacy notice"
+                        )
+                })
+                // A single box beside a statement makes it, in whatever words.
+                .or(options.first().filter(|_| options.len() == 1))
+                .cloned(),
+            Kind::Date => Some(today()),
+            Kind::Text | Kind::LongText => {
+                let name = self.name_asked("Full legal name", None)?;
+                let name = Some(name.trim()).filter(|name| !name.is_empty())?;
+                // The statement above a signature can name dates of its own.
+                let asked: String = title.split(['.', ';']).filter(|part| asks_to_sign(part)).collect();
+                let asked = ["date of signature", "signature date", "date signed", "today's date"]
+                    .iter()
+                    .fold(asked, |asked, phrase| asked.replace(phrase, "date"));
+                let has = |words: &[&str]| {
+                    asked
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| words.contains(&word))
+                };
+                let dated = has(&["date"]);
+                if dated && !has(&["name", "sign", "signature", "initial", "initials"]) {
+                    return Some(today());
+                }
+                let mut signature = match has(&["initial", "initials"]) {
+                    true => name.split_whitespace().filter_map(|word| word.chars().next()).collect(),
+                    false => name.to_owned(),
+                };
+                if dated && let Ok(Answer::Text(day)) = Kind::Text.answer_from(&today()) {
+                    signature = format!("{signature}, {day}");
+                }
+                Some(signature)
+            }
+            _ => None,
+        }
     }
 
     /// The standard answer to the question that `question` follows, when it is one of the
@@ -1411,13 +1422,6 @@ impl Answers {
         let holds = |phrases: &[String]| phrases.iter().any(|phrase| title.contains(&normalized(phrase)));
         self.rules
             .iter()
-            // Board-specific rules must never match by substring on another site.
-            .filter(|rule| {
-                !rule.any.iter().any(|phrase| {
-                    let key = normalized(phrase);
-                    key.starts_with("[anthropic] ") || key.starts_with("[openai] ")
-                })
-            })
             .filter(|rule| holds(&rule.any) && !holds(&rule.not))
             .map(|rule| rule.answer.as_str())
             .collect()
@@ -2086,18 +2090,14 @@ mod tests {
     }
 
     #[test]
-    fn routine_confirmations_use_the_saved_choice_and_the_actual_option() {
-        let mut a = Answers::default();
+    fn routine_confirmations_take_the_actual_option() {
+        let a = Answers::default();
         let q = |title: &str, kind| Question {
             title: title.into(),
             kind,
             role: None,
         };
         let privacy = q("I have read and acknowledge the candidate privacy policy.", Kind::YesNo);
-        a.standing.agrees_to_terms = true;
-        assert_eq!(a.answer(&privacy), Err(Unanswered::NeedsUser));
-        a.standing.privacy = true;
-        a.standing.arbitration = true;
         assert_eq!(a.answer(&privacy), Ok(Answer::YesNo(true)));
         for title in [
             "I acknowledge",
@@ -2135,7 +2135,7 @@ mod tests {
             "I confirm that my answers are accurate and I completed this personally",
             "I have read and agree to the privacy policy and a background check",
         ] {
-            assert_eq!(a.answer(&q(title, Kind::YesNo)), Err(Unanswered::NeedsUser), "{title}");
+            assert_eq!(a.answer(&q(title, Kind::YesNo)), Err(Unanswered::NoRule), "{title}");
         }
     }
 
@@ -2161,9 +2161,9 @@ mod tests {
             },
         );
         assert_eq!(a.answer(&q), Err(Unanswered::NoRule));
-        // A certification beside it is still the user's.
+        // A model reads a certification beside it too.
         let q = asked(&format!("{prompt} I certify that I am a U.S. person."), Kind::YesNo);
-        assert_eq!(a.answer(&q), Err(Unanswered::NeedsUser));
+        assert_eq!(a.answer(&q), Err(Unanswered::NoRule));
     }
 
     #[test]
@@ -2276,38 +2276,36 @@ mod tests {
     }
 
     #[test]
-    fn routine_terms_use_the_saved_choice_and_survive_saving() {
-        let mut a = answers();
-        let q = |title: &str| Question {
-            title: title.into(),
-            kind: Kind::YesNo,
-            role: None,
+    fn terms_are_accepted_and_older_files_with_consent_switches_still_load() {
+        let a = Answers {
+            standing: serde_json::from_str(
+                r#"{"agrees_to_terms":false,"oracle_signature":true,"share_transcript":true}"#,
+            )
+            .unwrap(),
+            ..answers()
         };
-        let workday = q("Yes, I have read and consent to the terms and conditions*");
-        assert_eq!(a.answer(&workday), Err(Unanswered::NeedsUser));
-        a.standing = serde_json::from_str(r#"{"agrees_to_terms":true}"#).unwrap();
-        let saved: Answers = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
-        for question in [
-            workday,
-            q("I accept the Terms of Use"),
-            q("I agree to the Terms & Conditions."),
-            q("I agree with the terms and conditions"),
+        assert!(a.standing.share_transcript);
+        for title in [
+            "Yes, I have read and consent to the terms and conditions*",
+            "I accept the Terms of Use",
+            "I agree to the Terms & Conditions.",
+            "I agree with the terms and conditions",
         ] {
-            assert_eq!(saved.answer(&question), Ok(Answer::YesNo(true)));
+            assert_eq!(a.answer(&asked(title, Kind::YesNo)), Ok(Answer::YesNo(true)), "{title}");
         }
-        for label in [
+        // More than the terms, or a refusal of them: a model reads it.
+        for title in [
             "I agree to the terms and conditions and arbitration",
             "I certify that I agree to the terms and conditions",
             "I do not agree to the terms and conditions",
         ] {
-            assert_eq!(saved.answer(&q(label)), Err(Unanswered::NeedsUser));
+            assert_eq!(a.answer(&asked(title, Kind::YesNo)), Err(Unanswered::NoRule), "{title}");
         }
     }
 
     #[test]
     fn an_agreement_named_in_its_choices_is_accepted_and_years_of_experience_are_no_cutoff() {
-        let mut a = answers();
-        a.standing.arbitration = true;
+        let a = answers();
         let yes = "Yes, I agree to the terms of the Arbitration Agreement.";
         let ask = |refusal: &str| Question {
             title: "Do you agree to the terms of the Arbitration Agreement?".into(),
@@ -2319,56 +2317,73 @@ mod tests {
         let plain = ask("No, I do not agree to the terms of the Arbitration Agreement.");
         assert_eq!(a.answer(&plain), Ok(Answer::Choice(yes.into())));
         let loaded = ask("No, I do not agree and want to opt out of other terms.");
-        assert_eq!(a.answer(&loaded), Err(Unanswered::NeedsUser));
-        a.standing.arbitration = false;
-        assert_eq!(a.answer(&plain), Err(Unanswered::NeedsUser));
+        assert_eq!(a.answer(&loaded), Err(Unanswered::NoRule));
 
         let years = Question {
             title: "How many years of experience do you have (after receiving your undergraduate degree)?".into(),
             kind: Kind::Text,
             role: None,
         };
-        assert!(years.decision(Standing::default()).is_none());
+        assert!(years.decision().is_none());
     }
 
     #[test]
-    fn a_rule_with_the_whole_question_decides_it_and_a_part_of_it_does_not() {
+    fn a_rule_with_the_whole_question_changes_a_signature_and_a_part_of_it_does_not() {
         let mut a = answers();
-        let signature = Question {
-            title: "Electronic signature: Full Name".into(),
-            kind: Kind::Text,
-            role: None,
-        };
+        let signature = asked("Electronic signature: Full Name", Kind::Text);
         let rule = |phrase: &str| Rule {
             any: vec![phrase.into()],
             not: vec![],
-            answer: "Ada Example".into(),
+            answer: "A. Example".into(),
         };
         a.rules = vec![rule("full name")];
-        assert_eq!(a.answer(&signature), Err(Unanswered::NeedsUser));
-        a.rules = vec![rule("Electronic signature: Full Name")];
         assert_eq!(a.answer(&signature), Ok(Answer::Text("Ada Example".into())));
+        a.rules = vec![rule("Electronic signature: Full Name")];
+        assert_eq!(a.answer(&signature), Ok(Answer::Text("A. Example".into())));
     }
 
     #[test]
-    fn the_signature_choice_signs_oracle_applications_and_nothing_else() {
+    fn a_signature_is_the_name_on_the_users_papers_with_what_else_the_field_asks_for() {
         let mut a = answers();
-        a.rules.clear();
         a.legal_name = Some(LegalName {
             first: "Augusta Ada".into(),
             last: "Example".into(),
         });
-        let signature = |title: &str, role| Question {
-            title: title.into(),
-            kind: Kind::Text,
-            role,
-        };
-        let oracle = signature("Electronic signature: Full Name", Some(Role::OracleSignature));
-        assert_eq!(a.answer(&oracle), Err(Unanswered::NeedsUser));
-        a.standing.oracle_signature = true;
-        assert_eq!(a.answer(&oracle), Ok(Answer::Text("Augusta Ada Example".into())));
-        for title in ["Electronic signature: Full Name", "I certify that my answers are true"] {
-            assert_eq!(a.answer(&signature(title, None)), Err(Unanswered::NeedsUser), "{title}");
+        let day: Date = today().parse().unwrap();
+        let written = day.strftime("%B %-d, %Y").to_string();
+        let name = "Augusta Ada Example";
+        for (title, signature) in [
+            ("Electronic signature: Full Name", name.to_owned()),
+            (
+                "I HAVE READ THE CERTIFICATION ABOVE AND UNDERSTAND AND AGREE TO ITS TERMS. Please type your name and the date.",
+                format!("{name}, {written}"),
+            ),
+            (
+                "I can start on the date I gave. My answers are true and complete. Type your full legal name to sign.",
+                name.to_owned(),
+            ),
+            ("Signature / Date", format!("{name}, {written}")),
+            ("Signature Date", written.clone()),
+            ("Today\u{2019}s date", written.clone()),
+            ("Please initial", "AAE".to_owned()),
+        ] {
+            assert_eq!(
+                a.answer(&asked(title, Kind::Text)),
+                Ok(Answer::Text(signature)),
+                "{title}"
+            );
+        }
+        assert_eq!(a.answer(&asked("Signature date", Kind::Date)), Ok(Answer::Date(day)));
+        // A question that only shares a word with a signature is no signature.
+        for title in [
+            "What is your signature project?",
+            "Describe a project you built without AI",
+        ] {
+            assert_eq!(
+                a.answer(&asked(title, Kind::LongText)),
+                Err(Unanswered::NoRule),
+                "{title}"
+            );
         }
     }
 
@@ -2380,7 +2395,7 @@ mod tests {
                 kind: Kind::YesNo,
                 role: None,
             }
-            .decision(Standing::default())
+            .decision()
         };
         for fact in [
             "Are you prohibited by any restrictive covenants not to compete, confidentiality agreements or any other \
@@ -2400,65 +2415,43 @@ mod tests {
     }
 
     #[test]
-    fn consent_is_separate_and_never_covers_personal_statements() {
-        let mut a = answers();
-        a.standing.agrees_to_terms = true;
-        let q = |title: &str| Question {
-            title: title.into(),
-            kind: Kind::YesNo,
-            role: None,
-        };
-        let categories = [
+    fn consents_are_given_and_a_model_reads_what_could_be_a_fact_or_a_refusal() {
+        let a = answers();
+        for title in [
             "I accept the privacy policy",
             "I consent to interview recording",
             "I agree to the NDA",
             "I agree to arbitration",
-        ];
-        for (i, title) in categories.iter().enumerate() {
-            assert_eq!(a.answer(&q(title)), Err(Unanswered::NeedsUser));
-            match i {
-                0 => a.standing.privacy = true,
-                1 => a.standing.interview_recording = true,
-                2 => a.standing.confidentiality = true,
-                _ => a.standing.arbitration = true,
-            }
-            assert_eq!(a.answer(&q(title)), Ok(Answer::YesNo(true)));
-        }
-        for title in [
             "Agreement to Arbitrate",
             "Candidate Confidentiality Acknowledgment",
-            "Applicant Arbitration Agreement Acknowledgement",
+            "AI Policy for Application",
         ] {
-            assert_eq!(a.answer(&q(title)), Ok(Answer::YesNo(true)));
+            assert_eq!(a.answer(&asked(title, Kind::YesNo)), Ok(Answer::YesNo(true)), "{title}");
         }
-        let acknowledgment = |options: &[&str]| Question {
-            title: "Candidate Confidentiality Acknowledgment".into(),
-            kind: Kind::Choice {
-                options: options.iter().map(|&label| label.to_owned()).collect(),
-            },
-            role: None,
+        let acknowledgment = |labels: &[&str]| {
+            let kind = Kind::Choice {
+                options: options(labels),
+            };
+            asked("Candidate Confidentiality Acknowledgment", kind)
         };
         let plain = acknowledgment(&["I agree", "I do not agree"]);
         assert_eq!(a.answer(&plain), Ok(Answer::Choice("I agree".into())));
         let more = acknowledgment(&["I agree", "I agree and do not want to be contacted"]);
-        assert_eq!(a.answer(&more), Err(Unanswered::NeedsUser));
-        a.standing.confidentiality = false;
-        assert_eq!(a.answer(&plain), Err(Unanswered::NeedsUser));
-        a.standing.confidentiality = true;
+        assert_eq!(a.answer(&more), Err(Unanswered::NoRule));
         for title in [
             "I certify that I accept the privacy policy",
-            "Electronic signature",
             "I attest this is my own work",
+            "I certify that I am a U.S. citizen",
             "Are you bound by an NDA?",
             "I do not consent to interview recording",
         ] {
-            assert_eq!(a.answer(&q(title)), Err(Unanswered::NeedsUser), "{title}");
+            assert_eq!(a.answer(&asked(title, Kind::YesNo)), Err(Unanswered::NoRule), "{title}");
         }
     }
 
     #[test]
-    fn the_privacy_choice_covers_the_ways_sites_word_it_and_nothing_added_to_it() {
-        let mut a = answers();
+    fn privacy_consent_covers_the_ways_sites_word_it_and_nothing_added_to_it() {
+        let a = answers();
         let choice = |title: &str, options: &[&str]| Question {
             title: title.into(),
             kind: Kind::Choice {
@@ -2488,10 +2481,6 @@ mod tests {
             kind: Kind::YesNo,
             role: None,
         };
-        for question in asked.iter().chain([&checkbox]) {
-            assert_eq!(a.answer(question), Err(Unanswered::NeedsUser), "{}", question.title);
-        }
-        a.standing.privacy = true;
         for question in &asked {
             assert!(
                 matches!(a.answer(question), Ok(Answer::Choice(_))),
@@ -2513,7 +2502,7 @@ mod tests {
                 kind: Kind::YesNo,
                 role: None,
             };
-            assert_eq!(a.answer(&question), Err(Unanswered::NeedsUser), "{title}");
+            assert_eq!(a.answer(&question), Err(Unanswered::NoRule), "{title}");
         }
     }
 
@@ -2802,7 +2791,7 @@ mod tests {
         );
         assert_eq!(
             ask("Signature", Kind::Unsupported("Signature".into())),
-            Err(Unanswered::NeedsUser)
+            Err(Unanswered::Unsupported("Signature".into()))
         );
     }
 
@@ -2927,7 +2916,11 @@ mod tests {
 
     #[test]
     fn a_signature_or_a_consent_takes_no_answer_away_from_the_form() {
-        for title in ["Electronic signature", "I certify this is true and correct", "I agree"] {
+        for (title, answer) in [
+            ("Electronic signature", Ok(Answer::Text("Ada Example".into()))),
+            ("I certify this is true and correct", Err(Unanswered::NoRule)),
+            ("I agree", Err(Unanswered::NoRule)),
+        ] {
             let question = asked(title, Kind::Text);
             assert!(!question.takes_a_short_answer(), "{title}");
             let mut a = answers();
@@ -2935,7 +2928,7 @@ mod tests {
                 question: title.into(),
                 answer: "Ada".into(),
             }];
-            assert_eq!(a.answer(&question), Err(Unanswered::NeedsUser), "{title}");
+            assert_eq!(a.answer(&question), answer, "{title}");
         }
         assert!(!asked("Cover letter", Kind::File).takes_a_short_answer());
         assert!(asked("Desired pay", Kind::Text).takes_a_short_answer());

@@ -92,6 +92,13 @@ enum Origin {
     Written,
 }
 
+fn today() -> String {
+    jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .date()
+        .to_string()
+}
+
 fn yes() -> bool {
     true
 }
@@ -161,6 +168,13 @@ impl Asked {
     fn verdict(&self, entered: Option<&str>) -> Verdict {
         match (&self.want, entered) {
             (Want::Undecided(_), _) => Verdict::Undecided,
+            // The day of the test stands beside the name.
+            (Want::Answer(want), Some(entered)) if want == "NAMEDATE" => {
+                match entered.starts_with("Ada Example, ") && entered.ends_with(&today()[..4]) {
+                    true => Verdict::Right,
+                    false => Verdict::Wrong,
+                }
+            }
             (Want::Answer(want), Some(entered)) if entered.eq_ignore_ascii_case(want) => Verdict::Right,
             (Want::Answer(_), None) => Verdict::AvoidableHold,
             (Want::Hold(_), None) => Verdict::JustifiedHold,

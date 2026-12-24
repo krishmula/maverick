@@ -84,27 +84,7 @@ pub async fn read_form(address: &str) -> Result<Form, String> {
     });
     let api = format!("{HOST}api/non-user-graphql?op=ApiJobPosting");
     let reply = crate::http::post("Ashby", &api, &[], &body).await?;
-    form_at(address, &reply).map_err(|error| error.to_string())
-}
-
-/// Keep the arbitration acknowledgement separate from the personal certification.
-pub fn form_at(address: &str, reply: &Value) -> Result<Form, FillError> {
-    let mut form = form(reply)?;
-    if posting_path(address).is_some_and(|(path, _)| path.starts_with("openai/")) {
-        for field in &mut form.fields {
-            if field.question.title == "Applicant Arbitration Agreement Acknowledgement"
-                && matches!(&field.question.kind, Kind::Choices { options } if options.len() == 1)
-            {
-                field.question.role = Some(Role::OpenAiArbitration);
-            } else if field.question.title.contains("personally completed this application")
-                && matches!(&field.question.kind, Kind::Choices { options }
-                    if options.as_slice() == ["I confirm I have read the above."])
-            {
-                field.question.role = Some(Role::OpenAiReadNotice);
-            }
-        }
-    }
-    Ok(form)
+    form(&reply).map_err(|error| error.to_string())
 }
 
 /// Reads the form out of Ashby's reply to `FORM_QUERY`.
@@ -285,7 +265,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
             _ => break described,
         }
     };
-    fill_application(page, answers, form_at(address, &described)?).await
+    fill_application(page, answers, form(&described)?).await
 }
 
 /// Fill an open Ashby application from its API description, including required
@@ -313,9 +293,7 @@ pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Res
     // A stop here prevents the configured-system dispatcher from filling follow-ups.
     // Run its bounded, same-form pass before checking what still needs the user.
     crate::generic::fill_followups(page, answers, &mut report).await?;
-    if answers.standing.future_contact {
-        agree_to_future_contact(page, &mut report).await?;
-    }
+    agree_to_data_consent(page, &mut report).await?;
     if report.held_for_the_user().is_none()
         && let Some(reason) = remaining_questions(page).await?
     {
@@ -327,24 +305,9 @@ pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Res
 /// The field Ashby adds for its own consent question. The API description leaves it out.
 const DATA_CONSENT: &str = "_systemfield_data_consent_ack";
 
-/// True when Ashby's consent question only asks whether the company may contact the applicant
-/// about its other jobs. An employer can write its own text there, which may ask for more.
-fn asks_only_for_future_contact(paragraphs: &[String]) -> bool {
-    let Some((question, rest)) = paragraphs.split_first() else {
-        return false;
-    };
-    let period = question
-        .strip_prefix("Do you agree to allow ")
-        .and_then(|question| question.split_once(" to contact you about job opportunities for up to "))
-        .and_then(|(_, period)| period.strip_suffix('?'))
-        .and_then(|period| period.split_once(' '));
-    period.is_some_and(|(count, unit)| {
-        count.parse::<u8>().is_ok() && matches!(unit, "month" | "months" | "year" | "years")
-    }) && rest.iter().all(|text| text == "Recruiting Privacy Policy")
-}
-
-/// Agrees to Ashby's consent question when the user lets companies contact them about other jobs.
-async fn agree_to_future_contact(page: &Page, report: &mut Report) -> Result<(), FillError> {
+/// Agrees to Ashby's consent question, which asks whether the company may contact the applicant
+/// about its other jobs.
+async fn agree_to_data_consent(page: &Page, report: &mut Report) -> Result<(), FillError> {
     let asked = page
         .evaluate(&format!(
             r#"(() => {{
@@ -357,7 +320,7 @@ async fn agree_to_future_contact(page: &Page, report: &mut Report) -> Result<(),
         .map_err(during("reading Ashby's consent question"))?;
     let asked: Vec<String> = serde_json::from_value(asked)
         .map_err(|error| FillError::UnexpectedForm(format!("the consent question could not be read: {error}")))?;
-    if !asks_only_for_future_contact(&asked) {
+    if asked.is_empty() {
         return Ok(());
     }
     let agree = "I agree";
@@ -707,25 +670,6 @@ fn form_request() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_ashbys_own_question_about_other_jobs_counts_as_future_contact() {
-        let asks = |paragraphs: &[&str]| {
-            asks_only_for_future_contact(&paragraphs.iter().map(|text| text.to_string()).collect::<Vec<_>>())
-        };
-        let standard = "Do you agree to allow Example Co to contact you about job opportunities for up to 2 years?";
-        assert!(asks(&[standard, "Recruiting Privacy Policy"]));
-        assert!(asks(&[
-            "Do you agree to allow Example GmbH to contact you about job opportunities for up to 6 months?"
-        ]));
-        assert!(!asks(&[]));
-        assert!(!asks(&[standard, "You also agree to receive marketing."]));
-        assert!(!asks(&["Do you agree to allow Example Co to sell your data?"]));
-        assert!(!asks(&[
-            "Do you agree to allow Example Co to contact you about job opportunities for up to 2 years and to record calls?"
-        ]));
-        assert!(!asks(&["Future Employment Opportunities (Optional)", standard]));
-    }
 
     #[test]
     fn a_rate_limit_reply_says_to_wait_and_is_not_an_unreadable_form() {

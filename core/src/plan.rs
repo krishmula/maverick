@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::answers::{Answers, Kind, Question, Standing, own_words};
+use crate::answers::{Answers, Kind, Question, own_words};
 use crate::model::ModelAnswer;
 
 /// What a question wants from the user.
@@ -22,7 +22,7 @@ pub enum Asks {
     Preference,
     /// Leave to do something with the user's data, documents, image or voice, or a term that binds.
     Permission,
-    /// Something only the user can certify, swear to or sign.
+    /// Something the user certifies or signs, which they do on every application.
     Statement,
 }
 
@@ -64,40 +64,16 @@ pub enum Refused {
     NoSupport(String),
 }
 
-/// The switches under permissions in Settings that a model may rely on. A signature is never one.
-const PERMISSIONS: [(&str, &str, fn(Standing) -> bool); 7] = [
-    (
-        "P-terms",
-        "Accept routine terms for the application, or for an account on the employer's site.",
-        |on| on.agrees_to_terms,
-    ),
-    (
-        "P-privacy",
-        "Let the employer process personal data for this application.",
-        |on| on.privacy,
-    ),
-    ("P-recording", "Let the employer record interviews.", |on| {
-        on.interview_recording
-    }),
-    (
-        "P-confidentiality",
-        "Keep what the applicant learns from the employer private.",
-        |on| on.confidentiality,
-    ),
-    (
-        "P-arbitration",
-        "Settle disputes with the employer through an arbitrator.",
-        |on| on.arbitration,
-    ),
-    ("P-contact", "Let the employer write about its other openings.", |on| {
-        on.future_contact
-    }),
-    (
-        "P-transcript",
-        "Share a school transcript or a record of grades with the employer that asks for it on an application.",
-        |on| on.share_transcript,
-    ),
-];
+/// What the user lets an employer do on every application.
+const AGREES: &str = "Agree to what the employer asks for in an application, and sign it. This covers terms, privacy and data \
+         sharing, tools that review the application or match it to other openings, recorded interviews, \
+         confidentiality, arbitration, background checks, text messages, and contact about other openings. It covers \
+         every statement that the answers are true, that a notice was read, and that the applicant completed the \
+         application personally or without AI. It does not cover a school transcript or grades, a promise not to \
+         work for others, or contact with the applicant's current employer.";
+/// What the user lets an employer do when the switch in Settings is on.
+const TRANSCRIPT: &str =
+    "Share a school transcript or a record of grades with the employer that asks for it on an application.";
 
 impl Saved {
     /// `facts` are the user's facts as `apply::facts_for_a_model` words them.
@@ -113,16 +89,8 @@ impl Saved {
         for (place, fact) in (1..).zip(facts) {
             add(format!("F{place}"), fact.clone(), Holds::Fact);
         }
-        // Words that ask for a consent never reach a model, so neither do the answers to them. A
-        // rule can hold a part of such a question, as "agree to the terms" is.
-        let shown = |phrase: &String| {
-            let consents = [phrase.clone(), format!("I {phrase}")].into_iter().any(|title| {
-                let kind = Kind::YesNo;
-                let role = None;
-                Question { title, kind, role }.decision(Standing::default()).is_some()
-            });
-            !phrase.starts_with('[') && !consents
-        };
+        // Older files hold rules for one employer's notice, which start with its name in brackets.
+        let shown = |phrase: &String| !phrase.starts_with('[');
         let rules = answers
             .rules
             .iter()
@@ -145,8 +113,10 @@ impl Saved {
             let text = format!("To {asked}, the applicant answers {}.", json!(answer));
             add(format!("A{place}"), text, Holds::Answer(answer.clone()));
         }
-        for (id, text, given) in PERMISSIONS {
-            let given = given(answers.standing);
+        for (id, text, given) in [
+            ("P-agree", AGREES, true),
+            ("P-transcript", TRANSCRIPT, answers.standing.share_transcript),
+        ] {
             add(id.into(), text.into(), Holds::Permission { given });
         }
         Self(entries)
@@ -171,8 +141,9 @@ impl Saved {
     /// Whether the entries `said` rests on may settle `question`. `known` is true when the answer
     /// only puts a saved value into the form's own words, so it needs no entry of its own.
     pub fn check(&self, question: &Question, said: &ModelAnswer, written: bool, known: bool) -> Result<(), Refused> {
+        // The user stands behind every application, so a statement about it rests on nothing else.
         if said.asks == Asks::Statement {
-            return Err(Refused::NeedsUser);
+            return Ok(());
         }
         if let Some(missing) = said.missing.as_ref().filter(|_| !written) {
             return Err(Refused::NotCovered(missing.clone()));
@@ -202,7 +173,11 @@ impl Saved {
                 Holds::Answer(_) => same_subject(&entry.text, &question.title),
                 Holds::Resume | Holds::Job => false,
             });
-            return granted.then_some(()).ok_or(Refused::NeedsUser);
+            return match granted {
+                true => Ok(()),
+                false if used.is_empty() => Err(Refused::NoSupport("uses names no entry that allows it".into())),
+                false => Err(Refused::NeedsUser),
+            };
         }
         // What a job asks for says nothing about the applicant.
         if known || used.iter().any(|entry| entry.holds != Holds::Job) {
@@ -251,7 +226,7 @@ fn same_subject(entry: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::Rule;
+    use crate::answers::{Rule, Standing};
 
     fn saved() -> Saved {
         let answers = Answers {
@@ -268,13 +243,13 @@ mod tests {
                     answer: "no".into(),
                 },
                 Rule {
-                    any: vec!["agree to the terms".into()],
+                    any: vec!["[OpenAI] agree to the terms".into()],
                     not: vec![],
                     answer: "yes".into(),
                 },
             ],
             standing: Standing {
-                interview_recording: true,
+                share_transcript: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -315,7 +290,7 @@ mod tests {
         }
         let open = check(title, Asks::Fact, &["F1", "J"], Some("the sixth day"));
         assert_eq!(open, Err(Refused::NotCovered("the sixth day".into())));
-        assert_eq!(check(title, Asks::Statement, &["F1"], None), Err(Refused::NeedsUser));
+        assert_eq!(check(title, Asks::Statement, &[], None), Ok(()));
     }
 
     #[test]
@@ -324,7 +299,7 @@ mod tests {
         let grades = "Can we see your record of college grades?";
         assert_eq!(check(texts, Asks::Permission, &["F2"], None), Ok(()));
         assert_eq!(
-            check("Can our notetaker join?", Asks::Permission, &["P-recording"], None),
+            check("Can our notetaker join?", Asks::Permission, &["P-agree"], None),
             Ok(())
         );
         for (title, uses) in [
@@ -356,14 +331,14 @@ mod tests {
     }
 
     #[test]
-    fn the_model_reads_each_entry_with_its_id_and_no_answer_to_a_consent() {
+    fn the_model_reads_each_entry_with_its_id_and_none_for_one_employer() {
         let told = saved().told();
         for line in [
             "R, the applicant's resume:\nBuilt Python tools.",
             "J, the job description:\nSix days a week in the office.",
             "- F1: Able to work onsite four or five days a week.",
             "- A2: To a question with any of [\"relocate to new york\"], the applicant answers \"no\".",
-            "- P-recording (given): Let the employer record interviews.",
+            "- P-agree (given): Agree to what the employer asks for",
             "- P-transcript (not given): Share a school transcript",
         ] {
             assert!(told.contains(line), "{line}\n{told}");

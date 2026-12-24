@@ -21,8 +21,8 @@ Check every condition in an option. Willingness to move alone cannot establish c
 Never guess, and never invent experience, skills, dates or numbers. \
 The job description says only what the job itself requires. Use it for a question that asks whether \
 the applicant meets a requirement of the job, such as its minimum years of experience: \
-compare the requirement with the facts. Such a question is not a certification. \
-Always answer null for signatures, passwords and verification codes. \
+compare the requirement with the facts. \
+Always answer null for passwords and verification codes. \
 Answer a question about gender, race or ethnicity, veteran status or disability only when a fact says \
 what the applicant chooses to disclose about it. Otherwise the answer is null. \
 A yes or no question takes exactly yes or no. A date takes YYYY-MM-DD. \
@@ -42,7 +42,12 @@ one it needs, and none that does not say it. An answer that rests on no entry is
 In asks, say what the question wants. fact: how things are, even when it says confirm. preference: what the \
 applicant wants or is willing to do. permission: leave for the employer to do something with the applicant's data, \
 documents, image, voice or phone, or a term, consent or acknowledgment that binds the applicant. statement: \
-something the applicant certifies, swears to or signs, which always takes null. \
+something the applicant certifies about this application, promises about it or signs, such as that the answers are \
+true, that a notice was read, or that nobody else and no AI completed it. \
+The applicant decided to make every such statement on every application, so give the answer or the option that agrees, \
+rest it on P-agree and leave missing null. For a text field, type the words it asks for, or null when it wants a name. \
+A statement about the applicant's life is a fact even when it says certify or confirm, such as citizenship, past \
+jobs, or an agreement with another employer: answer it from the entries, and with no when they say otherwise. \
 A permission rests only on a P entry marked given, or on an entry where the applicant agrees to that same thing. \
 An entry about willingness in general, or about something else, settles no permission. \
 In missing, name in a few words any part or condition of the question, or of the option that fits best, that the \
@@ -353,7 +358,7 @@ mod tests {
             &[true, false, true],
         );
         assert!(
-            request.starts_with("What the applicant saved:\n- F1: Lives in Springfield, Illinois.\n- P-terms (not")
+            request.starts_with("What the applicant saved:\n- F1: Lives in Springfield, Illinois.\n- P-agree (given)")
         );
         assert!(
             request.ends_with(
@@ -378,7 +383,6 @@ mod tests {
         let unset = instructions(Standing::default());
         assert!([PLAN, NO_PAY].iter().all(|held| unset.contains(held)));
         let set = instructions(Standing {
-            agrees_to_terms: true,
             pay: Some(Pay::PostedMidpoint),
             pay_without_a_range: None,
             ..Default::default()
@@ -389,7 +393,6 @@ mod tests {
         let with_fallback = instructions(Standing {
             pay_without_a_range: Some(90_000),
             ..Standing {
-                agrees_to_terms: true,
                 pay: Some(Pay::PostedMidpoint),
                 pay_without_a_range: None,
                 ..Default::default()

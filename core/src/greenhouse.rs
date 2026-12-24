@@ -372,7 +372,7 @@ pub async fn read_form(address: &str) -> Result<Form, String> {
         return Err(FillError::Closed.to_string());
     }
     let job_post = job_post_in(&page).ok_or(format!("the page holds no form (status {status})"))?;
-    form_at(&page_address, &job_post).map_err(|error| error.to_string())
+    form(&job_post).map_err(|error| error.to_string())
 }
 
 /// The posting a served page draws itself from, as `FORM_DATA` gives it in a browser.
@@ -383,25 +383,6 @@ fn job_post_in(page: &str) -> Option<Value> {
         .as_object()?
         .values()
         .find_map(|data| data.get("jobPost").filter(|post| post.is_object()).cloned())
-}
-
-/// Only the hosted employer board can identify whose policy is being acknowledged.
-pub fn form_at(address: &str, job_post: &Value) -> Result<Form, FillError> {
-    let mut form = form(job_post)?;
-    if matches!(
-        posting(address),
-        Some(Posting {
-            on: Board::Hosted { board: "anthropic", .. },
-            ..
-        })
-    ) {
-        for field in &mut form.fields {
-            if field.question.title == "AI Policy for Application" && field.question.kind == Kind::YesNo {
-                field.question.role = Some(Role::AnthropicAiPolicy);
-            }
-        }
-    }
-    Ok(form)
 }
 
 /// Reads the form out of the posting that `FORM_DATA` gives.
@@ -633,7 +614,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .evaluate(FORM_DATA)
         .await
         .map_err(during("reading the form's questions from the page"))?;
-    let mut form = form_at(&address, &described)?;
+    let mut form = form(&described)?;
     page.wait_for(&Locator::script("the application form", READY_FORM), FORM_WAIT)
         .await
         .map_err(during("waiting for the form to appear"))?;

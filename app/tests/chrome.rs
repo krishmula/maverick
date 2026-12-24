@@ -969,7 +969,7 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
 
 #[tokio::test]
 #[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary"]
-async fn workday_checks_only_the_terms_box_when_the_user_opted_in() {
+async fn workday_checks_only_the_terms_box() {
     let form = serve(
         r#"<div data-automation-id="progressBarActiveStep">Voluntary Disclosures</div>
         <div data-automation-id="formField-terms" data-fkit-id="termsAndConditions--acceptTermsAndConditions">
@@ -988,25 +988,22 @@ async fn workday_checks_only_the_terms_box_when_the_user_opted_in() {
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
     let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
     page.navigate(&form).await.unwrap();
-    let mut answers: Answers = serde_json::from_value(json!({
+    let answers: Answers = serde_json::from_value(json!({
         "name":"Ada Example","email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf","rules":[]
     }))
     .unwrap();
-    for enabled in [false, true] {
-        answers.standing.agrees_to_terms = enabled;
-        let job = workday::Job {
-            job: "Engineer".into(),
-            description: String::new(),
-        };
-        let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
-        assert_eq!(
-            page.evaluate("[document.getElementById('terms').checked,document.getElementById('other').checked]")
-                .await
-                .unwrap(),
-            json!([enabled, false]),
-            "{report:?}"
-        );
-    }
+    let job = workday::Job {
+        job: "Engineer".into(),
+        description: String::new(),
+    };
+    let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
+    assert_eq!(
+        page.evaluate("[document.getElementById('terms').checked,document.getElementById('other').checked]")
+            .await
+            .unwrap(),
+        json!([true, false]),
+        "{report:?}"
+    );
 }
 
 /// A reconstruction of the country fields of Workday's "My Information": see the comment at its
@@ -1174,7 +1171,6 @@ async fn fill_behind_the_reconstructed_wall(
 ) -> (Result<Report, FillError>, serde_json::Value) {
     page.navigate(&format!("{wall}?{outcome}")).await.unwrap();
     let answers: Answers = serde_json::from_value(json!({
-        "standing": {"agrees_to_terms": outcome.contains("allowTerms=1")},
         "name": "Ada Example",
         "email": "ada@example.com",
         "phone": "+1 415 555 0100",
@@ -1255,11 +1251,6 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
     // The wall opens on the chooser. Workday refuses the sign-in, so the account is created, with
     // the consent box ticked. A notice that shows for a moment is not taken for a stop.
     let outcome = "start=chooser&consent=1&signin=wrong&create=greets";
-    let (blocked, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
-    assert!(matches!(blocked, Err(FillError::SignIn(_))));
-    assert_eq!(seen["presses"], json!([sent("sign-in", json!({}))]));
-
-    let outcome = "start=chooser&consent=1&signin=wrong&create=greets&allowTerms=1";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let note = result.unwrap().note.unwrap();
     assert!(
@@ -1366,7 +1357,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(forms(&seen), [signed_in.clone(), created.clone()]);
 
     // The employer's rules refuse the password before anything is sent.
-    let outcome = "consent=1&signin=wrong&create=weak&allowTerms=1";
+    let outcome = "consent=1&signin=wrong&create=weak";
     let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
     let told = stopped(result);
     assert!(told.contains("The password must hold a made-up thing."), "{told}");
@@ -1726,7 +1717,6 @@ async fn a_live_eightfold_form_is_filled_and_not_submitted() {
             "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
         ],
         "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
-        "standing": { "privacy": true },
     }))
     .unwrap();
 
@@ -2057,7 +2047,6 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
             "Is over 18. Has never worked for this company or for a company it owns. Has no relatives working there.",
         ],
         "disclosures": ["Gender: woman.", "Ethnicity: prefers not to say.", "Not a protected veteran."],
-        "standing": { "privacy": true },
     }))
     .unwrap();
 
@@ -3186,7 +3175,7 @@ async fn answers_given_away_from_the_form_fill_only_the_open_questions() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
-async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
+async fn consents_are_ticked_and_open_questions_block_submit_in_the_browser() {
     let Running {
         bridge,
         mut states,
@@ -3207,11 +3196,10 @@ async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
         <button type="submit" onclick="presses++; return false">Submit application</button></form>
         <script>window.presses=0</script>"#).await;
     page.navigate(&url).await.unwrap();
-    let mut answers = Answers::default();
-    answers.standing.privacy = true;
+    let answers = Answers::default();
     let (system, mut report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
     print_outcomes(&report.outcomes);
-    assert_eq!(report.outcomes.iter().filter(|o| o.is_open()).count(), 3);
+    assert_eq!(report.outcomes.iter().filter(|o| o.is_open()).count(), 2);
     assert!(matches!(
         system
             .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
@@ -3223,7 +3211,7 @@ async fn protected_questions_stay_blank_and_block_submit_in_the_browser() {
         page.evaluate("[auth.value,office.value,privacy.checked,arb.checked,presses]")
             .await
             .unwrap(),
-        json!(["", "", true, false, 0])
+        json!(["", "", true, true, 0])
     );
 }
 
@@ -3282,7 +3270,7 @@ async fn veteran_selection_survives_a_replaced_input_but_filter_text_is_not_a_se
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
-async fn ashby_fills_revealed_questions_once_before_checking_consent() {
+async fn ashby_fills_revealed_questions_once_and_gives_the_consent_beside_them() {
     let Running {
         bridge,
         mut states,
@@ -3327,14 +3315,14 @@ async fn ashby_fills_revealed_questions_once_before_checking_consent() {
         let report = ashby::fill_application(&page, &answers, described.clone())
             .await
             .unwrap();
-        assert_eq!(report.held_for_the_user().is_some(), consent, "{report:?}");
+        assert_eq!(report.held_for_the_user(), None, "{report:?}");
         assert_eq!(
             report
                 .outcomes
                 .iter()
                 .filter(|o| matches!(o.result, FieldResult::Filled { .. }))
                 .count(),
-            3,
+            3 + usize::from(consent),
             "{report:?}"
         );
         let state = page
@@ -3346,13 +3334,13 @@ async fn ashby_fills_revealed_questions_once_before_checking_consent() {
             )
             .await
             .unwrap();
-        assert_eq!(state, json!(["F-1", "No", "", 0, 0]));
+        assert_eq!(state, json!(["F-1", "No", "", usize::from(consent), 0]));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
-async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own_wording() {
+async fn ashbys_own_consent_question_gets_a_yes_whatever_the_employer_adds_to_it() {
     let Running {
         bridge,
         mut states,
@@ -3377,10 +3365,9 @@ async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own
     .await;
     let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
         "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
-    for (leave, extra, agreed) in [(true, false, true), (false, false, false), (true, true, false)] {
+    for extra in [false, true] {
         let answers: Answers = serde_json::from_value(json!({
-            "name":"Ada Example", "email":"ada@example.com", "phone":"5550100", "resume":"/nowhere/Ada.pdf",
-            "standing": { "agrees_to_terms": true, "privacy": true, "future_contact": leave }
+            "name":"Ada Example", "email":"ada@example.com", "phone":"5550100", "resume":"/nowhere/Ada.pdf"
         }))
         .unwrap();
         page.navigate(&url).await.unwrap();
@@ -3394,12 +3381,12 @@ async fn ashby_agrees_to_future_contact_only_with_the_users_leave_and_ashbys_own
         let report = ashby::fill_application(&page, &answers, described.clone())
             .await
             .unwrap();
-        assert_eq!(report.held_for_the_user().is_none(), agreed, "{report:?}");
+        assert_eq!(report.held_for_the_user(), None, "{report:?}");
         let ticked = page
             .evaluate("[document.getElementById('ack-0').checked, document.getElementById('ack-1').checked]")
             .await
             .unwrap();
-        assert_eq!(ticked, json!([agreed, false]));
+        assert_eq!(ticked, json!([true, false]));
     }
 }
 
@@ -3440,7 +3427,8 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
     let answers = Answers {
         name: "Ada Example".into(),
         email: "ada@example.com".into(),
-        standing: serde_json::from_value(json!({ "agrees_to_terms": true })).unwrap(),
+        // The question to the model gives the page time to draw its button.
+        facts: vec!["Willing to relocate.".into()],
         ..Answers::default()
     };
     struct Headings(std::sync::Mutex<Vec<String>>);
@@ -3616,7 +3604,7 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
         .await
         .unwrap(),
         json!([
-            ["next"],
+            ["next", "last"],
             [
                 "+1 (United States)",
                 "United States",
@@ -3629,7 +3617,7 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
             "62701",
             "Springfield",
             "IL",
-            "",
+            "Ada Example",
             ["80,000 - 109,000", "No"]
         ])
     );
@@ -3639,10 +3627,7 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
         .filter(|outcome| outcome.is_open())
         .map(|o| o.title.as_str())
         .collect();
-    assert_eq!(open, ["Electronic signature: Full Name"]);
-    let mut answers = answers;
-    answers.standing.oracle_signature = true;
-    generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
+    assert!(open.is_empty(), "{open:?}");
     assert_eq!(page.evaluate("sign.value").await.unwrap(), json!("Ada Example"));
     assert!(
         !report.outcomes.iter().any(|o| [
