@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use maverick_core::answers::{Answers, Given};
+use maverick_core::answers::{Answers, Given, Kind};
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
 use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab, Unloaded};
@@ -1572,6 +1572,13 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
             "Can work in an office five days a week.",
             "Current job: Software Engineer at Example Robotics.",
         ],
+        "disclosures": [
+            "The applicant chooses to disclose gender: woman. Not transgender.",
+            "The applicant chooses to disclose race or ethnicity: Asian (Indian), which is South Asian. Not Hispanic or Latino.",
+            "The applicant chooses to disclose veteran status: not a veteran, and not a protected veteran.",
+            "The applicant chooses to disclose disability: no disability, and no history of one.",
+            "The applicant chooses to disclose sexual orientation: straight.",
+        ],
         "background": [
             "Ada Example. Software Engineer at Example Robotics, 2023 to present.",
             "Built a job queue in Rust that cut nightly batch time from 6 hours to 40 minutes.",
@@ -1637,7 +1644,10 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
         };
         outcomes.iter().filter(by_standard).cloned().collect()
     };
-    assert_eq!(standard(&again), standard(&outcomes));
+    // A question the page added is not asked again once it holds an answer.
+    let mut before = standard(&outcomes);
+    before.retain(|outcome| again.iter().any(|now| now.title == outcome.title));
+    assert_eq!(standard(&again), before);
     // A list refuses an option it already holds, so a second pick of one would show up here.
     let failed_again: Vec<&Outcome> = again
         .iter()
@@ -3386,6 +3396,90 @@ async fn ashby_fills_revealed_questions_once_and_gives_the_consent_beside_them()
             .unwrap();
         assert_eq!(state, json!(["F-1", "No", "", usize::from(consent), 0]));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    // Each list draws its options a moment after it opens, the second one later still. The box above
+    // the form is no list, though its name says
+    // options. The first click on a list opens the one before it, as when the page moves.
+    let url = serve(
+        r#"<title>Application</title><div class="autofill-options">Autofill imports your profile.</div><form>
+        <div data-field-path="email"><label for="email">Email</label><input type="email" id="email" required></div>
+        <button type="button">Submit Application</button></form>
+        <script>
+        const form = document.forms[0];
+        document.getElementById('email').addEventListener('input', () => {
+            for (let i = 1; i <= 12; i++) {
+                const box = document.createElement('div');
+                box.innerHTML = `<label for="q${i}">Question ${i}.</label>
+                    <input id="q${i}" role="combobox" required><div id="m${i}" role="listbox"></div>`;
+                form.append(box);
+                const input = box.querySelector('input'), menu = box.lastElementChild;
+                const close = () => { menu.replaceChildren(); input.setAttribute('aria-expanded', 'false'); };
+                input.setAttribute('aria-expanded', 'false');
+                input.onclick = () => {
+                    if (i > 1 && !input.missed) {
+                        input.missed = true;
+                        document.getElementById(`q${i - 1}`).focus();
+                        document.getElementById(`q${i - 1}`).click();
+                        return;
+                    }
+                    close();
+                    input.setAttribute('aria-expanded', 'true');
+                    setTimeout(() => input.setAttribute('aria-controls', menu.id), 250);
+                    [`Asian: East Asian`, `Asian: South Asian`, `Only in ${i}`].forEach((text, late) => setTimeout(() => {
+                        const option = document.createElement('div');
+                        option.setAttribute('role', 'option');
+                        option.textContent = text;
+                        option.onclick = () => { input.value = text; close(); };
+                        menu.append(option);
+                    }, 300 + 60 * late));
+                };
+                input.onkeydown = (event) => { if (event.key === 'Escape') close(); };
+            }
+        }, {once: true});
+        </script>"#,
+    )
+    .await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[{"any":["question"],"answer":"Asian: South Asian"}]
+    }))
+    .unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    page.navigate(&url).await.unwrap();
+    let report = ashby::fill_application(&page, &answers, described).await.unwrap();
+    assert_eq!(report.held_for_the_user(), None, "{report:?}");
+    let read: Vec<_> = (1..=12)
+        .map(|i| Kind::Choice {
+            options: vec![
+                "Asian: East Asian".into(),
+                "Asian: South Asian".into(),
+                format!("Only in {i}"),
+            ],
+        })
+        .collect();
+    let kinds: Vec<_> = report.outcomes[1..]
+        .iter()
+        .map(|outcome| outcome.question.as_ref().unwrap().kind.clone())
+        .collect();
+    assert_eq!(kinds, read);
+    let shown = page
+        .evaluate("[...document.querySelectorAll('[role=combobox]')].map((input) => input.value)")
+        .await
+        .unwrap();
+    assert_eq!(shown, json!(vec!["Asian: South Asian"; 12]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

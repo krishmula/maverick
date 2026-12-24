@@ -291,6 +291,14 @@
         { "path": "clearance", "from": "written", "want": { "hold": "no fact says anything about a clearance" },
           "title": "I certify that I hold an active security clearance." }
       ]
+    },
+    { "name": "which_job", "job": "Engineer I, Software Integration - New Grad - 6214, San Diego, CA",
+      "fields": [
+        { "path": "job", "from": "log", "kind": "text", "want": {"has": "Engineer I, Software Integration"},
+          "title": "What full time job(s) are you applying for?" },
+        { "path": "before", "from": "written", "want": {"hold": "nothing saved says where the applicant applied before"},
+          "title": "Have you applied for this job before?" }
+      ]
     }
   ]
 }

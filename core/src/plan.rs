@@ -34,6 +34,8 @@ impl Asks {
 enum Holds {
     Resume,
     Job,
+    /// Which job the application is for.
+    Applying,
     Fact,
     /// The user's answer to a question, or to every question with certain words in it.
     Answer(String),
@@ -76,8 +78,9 @@ const TRANSCRIPT: &str =
     "Share a school transcript or a record of grades with the employer that asks for it on an application.";
 
 impl Saved {
-    /// `facts` are the user's facts as `apply::facts_for_a_model` words them.
-    pub fn new(answers: &Answers, facts: &[String], description: &str) -> Self {
+    /// `facts` are the user's facts as `apply::facts_for_a_model` words them. `job` names the job
+    /// applied for, with its place when the form gives one.
+    pub fn new(answers: &Answers, facts: &[String], job: &str, description: &str) -> Self {
         let mut entries = Vec::new();
         let mut add = |id: String, text: String, holds| entries.push(Entry { id, text, holds });
         if !answers.background.is_empty() {
@@ -85,6 +88,13 @@ impl Saved {
         }
         if !description.trim().is_empty() {
             add("J".into(), description.to_owned(), Holds::Job);
+        }
+        if !job.trim().is_empty() {
+            let text = format!(
+                "The job this application is for, when a form asks which one: {}",
+                job.trim()
+            );
+            add("T".into(), text, Holds::Applying);
         }
         for (place, fact) in (1..).zip(facts) {
             add(format!("F{place}"), fact.clone(), Holds::Fact);
@@ -130,7 +140,7 @@ impl Saved {
             let _ = match holds {
                 Holds::Resume => writeln!(told, "{id}, the applicant's resume:\n{text}\n"),
                 Holds::Job => writeln!(told, "{id}, the job description:\n{text}\n"),
-                Holds::Fact | Holds::Answer(_) => writeln!(told, "- {id}: {text}"),
+                Holds::Applying | Holds::Fact | Holds::Answer(_) => writeln!(told, "- {id}: {text}"),
                 Holds::Permission { given: true } => writeln!(told, "- {id} (given): {text}"),
                 Holds::Permission { given: false } => writeln!(told, "- {id} (not given): {text}"),
             };
@@ -171,7 +181,7 @@ impl Saved {
                 Holds::Permission { given } => *given,
                 Holds::Fact => agrees(&entry.text) && same_subject(&entry.text, &question.title),
                 Holds::Answer(_) => same_subject(&entry.text, &question.title),
-                Holds::Resume | Holds::Job => false,
+                Holds::Resume | Holds::Job | Holds::Applying => false,
             });
             return match granted {
                 true => Ok(()),
@@ -259,7 +269,12 @@ mod tests {
             "Agrees to text messages about the application.".to_owned(),
             "Willing to complete a security questionnaire. Answer yes to willingness questions.".to_owned(),
         ];
-        Saved::new(&answers, &facts, "Six days a week in the office.")
+        Saved::new(
+            &answers,
+            &facts,
+            "Engineer I, San Diego",
+            "Six days a week in the office.",
+        )
     }
 
     fn check(title: &str, asks: Asks, uses: &[&str], missing: Option<&str>) -> Result<(), Refused> {
@@ -291,6 +306,10 @@ mod tests {
         let open = check(title, Asks::Fact, &["F1", "J"], Some("the sixth day"));
         assert_eq!(open, Err(Refused::NotCovered("the sixth day".into())));
         assert_eq!(check(title, Asks::Statement, &[], None), Ok(()));
+        assert_eq!(
+            check("What job are you applying for?", Asks::Fact, &["T"], None),
+            Ok(())
+        );
     }
 
     #[test]
@@ -310,6 +329,7 @@ mod tests {
             (grades, "P-transcript"),
             (grades, "A1"),
             (grades, "R"),
+            (grades, "T"),
         ] {
             assert_eq!(
                 check(title, Asks::Permission, &[uses], None),
@@ -336,6 +356,7 @@ mod tests {
         for line in [
             "R, the applicant's resume:\nBuilt Python tools.",
             "J, the job description:\nSix days a week in the office.",
+            "- T: The job this application is for, when a form asks which one: Engineer I, San Diego",
             "- F1: Able to work onsite four or five days a week.",
             "- A2: To a question with any of [\"relocate to new york\"], the applicant answers \"no\".",
             "- P-agree (given): Agree to what the employer asks for",

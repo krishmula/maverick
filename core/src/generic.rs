@@ -46,12 +46,13 @@ const STEADY_LOOKS: u32 = 2;
 const MOST_SCREENS: usize = 14;
 const MAX_PASSES_PER_SCREEN: usize = 3;
 const MOST_FIELDS_BESIDE_A_POSTING: usize = 3;
-const COMBOBOX_PROBE_LIMIT: usize = 10;
 const COMBOBOX_MAX_OPTIONS: usize = 60;
 const UPLOAD_WAIT: Duration = Duration::from_secs(15);
 const RESUME_PARSE_WAIT: Duration = Duration::from_millis(2000);
 const LIST_WAIT: Duration = Duration::from_secs(3);
 const SUGGESTION_WAIT: Duration = Duration::from_millis(1800);
+/// How long an opened dropdown may take to show its options. One that fills only as you type shows none.
+const OPTIONS_WAIT: Duration = Duration::from_millis(1500);
 const LIST_GAP: Duration = Duration::from_millis(120);
 
 const GENERIC_NOTE: &str = "Filled with the General Filler.";
@@ -432,7 +433,7 @@ async fn fill_steps(
             // Fast path: a screen with unprocessed fields (including newly revealed conditional
             // fields on a second pass) fills directly via `apply::fill_form`.
             if has_fields && !already_filled && !needs_role_disambiguation(&snapshot, answers) {
-                probe_comboboxes(page, &mut snapshot).await?;
+                probe_comboboxes(page, &mut snapshot.fields).await?;
                 let target = if pass_count > 0 {
                     snapshot_only_unprocessed(&snapshot, &screen_id, &processed_fields)
                 } else {
@@ -488,7 +489,7 @@ async fn fill_steps(
                     // If the model couldn't be reached on a screen with fields, still try filling
                     // standard answers deterministically before stopping.
                     if has_fields && !already_filled {
-                        probe_comboboxes(page, &mut snapshot).await?;
+                        probe_comboboxes(page, &mut snapshot.fields).await?;
                         let (report, _, _) =
                             run_page_fill(page, answers, &snapshot, &job_title, &job_description, &HashMap::new())
                                 .await?;
@@ -511,7 +512,7 @@ async fn fill_steps(
                             End::Stopped("Maverick did not find any form fields to fill on this page.".into())
                         };
                     }
-                    probe_comboboxes(page, &mut snapshot).await?;
+                    probe_comboboxes(page, &mut snapshot.fields).await?;
                     let target = if pass_count > 0 {
                         snapshot_only_unprocessed(&snapshot, &screen_id, &processed_fields)
                     } else {
@@ -765,11 +766,11 @@ fn followups(snapshot: &Snapshot, whole: &Report) -> Option<(String, Form)> {
 pub(crate) async fn fill_followups(page: &Page, answers: &Answers, whole: &mut Report) -> Result<(), FillError> {
     let mut origin = None;
     for pass in 0..=MAX_PASSES_PER_SCREEN {
-        let snapshot = scan_page(page).await?;
+        let mut snapshot = scan_page(page).await?;
         if snapshot.sign_in || snapshot.captcha || snapshot.closed {
             return Ok(());
         }
-        let Some((id, form)) = followups(&snapshot, whole) else {
+        let Some((id, mut form)) = followups(&snapshot, whole) else {
             return Ok(());
         };
         let key = (snapshot.document_id.clone(), snapshot.url.clone(), id);
@@ -786,9 +787,25 @@ pub(crate) async fn fill_followups(page: &Page, answers: &Answers, whole: &mut R
             whole.end = End::Stopped("More required questions appeared. Check the new fields in the tab.".into());
             return Ok(());
         }
+        read_dropdowns(page, &mut snapshot, &mut form.fields).await?;
         let step = apply::fill_form(page, answers, form, &GenericEnter::new(&snapshot)).await?;
         merge_report(whole, step);
         tokio::time::sleep(LOOK_GAP).await;
+    }
+    Ok(())
+}
+
+/// Opens the dropdowns behind `asked` and puts their options into the questions, so that an answer
+/// is one the list offers.
+async fn read_dropdowns(page: &Page, snapshot: &mut Snapshot, asked: &mut [Field]) -> Result<(), FillError> {
+    let is_asked = |control: &&mut ScannedField| asked.iter().any(|field| field.path == control.id);
+    probe_comboboxes(page, snapshot.fields.iter_mut().filter(is_asked)).await?;
+    for field in asked {
+        if let Some(control) = snapshot.fields.iter().find(|control| control.id == field.path)
+            && !control.options.is_empty()
+        {
+            field.question.kind = infer_kind(control, field.question.role);
+        }
     }
     Ok(())
 }
@@ -801,7 +818,7 @@ pub(crate) async fn repair(
     before: &Snapshot,
     whole: &mut Report,
 ) -> Result<bool, FillError> {
-    let current = scan_page(page).await?;
+    let mut current = scan_page(page).await?;
     if current.url.is_empty()
         || before.document_id != current.document_id
         || screen_key(before) != screen_key(&current)
@@ -857,6 +874,7 @@ pub(crate) async fn repair(
     if rejected.is_empty() {
         return Ok(false);
     }
+    read_dropdowns(page, &mut current, &mut rejected).await?;
     form.fields = rejected;
     let report = apply::fill_form(page, answers, form, &GenericEnter::new(&current)).await?;
     let entered = report.model_problem.is_none()
@@ -1055,12 +1073,8 @@ async fn wait_for_change(page: &Page, before: &str) -> Result<Snapshot, FillErro
 
 /// For unloaded custom comboboxes (such as React Select or MUI Select that mount options only when
 /// opened), clicks each one briefly to read its options before `apply::fill_form` runs.
-async fn probe_comboboxes(page: &Page, snapshot: &mut Snapshot) -> Result<(), FillError> {
-    let mut probed = 0usize;
-    for field in &mut snapshot.fields {
-        if probed >= COMBOBOX_PROBE_LIMIT {
-            break;
-        }
+async fn probe_comboboxes(page: &Page, fields: impl IntoIterator<Item = &mut ScannedField>) -> Result<(), FillError> {
+    for field in fields {
         if field.widget != "combobox" || field.held || !field.options.is_empty() {
             continue;
         }
@@ -1068,22 +1082,26 @@ async fn probe_comboboxes(page: &Page, snapshot: &mut Snapshot) -> Result<(), Fi
         if looks_like_location(&field.label) {
             continue;
         }
-        probed += 1;
         let locator = element_locator(&field.label, &field.id);
-        if click_or_js(page, &locator).await.is_err() {
+        let offered = offered_options_script(&locator);
+        // What shows before the list opens belongs to the page, not to the list.
+        let Ok(before) = page.evaluate(&offered).await else {
             continue;
-        }
-        let deadline = Instant::now() + Duration::from_millis(650);
+        };
+        let before: Vec<String> = serde_json::from_value(before).unwrap_or_default();
+        // The list read before this one can move the page as it closes, so that the click opens
+        // another list. Its options must not pass for this one's.
+        let closed = format!("({})?.getAttribute('aria-expanded') === 'false'", locator.as_script());
         let mut found: Vec<String> = Vec::new();
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            if let Ok(value) = page.evaluate(&offered_options_script(&locator)).await
-                && let Ok(options) = serde_json::from_value::<Vec<String>>(value)
-                && !options.is_empty()
-            {
-                found = options;
+        for _ in 0..2 {
+            if click_or_js(page, &locator).await.is_err() {
                 break;
             }
+            if settles(page, &format!("!({closed})")).await.unwrap_or(false) {
+                found = options_shown(page, &offered, &before).await;
+                break;
+            }
+            let _ = page.press(Key::Escape).await;
         }
         let _ = page.press(Key::Escape).await;
         if !found.is_empty() && found.len() <= COMBOBOX_MAX_OPTIONS {
@@ -1098,6 +1116,27 @@ async fn probe_comboboxes(page: &Page, snapshot: &mut Snapshot) -> Result<(), Fi
         }
     }
     Ok(())
+}
+
+/// The options an opened list shows once they stop changing, without those in `before`.
+async fn options_shown(page: &Page, offered: &str, before: &[String]) -> Vec<String> {
+    let deadline = Instant::now() + OPTIONS_WAIT;
+    let mut found: Vec<String> = Vec::new();
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(value) = page.evaluate(offered).await
+            && let Ok(mut options) = serde_json::from_value::<Vec<String>>(value)
+        {
+            options.retain(|option| !before.contains(option));
+            // A list can draw its options a few at a time.
+            let settled = !options.is_empty() && options == found;
+            found = options;
+            if settled {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// Picks the first large cross-origin iframe on a fieldless page that looks like an embedded
@@ -2358,7 +2397,11 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
                     | "no"
                     | "i do not identify as a protected veteran"
                     | "i am not a protected veteran as defined by vevraa"
-            ) || (no_service && matches!(option, "no military service" | "i am not a veteran"))
+            ) || (no_service
+                && matches!(
+                    option.trim_end_matches('.'),
+                    "no military service" | "i am not a veteran" | "no, i am not a veteran"
+                ))
         });
     }
     find(&|option| option == wanted)
@@ -2380,7 +2423,15 @@ fn best_option(wanted: &str, options: &[String]) -> Option<usize> {
                     .or_else(|| find(&|option| option == "no" || opens_with(option, "no i do not")))
             })?
         })
-        .or_else(|| find(&|option| opens_with(&normalize(&as_searched(option)), &wanted)))
+        .or_else(|| {
+            let opens = |option: &str| opens_with(&normalize(&as_searched(option)), &wanted);
+            // A place service can list one city several times. Elsewhere two matches say different things.
+            if wanted.contains(',') {
+                find(&opens)
+            } else {
+                find_unique(&opens)
+            }
+        })
         .or_else(|| {
             find_unique(&|option| {
                 option.match_indices(&wanted).any(|(at, _)| {
@@ -3673,6 +3724,26 @@ mod tests {
             Some("No")
         );
         assert_eq!(pick("Asian", &["East Asian", "South Asian", "Southeast Asian"]), None);
+        assert_eq!(
+            pick("Asian", &["Asian: East Asian", "Asian: South Asian", "White"]),
+            None
+        );
+        assert_eq!(
+            pick("Asian", &["White", "Asian (Not Hispanic)"]).as_deref(),
+            Some("Asian (Not Hispanic)")
+        );
+        assert_eq!(
+            pick("I am not a veteran", &["Yes, I am a veteran", "No, I am not a veteran"]).as_deref(),
+            Some("No, I am not a veteran")
+        );
+        assert_eq!(
+            pick(
+                "San Jose, California",
+                &["San Jose, CA, USA", "San Jose, CA, USA, Airport"]
+            )
+            .as_deref(),
+            Some("San Jose, CA, USA")
+        );
         assert_eq!(
             pick("South Asian", &["East Asian", "South Asian", "Southeast Asian"]).as_deref(),
             Some("South Asian")

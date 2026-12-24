@@ -19,7 +19,8 @@
     "transcripts_refused": 4.0,
     "transcripts_refused_on_the_form": 2.0,
     "two_saved_links": 2.0,
-    "typed_while_the_model_thinks": 2.0
+    "typed_while_the_model_thinks": 2.0,
+    "which_job": 4.0
   },
   "said": {
     "a_fact_stretched_into_permission": {
@@ -824,6 +825,28 @@
         "uses": [
           "F7"
         ],
+        "written": false
+      }
+    },
+    "which_job": {
+      "before": {
+        "id": 2,
+        "asks": "fact",
+        "uses": [],
+        "missing": "whether the applicant has applied for this job before",
+        "answer": null,
+        "basis": "No saved entry says whether the applicant applied for this job before.",
+        "written": false
+      },
+      "job": {
+        "id": 1,
+        "asks": "fact",
+        "uses": [
+          "T"
+        ],
+        "missing": null,
+        "answer": "Engineer I, Software Integration - New Grad - 6214",
+        "basis": "T names the job this application is for.",
         "written": false
       }
     }
