@@ -1211,3 +1211,64 @@ async fn handback_checks_live_selections_missing_from_the_form_api() {
     .unwrap();
     assert_eq!(report.held_for_the_user(), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_required_cover_letter_waits_for_the_user() {
+    use maverick_core::answers::{Answer, Kind, Question};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    use maverick_core::model::ModelAnswer;
+    struct NoWrites;
+    impl Enter for NoWrites {
+        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
+            panic!("a rejected draft was entered")
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let mut answers = sample_answers();
+    answers.background.push("Built Python tools.".into());
+    for (title, kind, required, waits) in [
+        ("Cover Letter", Kind::File, false, false),
+        ("Cover Letter", Kind::File, true, true),
+        ("Paste your cover letter (optional)", Kind::LongText, false, false),
+        ("Cover letter", Kind::LongText, true, true),
+        // This asks for something else, so the model still answers it.
+        (
+            "In lieu of a cover letter, tell us about a project",
+            Kind::LongText,
+            false,
+            true,
+        ),
+    ] {
+        let form = Form {
+            job: "Engineer".into(),
+            description: String::new(),
+            fields: vec![Field {
+                path: "q".into(),
+                required,
+                held: false,
+                question: Question {
+                    title: title.into(),
+                    kind,
+                    role: None,
+                },
+            }],
+        };
+        // The writing checks turn this draft away, which holds a form that asked for it.
+        let report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| {
+            std::future::ready(Ok(vec![ModelAnswer {
+                answer: Some("Based on my background, I built Python tools.".into()),
+                written: true,
+                basis: "the resume".into(),
+                uses: vec!["R".into()],
+                ..Default::default()
+            }]))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            report.held_for_the_user().is_some(),
+            waits,
+            "{title}, required: {required}: {report:?}"
+        );
+    }
+}

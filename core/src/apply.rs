@@ -1284,6 +1284,7 @@ fn model_question(
 ) -> Option<Question> {
     if !can_try(field, result)
         || matches!(plan, Err(Unanswered::NeedsUser))
+        || plan.is_err() && is_optional_cover_letter(field)
         || matches!(
             result,
             FieldResult::Left(Unanswered::NeedsUser | Unanswered::Unresolved(_))
@@ -1439,6 +1440,17 @@ async fn inspect(page: &Page, fields: &[Field], results: &mut [FieldResult]) -> 
         }
     }
     Ok(snapshot)
+}
+
+/// True for a cover letter the form can go without. Maverick does not write cover letters, so it
+/// leaves the field empty. A draft that failed the writing checks would hold the whole form.
+fn is_optional_cover_letter(field: &Field) -> bool {
+    let title = own_words(&field.question.title).to_lowercase();
+    let instead = ["in lieu of", "instead of"].iter().any(|words| title.contains(words));
+    !field.required
+        && matches!(field.question.kind, Kind::Text | Kind::LongText | Kind::Unsupported(_))
+        && title.contains("cover letter")
+        && !instead
 }
 
 fn can_try(field: &Field, result: &FieldResult) -> bool {
