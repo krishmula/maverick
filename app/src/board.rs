@@ -1047,6 +1047,28 @@ impl Board {
         rows.all().filter(|entry| entry.decision.is_none()).count()
     }
 
+    pub fn section_count(&self, section: Section, cx: &App) -> usize {
+        self.list.read(cx).delegate().count(section)
+    }
+
+    pub fn application_dates<'a>(&self, cx: &'a App) -> impl Iterator<Item = jiff::civil::Date> + 'a {
+        let rows = self.list.read(cx).delegate();
+        rows.submitted
+            .iter()
+            .chain(&rows.submitted_out)
+            .map(|app| app.applied_on)
+    }
+
+    pub fn open_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.list.update(cx, |list, _| {
+            let rows = list.delegate_mut();
+            rows.search = Search::default();
+            rows.failure_filter = None;
+        });
+        self.show(section, window, cx);
+    }
+
     /// The selected posting, when the pending list shows.
     pub fn selected_entry<'a>(&self, cx: &'a App) -> Option<&'a Entry> {
         self.list.read(cx).delegate().selected_entry()

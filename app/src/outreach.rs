@@ -221,9 +221,10 @@ const FOUND_SHOWN: usize = 100;
 
 /// Reads the checks, the drafts with the postings and posts they are about, and the hiring posts
 /// with no draft, newest first.
-pub fn rows(store: &Store) -> (Vec<Check>, Vec<DraftRow>, Vec<HiringPost>) {
+fn rows(store: &Store, found_at: &mut Vec<Timestamp>) -> (Vec<Check>, Vec<DraftRow>, Vec<HiringPost>) {
     let postings: Vec<Posting> = store.postings().unwrap_or_default();
     let posts: Vec<HiringPost> = store.hiring_posts().unwrap_or_default();
+    *found_at = posts.iter().map(|post| post.found_at).collect();
     let posting_of = |link: &str| postings.iter().find(|posting| posting.link == link);
     let checks = store.checks().unwrap_or_default();
     let drafts: Vec<DraftRow> = store
@@ -348,6 +349,8 @@ pub struct OutreachView {
     drafts: Vec<DraftRow>,
     /// The hiring posts that have no draft, newest first.
     found: Vec<HiringPost>,
+    /// Discovery times include posts that already have a draft.
+    found_at: Vec<Timestamp>,
     /// What each hiring post's page showed when Maverick read it, by post link.
     readings: HashMap<String, linkedin::Post>,
     /// Every hiring post, by post link.
@@ -440,6 +443,7 @@ impl OutreachView {
             scorer_reads: HashMap::new(),
             drafts: Vec::new(),
             found: Vec::new(),
+            found_at: Vec::new(),
             readings: HashMap::new(),
             posts: HashMap::new(),
             selected: None,
@@ -549,7 +553,7 @@ impl OutreachView {
             .filter(|path| path.is_file())
             .and_then(|path| Store::open(path).ok());
         if let Some(store) = store {
-            (self.checks, self.drafts, self.found) = rows(&store);
+            (self.checks, self.drafts, self.found) = rows(&store, &mut self.found_at);
             self.readings = store.post_readings().unwrap_or_default();
             self.posts = store
                 .hiring_posts()
@@ -2505,6 +2509,38 @@ impl OutreachView {
             .into_any_element()
     }
 
+    pub fn open_section(&mut self, section: PostsSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.query = Search::default();
+        self.show_section(section, cx);
+    }
+
+    pub fn dashboard_counts(&self, since: Timestamp) -> (usize, Vec<&DraftRow>, usize) {
+        let drafted = self
+            .drafts
+            .iter()
+            .filter(|row| {
+                matches!(row.draft.about, About::Post(_)) && PostsSection::of(row.draft.status) == PostsSection::Drafted
+            })
+            .count()
+            + self
+                .found
+                .iter()
+                .filter(|post| PostsSection::of(post.outreach) == PostsSection::Drafted)
+                .count();
+        let sent = self
+            .drafts
+            .iter()
+            .filter(|row| {
+                row.draft.slot != Slot::Email
+                    && PostsSection::of(row.draft.status) == PostsSection::Sent
+                    && row.draft.updated_at >= since
+            })
+            .collect();
+        let found = self.found_at.iter().filter(|at| **at >= since).count();
+        (drafted, sent, found)
+    }
+
     fn show_section(&mut self, section: PostsSection, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
@@ -3775,6 +3811,8 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            let (drafted, sent, found) = view.read(cx).dashboard_counts(at);
+            assert_eq!((drafted, sent.len(), found), (2, 0, 3));
             // A draft waits on the user, so the tab opens on drafted.
             assert_eq!(view.read(cx).waiting(), 1);
             let switches = ["found", "drafted", "sent", "rejected"].map(|name| {

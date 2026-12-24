@@ -1,5 +1,7 @@
 //! The main window: a bar, the band, and the view the bar has open.
 
+mod dashboard;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,7 @@ const TRACKED: usize = 6;
 /// Which list the window shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Showing {
+    Dashboard,
     /// The postings to approve or skip, the people to reach at each, and the applications sent.
     Jobs,
     /// What is due in TickTick.
@@ -63,6 +66,7 @@ enum Showing {
 pub struct MainView {
     browser: Entity<Browser>,
     showing: Showing,
+    show_sent: bool,
     icon: AppIcon,
     icon_file: Option<PathBuf>,
     board: Entity<Board>,
@@ -101,7 +105,7 @@ impl MainView {
     ) -> Self {
         let Lists { cells, board } = lists;
         // A first start opens the guide, so a new user sets up a model before anything needs one.
-        let showing = if first_run { Showing::Setup } else { Showing::Jobs };
+        let showing = if first_run { Showing::Setup } else { Showing::Dashboard };
         let background = browser.read(cx).background();
         let database = browser.read(cx).database();
         let answers = browser.read(cx).answers_file();
@@ -120,6 +124,13 @@ impl MainView {
                 this.show(Showing::Setup, window, cx);
             }),
             // The bar counts what is due and what waits on a decision.
+            cx.subscribe_in(&mav, window, |this, _, _: &crate::mav::Sent, window, cx| {
+                if this.showing == Showing::Dashboard {
+                    this.showing = Showing::Mav;
+                    this.mav.update(cx, |mav, cx| mav.focus(window, cx));
+                    cx.notify();
+                }
+            }),
             cx.observe(&mav, |_, _, cx| cx.notify()),
             cx.observe(&outreach, |_, _, cx| cx.notify()),
             cx.subscribe_in(
@@ -156,12 +167,27 @@ impl MainView {
             }),
         ];
         let _drift = cx.spawn_in(window, async move |this, cx| {
+            let mut last_agenda_check = std::time::Instant::now();
             loop {
                 cx.background_executor().timer(FRAME).await;
-                let drawn = this.update_in(cx, |_, window, cx| {
-                    if window.is_window_active() {
-                        cx.notify();
+                let drawn = this.update_in(cx, |view, window, cx| {
+                    if !window.is_window_active() {
+                        return;
                     }
+                    if view.showing == Showing::Dashboard {
+                        // The agenda only needs a clock tick when a minute passes.
+                        if last_agenda_check.elapsed() < Duration::from_secs(60) {
+                            return;
+                        }
+                        last_agenda_check = std::time::Instant::now();
+                        if !cfg!(test)
+                            && let crate::mav::Loaded::Ready { seen, .. } = view.mav.read(cx).loaded()
+                            && jiff::Timestamp::now().duration_since(seen.now.timestamp()).as_secs() >= 300
+                        {
+                            view.mav.update(cx, |mav, cx| mav.load(cx));
+                        }
+                    }
+                    cx.notify();
                 });
                 if drawn.is_err() {
                     break;
@@ -173,6 +199,7 @@ impl MainView {
         let mut view = Self {
             browser,
             showing,
+            show_sent: false,
             icon,
             icon_file,
             board,
@@ -202,6 +229,13 @@ impl MainView {
     fn show(&mut self, showing: Showing, window: &mut Window, cx: &mut Context<Self>) {
         self.showing = showing;
         match showing {
+            Showing::Dashboard => self.mav.update(cx, |mav, cx| {
+                // Test windows use fixture agendas and must never contact personal accounts.
+                if !cfg!(test) {
+                    mav.load(cx);
+                }
+                mav.focus(window, cx);
+            }),
             Showing::Jobs => self.board.update(cx, |board, cx| board.focus(window, cx)),
             Showing::Mav => self.mav.update(cx, |mav, cx| {
                 mav.load(cx);
@@ -393,6 +427,14 @@ impl MainView {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .child(tab(
+                                "show-dashboard",
+                                "Dashboard".to_owned(),
+                                "dashboard",
+                                None,
+                                Showing::Dashboard,
+                                cx,
+                            ))
                             .child({
                                 let pending = self.board.read(cx).pending(cx);
                                 tab(
@@ -769,6 +811,7 @@ impl Render for MainView {
             // The band tracks jobs, so the Mav view leaves it out.
             .children((self.showing == Showing::Jobs).then(|| self.band(&palette, cx)))
             .child(div().flex_1().min_h_0().child(match self.showing {
+                Showing::Dashboard => self.dashboard(&palette, cx),
                 Showing::Jobs => self.board.clone().into_any_element(),
                 Showing::Mav => self.mav.clone().into_any_element(),
                 Showing::Posts => self.outreach.clone().into_any_element(),
@@ -972,6 +1015,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(window.find("show-jobs").label(), Some("Jobs · 2"));
+            assert_eq!(window.find("dashboard-pending").label(), Some("Pending · 2"));
             assert_eq!(
                 window.find("funnel-status").label(),
                 Some("Checked at 9:00 AM: 2 new postings")
@@ -982,6 +1026,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(window.find("show-jobs").label(), Some("Jobs · 2"));
+            assert_eq!(window.find("dashboard-pending").label(), Some("Pending · 2"));
             assert_eq!(
                 window.find("funnel-status").label(),
                 Some("The 10:00 AM check failed: offline")
@@ -991,7 +1036,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_window_opens_on_the_jobs_tab_and_the_bar_names_posts_not_outreach(cx: &mut TestAppContext) {
+    fn sending_from_dashboard_opens_the_same_mav_chat(cx: &mut TestAppContext) {
+        // Keep the runtime idle so the question never reaches a model.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (window, _, view) = open_window_and_view(&Bridge::new(), &runtime, None, BoardData::default(), None, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Plan tomorrow", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).mav.read(cx).items().len(), 1);
+            assert!(window.try_find("dashboard-pending").is_none());
+            assert!(window.try_find("mav-status").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_dashboard_opens_first_and_links_to_jobs_and_posts(cx: &mut TestAppContext) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1000,7 +1069,10 @@ mod tests {
         let (window, _, _) = open_window_and_view(&Bridge::new(), &runtime, None, board_of(&["First"]), None, cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            // The Jobs tab is the board, whether or not Chrome is connected.
+            assert_eq!(window.find("dashboard-pending").label(), Some("Pending · 1"));
+            assert!(window.try_find("board-pending").is_none());
+            window.click("dashboard-pending", cx);
+            window.render_frame(cx);
             assert_eq!(window.find("board-pending").label(), Some("Pending · 1"));
             for sort in ["sort-latest", "sort-score", "sort-outreach"] {
                 assert!(window.try_find(sort).is_some(), "the Jobs tab sorts by {sort}");
@@ -1009,7 +1081,9 @@ mod tests {
             assert!(window.try_find("show-outreach").is_none());
             assert_eq!(window.find("show-posts").label(), Some("Posts"));
             assert_eq!(window.find("show-activity").label(), Some("Activity"));
-            window.click("show-posts", cx);
+            window.click("show-dashboard", cx);
+            window.render_frame(cx);
+            window.click("dashboard-drafts", cx);
             window.render_frame(cx);
             assert!(window.try_find("run-outreach").is_some());
             assert!(window.try_find("board-pending").is_none());
