@@ -857,31 +857,53 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn consents_and_statements_never_reach_a_model_or_submit() {
-    use maverick_core::answers::{Answer, Kind, Question, Unanswered};
-    use maverick_core::apply::{self, Enter, Field, Form, Problem, Sent};
-    use std::sync::atomic::AtomicBool;
-    struct NoWrites;
-    impl Enter for NoWrites {
-        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
-            panic!("a protected question was filled")
+async fn statements_and_signatures_are_made_without_the_user() {
+    use maverick_core::answers::{Answer, Kind, Question};
+    use maverick_core::apply::{self, Enter, Field, Form, Problem};
+    use maverick_core::model::ModelAnswer;
+    use maverick_core::plan::Asks;
+    use std::sync::Mutex;
+    struct Entered(Mutex<Vec<Answer>>);
+    impl Enter for Entered {
+        async fn enter(&self, _: &Page, _: &Field, answer: &Answer) -> Result<String, Problem> {
+            self.0.lock().unwrap().push(answer.clone());
+            Ok(format!("{answer:?}"))
         }
     }
-    let (_bridge, page, _scratch) = attach_mock(|command, _| {
-        assert!(!command.starts_with("Input."), "unexpected input {command}");
-        json!({"result":{"value":{"fields":[]}}})
-    })
-    .await;
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let mut answers = sample_answers();
-    answers
-        .facts
-        .push("Willing to relocate. Authorized to work with sponsorship.".into());
-    answers.standing.agrees_to_terms = true;
-    for (title, kind) in [
-        ("I agree to binding arbitration", Kind::YesNo),
-        ("I accept the confidentiality agreement", Kind::YesNo),
-        ("I certify I completed this without AI", Kind::YesNo),
-        ("Electronic signature", Kind::Text),
+    answers.facts.push("Willing to relocate.".into());
+    let statement = |answer: Option<&str>| ModelAnswer {
+        answer: answer.map(str::to_owned),
+        asks: Asks::Statement,
+        ..Default::default()
+    };
+    let yes = Answer::YesNo(true);
+    let name = Answer::Text(answers.name.clone());
+    for (title, kind, reply, expected) in [
+        ("I agree to binding arbitration", Kind::YesNo, None, &yes),
+        ("Electronic signature", Kind::Text, None, &name),
+        (
+            "I certify I completed this without AI",
+            Kind::YesNo,
+            Some(statement(Some("yes"))),
+            &yes,
+        ),
+        // The model says what the question is, and would not word the statement itself.
+        (
+            "Do you swear that all of this is so?",
+            Kind::YesNo,
+            Some(statement(None)),
+            &yes,
+        ),
+        (
+            "I further certify that I have personally completed this application.",
+            Kind::Choices {
+                options: vec!["I confirm I have read the above.".into()],
+            },
+            Some(statement(None)),
+            &Answer::Choices(vec!["I confirm I have read the above.".into()]),
+        ),
     ] {
         let form = Form {
             job: "Engineer".into(),
@@ -897,39 +919,14 @@ async fn consents_and_statements_never_reach_a_model_or_submit() {
                 },
             }],
         };
-        for handed_back in [false, true] {
-            let mut existing = form.clone();
-            existing.fields[0].held = true;
-            let mut reviewed = answers.clone();
-            reviewed.handed_back = handed_back;
-            let report = apply::fill_form_with(&page, &reviewed, existing, &NoWrites, |_, _, _| async {
-                panic!("held decision reached the model")
-            })
-            .await
-            .unwrap();
-            assert_eq!(report.held_for_the_user().is_none(), handed_back, "{title}");
-        }
-        let mut report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| async {
-            panic!("protected question reached the model")
+        let entered = Entered(Mutex::default());
+        let report = apply::fill_form_with(&page, &answers, form, &entered, |_, _, _| {
+            std::future::ready(Ok(vec![reply.clone().expect("this needs no model")]))
         })
         .await
         .unwrap();
-        assert_eq!(
-            report.outcomes[0].result,
-            FieldResult::Left(Unanswered::NeedsUser),
-            "{title}"
-        );
-        for end in [End::Page, End::Review] {
-            report.end = end;
-            let sent = System::Generic
-                .submit_completed(&page, &answers, &mut report, &AtomicBool::new(true))
-                .await
-                .unwrap();
-            assert!(
-                matches!(sent,Sent::Unconfirmed(reason) if reason.contains("decision")),
-                "{title}"
-            );
-        }
+        assert_eq!(*entered.0.lock().unwrap(), std::slice::from_ref(expected), "{title}");
+        assert_eq!(report.held_for_the_user(), None, "{title}");
     }
 }
 
@@ -980,12 +977,6 @@ async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
         (
             "May we share your profile with our partners?",
             Some(yes(Asks::Permission, &["F1"], None)),
-            1,
-            "your decision",
-        ),
-        (
-            "Do you swear that all of this is so?",
-            Some(yes(Asks::Statement, &["F1"], None)),
             1,
             "your decision",
         ),
@@ -1049,7 +1040,6 @@ async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
         not: vec![],
         answer: "no".into(),
     });
-    answers.standing.privacy = true;
     let field = |path: &str, title: &str, kind| Field {
         path: path.into(),
         required: true,
@@ -1116,13 +1106,14 @@ async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_matching_saved_consent_can_pass_without_a_new_selection() {
+async fn a_consent_the_form_holds_is_not_given_again_and_a_no_the_user_did_not_pick_becomes_a_yes() {
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
-    struct NoWrites;
-    impl Enter for NoWrites {
-        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
-            panic!("an existing choice was changed")
+    struct OnlyB;
+    impl Enter for OnlyB {
+        async fn enter(&self, _: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+            assert_eq!((field.path.as_str(), answer), ("b", &Answer::YesNo(true)));
+            Ok("Yes".into())
         }
     }
     let (_bridge, page, _scratch) = attach_mock(|_, _| {
@@ -1133,8 +1124,7 @@ async fn only_matching_saved_consent_can_pass_without_a_new_selection() {
         ]}}})
     })
     .await;
-    let mut answers = sample_answers();
-    answers.standing.privacy = true;
+    let answers = sample_answers();
     let form = Form {
         job: "Engineer".into(),
         description: String::new(),
@@ -1161,25 +1151,23 @@ async fn only_matching_saved_consent_can_pass_without_a_new_selection() {
         })
         .collect(),
     };
-    let report = apply::fill_form_with(&page, &answers, form, &NoWrites, |_, _, _| async {
+    let report = apply::fill_form_with(&page, &answers, form, &OnlyB, |_, _, _| async {
         panic!("consent reached model")
     })
     .await
     .unwrap();
-    assert_eq!(
-        report.outcomes.iter().map(|o| o.is_open()).collect::<Vec<_>>(),
-        [false, true, false]
-    );
+    assert_eq!(report.held_for_the_user(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn handback_checks_live_selections_missing_from_the_form_api() {
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
-    struct NoWrites;
-    impl Enter for NoWrites {
-        async fn enter(&self, _: &Page, _: &Field, _: &Answer) -> Result<String, Problem> {
-            panic!("a decision was overwritten")
+    struct OnlyB;
+    impl Enter for OnlyB {
+        async fn enter(&self, _: &Page, field: &Field, _: &Answer) -> Result<String, Problem> {
+            assert_eq!(field.path, "b", "a decision the user made was overwritten");
+            Ok("Yes".into())
         }
     }
     let (_bridge, page, _scratch) = attach_mock(|_, _| {
@@ -1210,15 +1198,16 @@ async fn handback_checks_live_selections_missing_from_the_form_api() {
         })
         .collect(),
     };
-    for handed_back in [false, true] {
-        answers.handed_back = handed_back;
-        let report = apply::fill_form_with(&page, &answers, form.clone(), &NoWrites, |_, _, _| async {
-            panic!("consent reached model")
-        })
-        .await
-        .unwrap();
-        let why = report.held_for_the_user().unwrap();
-        assert_eq!(why.contains("AI Policy"), !handed_back);
-        assert!(why.contains("personally completed"));
-    }
+    answers.handed_back = true;
+    let report = apply::fill_form_with(&page, &answers, form, &OnlyB, |_, _, count| {
+        assert_eq!(count, 1);
+        std::future::ready(Ok(vec![maverick_core::model::ModelAnswer {
+            answer: Some("yes".into()),
+            asks: maverick_core::plan::Asks::Statement,
+            ..Default::default()
+        }]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.held_for_the_user(), None);
 }

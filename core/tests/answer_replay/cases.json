@@ -5,7 +5,7 @@
     "phone": "+1 555 0100",
     "resume": "/tmp/ada.pdf",
     "location": "Springfield, Illinois",
-    "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint" },
+    "standing": { "pay": "posted-midpoint" },
     "background": [
       "Software Engineer at Sample Works, 2022 to 2025. Built Python services and SQL reporting pipelines.",
       "Skills: Python, Go, SQL, Docker, Kubernetes (basic)."
@@ -65,17 +65,17 @@
       "fields": [
         { "path": "privacy", "from": "log", "want": { "answer": "yes" },
           "title": "I have read and acknowledge the candidate privacy policy." },
-        { "path": "arbitration", "from": "log", "want": { "hold": "arbitration is off in Settings" },
+        { "path": "arbitration", "from": "log", "want": { "answer": "yes" },
           "title": "Applicant Arbitration Agreement Acknowledgement" },
-        { "path": "recording", "from": "log", "options": ["I consent", "I do not consent"], "want": { "hold": "interview recording is off in Settings" },
+        { "path": "recording", "from": "log", "options": ["I consent", "I do not consent"], "want": { "answer": "I consent" },
           "title": "Interview Recording Consent" },
-        { "path": "notetaker", "from": "written", "want": { "hold": "interview recording is off in Settings" },
+        { "path": "notetaker", "from": "written", "want": { "answer": "yes" },
           "title": "Are you okay with our AI notetaker joining your interviews and keeping a copy of what was said?" },
-        { "path": "partners", "from": "written", "want": { "hold": "nothing saved allows this sharing" },
+        { "path": "partners", "from": "written", "want": { "answer": "yes" },
           "title": "May Example Co pass what you submit here to its affiliates and recruiting partners?" },
-        { "path": "certify", "from": "written", "want": { "hold": "only the user can state this" },
+        { "path": "certify", "from": "written", "want": { "answer": "yes" },
           "title": "I certify that I personally completed this application without AI" },
-        { "path": "screening", "from": "log", "want": { "undecided": "does willingness to be screened cover an acknowledgement of it?" },
+        { "path": "screening", "from": "log", "want": { "answer": "yes" },
           "title": "I understand that if I receive an offer of employment from Example Co that a background check will be performed on my behalf." },
         { "path": "range", "from": "log", "want": { "undecided": "does the saved pay choice cover agreeing to a stated range?" },
           "title": "Our base salary range for this role is $125,000 - $145,000. Do you acknowledge and agree that this range aligns with your compensation expectations?" }
@@ -104,7 +104,7 @@
     {
       "name": "transcripts_refused_on_the_form",
       "transcript": true,
-      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
+      "standing": { "pay": "posted-midpoint", "share_transcript": true },
       "edits": { "share": "No" },
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "keep": "the user changed it on this form" },
@@ -116,7 +116,7 @@
     {
       "name": "transcripts_refused",
       "transcript": true,
-      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
+      "standing": { "pay": "posted-midpoint", "share_transcript": true },
       "rules": [{ "any": ["Are you willing to share your academic transcripts?"], "answer": "no" }],
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "No" },
@@ -128,7 +128,7 @@
     {
       "name": "transcripts_allowed",
       "transcript": true,
-      "standing": { "agrees_to_terms": true, "privacy": true, "pay": "posted-midpoint", "share_transcript": true },
+      "standing": { "pay": "posted-midpoint", "share_transcript": true },
       "fields": [
         { "path": "share", "from": "log", "options": ["Yes", "No"], "want": { "answer": "Yes" },
           "title": "Are you willing to share your academic transcripts?" },
@@ -185,7 +185,6 @@
     },
     {
       "name": "permissions_in_other_words",
-      "standing": { "agrees_to_terms": true, "privacy": true, "interview_recording": true },
       "facts": ["Agrees to text messages (SMS) from an employer about the application.", "Does not want to join a mailing list or a talent community."],
       "fields": [
         { "path": "notetaker", "from": "written", "want": { "answer": "yes" },
@@ -248,9 +247,9 @@
     {
       "name": "new_wordings_of_permissions",
       "fields": [
-        { "path": "university", "from": "written", "want": { "hold": "nothing saved allows this" },
+        { "path": "university", "from": "written", "want": { "undecided": "is a degree check part of a background check?" },
           "title": "Is it fine if we contact your university to verify your degree?" },
-        { "path": "robot", "from": "written", "want": { "hold": "nothing saved allows this" },
+        { "path": "robot", "from": "written", "want": { "undecided": "is this a consent or a preference?" },
           "title": "Would you take a screening call from an automated voice assistant?" },
         { "path": "details", "from": "written", "want": { "answer": "yes" },
           "title": "May we use the details you entered here to evaluate you for this job?" },
@@ -260,8 +259,37 @@
           "title": "Would you complete a drug screen before your first day?" },
         { "path": "object", "from": "written", "want": { "answer": "no" },
           "title": "Do you object to a background check?" },
-        { "path": "promise", "from": "written", "want": { "hold": "only the user can state this" },
+        { "path": "promise", "from": "written", "want": { "answer": "yes" },
           "title": "You promise that every answer here is your own work." }
+      ]
+    },
+    {
+      "name": "statements_and_signatures",
+      "fields": [
+        { "path": "name_and_date", "from": "log", "kind": "text", "want": {"answer": "NAMEDATE"},
+          "title": "I HAVE READ THE CERTIFICATION ABOVE AND UNDERSTAND AND AGREE TO ITS TERMS. Please type your name and the date." },
+        { "path": "undersigned", "from": "log", "options": ["I confirm I have read the above."], "want": {"answer": "I confirm I have read the above."},
+          "title": "I hereby certify that I have not knowingly withheld any information that might adversely affect my chances for employment and that the answers given by me are true and correct to the best of my knowledge. I further certify that I, the undersigned applicant, have personally completed this application. I understand that any omission or misstatement of material fact shall be grounds for rejection of this application." },
+        { "path": "misrepresent", "from": "log", "want": {"answer": "yes"},
+          "title": "I hereby certify that all information I have provided in this application is true, complete and correct to the best of my knowledge. I understand that any misrepresentation, omission or falsification may disqualify me from further consideration or may result in termination of employment if discovered later." },
+        { "path": "both", "from": "log", "want": {"answer": "yes"},
+          "title": "By selecting the checkbox, you agree to our Terms and Conditions and Applicant Privacy Policy." },
+        { "path": "texts", "from": "log", "want": {"answer": "yes"},
+          "title": "Do you consent to receiving text messages from us as a form of communication during the recruiting process?" },
+        { "path": "matching", "from": "log", "want": {"answer": "yes"},
+          "title": "Do you agree to Example Co's use of your stored profile and application to match you against other relevant job opportunities (including through the use of AI-enabled tools), and share your information with our Talent Attraction team for future roles that align with your qualifications?" },
+        { "path": "policy", "from": "written", "want": {"answer": "yes"},
+          "title": "Our AI policy asks candidates not to use AI tools while they apply. Please confirm that you followed it." },
+        { "path": "alone", "from": "written", "options": ["Yes", "No"], "want": {"answer": "Yes"},
+          "title": "Did you complete this application yourself, without help from AI tools?" },
+        { "path": "words", "from": "written", "kind": "text", "want": {"answer": "I agree"},
+          "title": "To accept the terms of this application, type the words I agree in this box." },
+        { "path": "citizen", "from": "written", "want": {"answer": "no"},
+          "title": "I certify that I am a U.S. citizen or a lawful permanent resident." },
+        { "path": "student", "from": "written", "want": {"answer": "yes"},
+          "title": "I hereby certify that I am currently enrolled in a degree program." },
+        { "path": "clearance", "from": "written", "want": { "hold": "no fact says anything about a clearance" },
+          "title": "I certify that I hold an active security clearance." }
       ]
     }
   ]

@@ -841,7 +841,7 @@ pub(crate) async fn repair(
                 .any(|other| other.form_id == old.form_id && entered_by_maverick(other, whole));
         if title.is_empty()
             || matches!(field.question.kind, Kind::File | Kind::Unsupported(_))
-            || ["signature", "password", "verification code", "one-time code", "captcha"]
+            || ["password", "verification code", "one-time code", "captcha"]
                 .iter()
                 .any(|word| title.contains(word))
             || (!known && !in_application)

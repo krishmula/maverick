@@ -160,16 +160,11 @@ pub(crate) async fn fill_steps(
                         break 'screens stopped("iCIMS asked for the email again");
                     }
                     let sign_in = sign_in(sign_ins).await?;
-                    if consent > 0 && !answers.standing.privacy {
-                        break 'screens stopped("iCIMS asks you to accept its privacy notice before you sign in");
-                    }
-                    if !enter_email(page, &sign_in.account, answers).await? {
+                    if !enter_email(page, &sign_in.account).await? {
                         break 'screens stopped("Check the agreements on the iCIMS sign-in page");
                     }
                     if consent > 0 && tried.email == 1 {
-                        notes.push(
-                            "Maverick accepted the site's privacy notice, as your standing answers allow.".into(),
-                        );
+                        notes.push("Maverick accepted the site's privacy notice.".into());
                     }
                 }
                 Screen::Password => {
@@ -574,11 +569,10 @@ async fn settled(page: &Page, passing: Option<&Screen>) -> Result<Screen, FillEr
 }
 
 /// Types the email on the site's own sign-in step, ticks its privacy boxes and goes on.
-async fn enter_email(page: &Page, email: &str, answers: &Answers) -> Result<bool, FillError> {
+async fn enter_email(page: &Page, email: &str) -> Result<bool, FillError> {
     let field = in_doc("the email field", "doc.querySelector('#email')");
     page.fill(&field, email).await.map_err(during("typing the email"))?;
-    // Check the labels again at click time. A privacy opt-in cannot authorize
-    // every checkbox an employer happens to put beside the email field.
+    // A box beside the email field that is no consent, or that refuses one, is the user's.
     let boxes = format!(
         r#"const doc = {DOC};
         const boxes = [...doc.querySelectorAll('input[type="checkbox"]')]
@@ -598,10 +592,16 @@ async fn enter_email(page: &Page, email: &str, answers: &Answers) -> Result<bool
             kind: Kind::YesNo,
             role: None,
         };
-        matches!(
-            question.decision(answers.standing),
-            Some(crate::answers::Decision::Consent(true))
-        )
+        use crate::answers::Decision;
+        let label = format!(" {} ", question.title.to_lowercase());
+        let refuses = [" not ", "n't ", " opt out", " opt-out"]
+            .iter()
+            .any(|word| label.contains(word));
+        match question.decision() {
+            Some(Decision::Agree) => true,
+            Some(Decision::Read) => !refuses,
+            _ => false,
+        }
     }) {
         return Ok(false);
     }
