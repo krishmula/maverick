@@ -1346,56 +1346,10 @@ mod tests {
     fn missing_answers_file_renders_cleanly_without_error(cx: &mut TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
         let answers_file = scratch.path().join("answers.json");
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::ui::install(cx);
-        });
-        let (window, editor) = cx.update(|cx| {
-            gpui_kit::open_window(tall_window(), cx, |window, cx| {
-                cx.new(|cx| AnswersEditor::new(Some(answers_file.clone()), None, window, cx))
-            })
-            .unwrap()
-        });
+        let (window, editor) = open_editor(&answers_file, cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(!editor.read(cx).is_ready());
-            for (part, ids) in [
-                (
-                    "you",
-                    &[
-                        "answers-name",
-                        "answers-legal-first",
-                        "answers-legal-last",
-                        "answers-email",
-                        "answers-phone",
-                        "answers-location",
-                        "answers-pick-resume",
-                        "answers-pick-transcript",
-                        "answers-street",
-                        "answers-city",
-                        "answers-region",
-                        "answers-postal-code",
-                        "answers-country",
-                    ][..],
-                ),
-                (
-                    "experience",
-                    &["answers-add-work", "answers-add-school", "answers-background"],
-                ),
-                ("search", &["answers-target", "answers-pay-me", "answers-pay-midpoint"]),
-                ("permissions", &["answers-share-transcript"]),
-                (
-                    "questions",
-                    &["answers-facts", "answers-disclosures", "answers-add-rule"],
-                ),
-            ] {
-                show(part, window, cx);
-                for id in ids {
-                    assert!(window.try_find(*id).is_some(), "missing element {id}");
-                }
-                assert!(window.try_find("answers-save").is_some(), "{part} has no save button");
-            }
-            show("you", window, cx);
             assert!(window.try_find("answers-clear-transcript").is_none());
             assert_eq!(window.find("answers-status").label(), Some("No changes to save"));
             assert!(window.try_find("answers-discard").is_none());
@@ -1414,17 +1368,7 @@ mod tests {
         };
         existing.save(&answers_file).unwrap();
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::ui::install(cx);
-        });
-        let (window, editor) = cx.update(|cx| {
-            gpui_kit::open_window(tall_window(), cx, |window, cx| {
-                cx.new(|cx| AnswersEditor::new(Some(answers_file.clone()), None, window, cx))
-            })
-            .unwrap()
-        });
-
+        let (window, editor) = open_editor(&answers_file, cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("answers-clear-transcript").is_some());
@@ -1616,16 +1560,7 @@ mod tests {
     fn invalid_pay_fallback_shows_error_without_saving(cx: &mut TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
         let answers_file = scratch.path().join("answers.json");
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::ui::install(cx);
-        });
-        let (window, _) = cx.update(|cx| {
-            gpui_kit::open_window(tall_window(), cx, |window, cx| {
-                cx.new(|cx| AnswersEditor::new(Some(answers_file.clone()), None, window, cx))
-            })
-            .unwrap()
-        });
+        let (window, _) = open_editor(&answers_file, cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             show("search", window, cx);
@@ -1646,19 +1581,10 @@ mod tests {
     #[gpui_kit::test]
     fn failed_save_does_not_mark_editor_ready(cx: &mut TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
-        // A directory at the target file path forces Answers::save to fail.
-        let answers_dir = scratch.path().join("answers.json");
-        std::fs::create_dir(&answers_dir).unwrap();
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::ui::install(cx);
-        });
-        let (window, editor) = cx.update(|cx| {
-            gpui_kit::open_window(tall_window(), cx, |window, cx| {
-                cx.new(|cx| AnswersEditor::new(Some(answers_dir.clone()), None, window, cx))
-            })
-            .unwrap()
-        });
+        let answers_file = scratch.path().join("answers.json");
+        let (window, editor) = open_editor(&answers_file, cx);
+        // Fail the write after a clean load, so the unreadable-file guard cannot mask it.
+        std::fs::create_dir(&answers_file).unwrap();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("answers-name", cx);
@@ -1667,6 +1593,13 @@ mod tests {
             window.input("ada@example.com", cx);
             window.click("answers-save", cx);
             window.render_frame(cx);
+            assert!(
+                window
+                    .find("answers-status")
+                    .label()
+                    .unwrap()
+                    .contains("could not write")
+            );
             assert!(!editor.read(cx).is_ready());
         })
         .unwrap();

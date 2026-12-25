@@ -39,7 +39,7 @@ pub struct Applied {
 
 /// How often a filled form is checked for a submission. The watch lasts as long as the tab, and
 /// checks a fifth as often once the tab has waited a while.
-const SUBMIT_CHECK_GAP: Duration = Duration::from_secs(2);
+const SUBMIT_CHECK_GAP: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 const SUBMIT_SLOW_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How many entries of the activity log the window holds.
 const ACTIVITY_SHOWN: usize = 2000;

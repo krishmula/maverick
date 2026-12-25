@@ -2552,16 +2552,6 @@ mod tests {
             assert!(window.try_find("google-count").is_some());
             window.click("settings-stats", cx);
             view.update(cx, |view, _| {
-                view.stats = Some(Ok(maverick_core::stats::DayStats {
-                    jobs_by_source: vec![("Notify.careers".into(), 12), ("Simplify".into(), 3)],
-                    approved: 2,
-                    posts_found: 9,
-                    posts_in_found: 4,
-                    posts_poster_elsewhere: 5,
-                    ..Default::default()
-                }));
-            });
-            view.update(cx, |view, _| {
                 view.quiet = vec![maverick_core::stats::QuietSource {
                     source: "Notify.careers".into(),
                     last: "2026-11-29T18:10:18Z".parse().unwrap(),
