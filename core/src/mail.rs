@@ -312,6 +312,35 @@ async fn found(
     Ok(all)
 }
 
+/// Every mail that matches the Gmail search `query` and arrived after `since`, in full.
+pub(crate) async fn received(
+    token: &crate::credentials::Password,
+    query: &str,
+    since: Timestamp,
+) -> Result<Vec<Value>, String> {
+    let search = format!(
+        "{MESSAGES}?maxResults=500&q={}",
+        crate::http::form_encoded(&format!("{query} after:{}", since.as_second()))
+    );
+    let mut messages = Vec::new();
+    let mut page = search.clone();
+    loop {
+        let listed = google::call(token, "GET", &page, None).await?;
+        for id in listed["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str())
+        {
+            messages.push(google::call(token, "GET", &format!("{MESSAGES}/{id}?format=full"), None).await?);
+        }
+        match listed["nextPageToken"].as_str() {
+            Some(next) => page = format!("{search}&pageToken={}", crate::http::form_encoded(next)),
+            None => return Ok(messages),
+        }
+    }
+}
+
 /// An outgoing email to save into Gmail's Drafts folder. Maverick never sends it directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmailDraft<'a> {
@@ -487,7 +516,7 @@ fn code(message: &Value) -> Option<String> {
 }
 
 /// Every text part of a message payload, decoded.
-fn body(part: &Value) -> String {
+pub(crate) fn body(part: &Value) -> String {
     let own = part["body"]["data"]
         .as_str()
         .filter(|_| part["mimeType"].as_str().is_some_and(|kind| kind.starts_with("text/")))
