@@ -4045,7 +4045,12 @@ mod tests {
         })
         .unwrap();
         wait_until("the error is saved", || {
-            Store::open(&database).unwrap().failures().unwrap()["https://simplify.jobs/p/1"].0 == Failure::Unfillable
+            Store::open(&database)
+                .unwrap()
+                .failures()
+                .unwrap()
+                .get("https://simplify.jobs/p/1")
+                .is_some_and(|(failure, _)| *failure == Failure::Unfillable)
         });
         cx.update_window(window, |_, window, cx| {
             window.click("mark-submitted", cx);
