@@ -13,7 +13,8 @@ use crate::mail;
 pub const SOURCE: &str = "Notify.careers";
 
 /// Notify also sends account emails, such as a password reset, from the same address.
-const QUERY: &str = r#"from:no-reply@notify.careers subject:"job posting""#;
+/// Gmail matches whole words, so the subject's singular and plural are both named.
+const QUERY: &str = "from:no-reply@notify.careers subject:job {subject:posting subject:postings}";
 
 /// A mail can reach Gmail a little after a newer one, so each pass looks back this much again.
 const OVERLAP: SignedDuration = SignedDuration::from_hours(1);
