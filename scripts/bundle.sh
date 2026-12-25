@@ -1,27 +1,31 @@
 #!/bin/sh
 # Builds a universal Maverick.app for Apple silicon and Intel, then packs it as a zip and a disk
-# image in target/dist.
+# image in target/dist. Pass prebuilt binary paths to skip compiling and only package them.
 set -eu
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -n 1)
-targets="aarch64-apple-darwin x86_64-apple-darwin"
-built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 dist=target/dist
 app="$dist/Maverick.app"
 
-if command -v rustup >/dev/null; then
-	rustup target add $targets
+if [ "$#" -eq 0 ]; then
+	targets="aarch64-apple-darwin x86_64-apple-darwin"
+	built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+	if command -v rustup >/dev/null; then
+		rustup target add $targets
+	fi
+	set --
+	for target in $targets; do
+		cargo build --release --locked -p maverick --target "$target"
+		set -- "$@" "$built/$target/release/maverick"
+	done
 fi
-set --
-for target in $targets; do
-	cargo build --release --locked -p maverick --target "$target"
-	set -- "$@" "$built/$target/release/maverick"
-done
 
 rm -rf "$dist"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create "$@" -output "$app/Contents/MacOS/maverick"
+lipo "$app/Contents/MacOS/maverick" -verify_arch arm64 x86_64
+chmod +x "$app/Contents/MacOS/maverick"
 cp assets/icon/Maverick.icns "$app/Contents/Resources/Maverick.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

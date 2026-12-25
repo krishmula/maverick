@@ -1,0 +1,46 @@
+name: Release cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - app/Cargo.toml
+      - core/Cargo.toml
+      - .github/workflows/release-cache.yml
+  schedule:
+    # Keep the main-branch release cache inside GitHub's 7-day eviction window
+    # and automatically warm it when a new Rust stable toolchain ships.
+    - cron: "0 6 */4 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: Warm release cache (${{ matrix.target }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}-${{ hashFiles('Cargo.toml') }}
+      - name: Build release dependencies (${{ matrix.target }})
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo build --release --locked -p maverick --target ${{ matrix.target }}

@@ -3,9 +3,8 @@ members = ["app", "core"]
 resolver = "3"
 
 [profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
+opt-level = 2
+lto = false
 panic = "abort"
 strip = true
 
