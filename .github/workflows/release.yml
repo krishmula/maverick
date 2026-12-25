@@ -5,23 +5,57 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  macos:
+  build:
+    name: Build (${{ matrix.target }})
     runs-on: macos-15
+    strategy:
+      fail-fast: true
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
       - name: Check the tag matches the app version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -n 1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match app version $version"; exit 1; }
-      - name: Build Maverick.app
-        run: scripts/bundle.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}-${{ hashFiles('Cargo.toml') }}
+          save-if: "false"
+      - name: Build maverick (${{ matrix.target }})
+        run: cargo build --release --locked -p maverick --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maverick-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/maverick
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package and publish
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: maverick-*
+          path: target/release-bins
+      - name: Bundle Maverick.app
+        run: |
+          scripts/bundle.sh \
+            target/release-bins/maverick-aarch64-apple-darwin/maverick \
+            target/release-bins/maverick-x86_64-apple-darwin/maverick
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
