@@ -505,6 +505,7 @@ pub fn application_mail(days: u32) -> Result<(), Box<dyn Error>> {
     for sorted in &preview.sorted {
         let group = match sorted.place {
             Place::Label(label) => format!("Archive under \"{label}\""),
+            Place::Archive => "Archive: used or expired sign-in codes".to_owned(),
             Place::Inbox(why) => format!("Leave in the inbox: {why}"),
         };
         groups.entry(group).or_default().push(sorted);

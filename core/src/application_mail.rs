@@ -24,6 +24,9 @@ use crate::providers::{self, Job};
 pub const CONFIRMATION_LABEL: &str = "Application Confirmation";
 pub const REJECTION_LABEL: &str = "Application Rejections";
 
+/// A sign-in code this old has been used or no longer works.
+const CODE_LIFE: Duration = Duration::from_secs(60 * 60);
+
 /// How many mails are fetched, and how many batches the model reads, at once.
 const FETCHES: usize = 6;
 const READS: usize = 3;
@@ -151,6 +154,8 @@ pub struct Mail {
 pub enum Place {
     /// Out of the inbox, under this Gmail label.
     Label(&'static str),
+    /// Out of the inbox, under no label.
+    Archive,
     Inbox(&'static str),
 }
 
@@ -211,15 +216,19 @@ struct Reading {
     title: Option<String>,
 }
 
-/// Where a mail goes when the rules and the model are put together.
-fn place(wording: &Wording, read: Option<Kind>) -> Place {
+/// Where a mail that arrived `age` ago goes when the rules and the model are put together.
+fn place(wording: &Wording, age: Duration, read: Option<Kind>) -> Place {
     let Wording::Application {
         confirms,
         rejects,
         asks,
     } = wording
     else {
-        return Place::Inbox("a sign-in code");
+        return if age >= CODE_LIFE {
+            Place::Archive
+        } else {
+            Place::Inbox("a sign-in code that may still be needed")
+        };
     };
     match read {
         None => Place::Inbox("the model could not read it"),
@@ -362,6 +371,7 @@ pub async fn preview(email: &str, days: u32, applications: &[Application]) -> Re
         .map(|(number, (mail, _))| (number, mail.clone()))
         .collect();
     let (readings, problems) = read_all(to_read).await;
+    let now = Timestamp::now();
     let sorted = related
         .into_iter()
         .enumerate()
@@ -373,7 +383,7 @@ pub async fn preview(email: &str, days: u32, applications: &[Application]) -> Re
                 .expect("the time zone database has Pacific time")
                 .date();
             Sorted {
-                place: place(&wording, read.map(|read| read.kind)),
+                place: place(&wording, age(mail.arrived, now), read.map(|read| read.kind)),
                 application: read
                     .filter(|read| read.kind != Kind::Other)
                     .and_then(|read| application(applications, read, arrived)),
@@ -386,6 +396,11 @@ pub async fn preview(email: &str, days: u32, applications: &[Application]) -> Re
         searched,
         problems,
     })
+}
+
+/// How long ago a mail arrived. Zero when its time is ahead of this computer's clock.
+fn age(arrived: Timestamp, now: Timestamp) -> Duration {
+    now.duration_since(arrived).try_into().unwrap_or_default()
 }
 
 async fn read_all(mails: Vec<(usize, Mail)>) -> (Vec<Reading>, Vec<String>) {
@@ -513,7 +528,7 @@ mod tests {
     }
 
     fn placed(subject: &str, text: &str, read: Kind) -> Place {
-        place(&wording(&mail(subject, text)), Some(read))
+        place(&wording(&mail(subject, text)), CODE_LIFE, Some(read))
     }
 
     #[test]
@@ -545,8 +560,11 @@ mod tests {
     #[test]
     fn mail_stays_when_the_checks_disagree_or_the_model_gave_nothing() {
         let confirms = wording(&mail("Application received", "Thanks for applying."));
-        assert!(matches!(place(&confirms, Some(Kind::Rejection)), Place::Inbox(_)));
-        assert!(matches!(place(&confirms, None), Place::Inbox(_)));
+        assert!(matches!(
+            place(&confirms, CODE_LIFE, Some(Kind::Rejection)),
+            Place::Inbox(_)
+        ));
+        assert!(matches!(place(&confirms, CODE_LIFE, None), Place::Inbox(_)));
     }
 
     #[test]
@@ -563,6 +581,17 @@ mod tests {
         assert_ne!(wording(&identity), Wording::Code);
         let alert = mail("12 new jobs for you", "Software Engineer at Example Co. Apply today.");
         assert_eq!(wording(&alert), Wording::Unrelated);
+    }
+
+    #[test]
+    fn a_code_is_archived_once_it_can_no_longer_be_needed() {
+        let code = wording(&mail("Confirm your identity", "Your one-time passcode is 123456."));
+        let sent = Timestamp::from_second(1_800_000_000).unwrap();
+        let after = |seconds| place(&code, age(sent, sent + Duration::from_secs(seconds)), None);
+        assert!(matches!(after(59 * 60), Place::Inbox(_)));
+        assert_eq!(after(60 * 60), Place::Archive);
+        let ahead = age(sent + Duration::from_secs(60), sent);
+        assert!(matches!(place(&code, ahead, None), Place::Inbox(_)));
     }
 
     #[test]
