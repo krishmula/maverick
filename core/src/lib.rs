@@ -28,6 +28,7 @@ pub mod linkedin;
 pub mod mail;
 pub mod mav;
 pub mod model;
+pub mod notify_mail;
 pub(crate) mod oracle;
 pub mod outreach;
 pub mod page;

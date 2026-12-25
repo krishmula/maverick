@@ -6,6 +6,7 @@ use jiff::Timestamp;
 
 use crate::intake;
 use crate::jobs::{Posting, Stage};
+use crate::notify_mail;
 use crate::score::{self, APPLY_READY, Profile, RUN_CAP};
 use crate::sheet::Session;
 use crate::store::Store;
@@ -22,8 +23,10 @@ pub fn in_hours(now: Timestamp) -> bool {
 /// What one pass did.
 #[derive(Debug)]
 pub struct Pass {
-    /// New postings intake added. `Err` when the pull failed; scoring still ran.
-    pub added: Result<usize, String>,
+    /// New postings intake added.
+    pub added: usize,
+    /// Why a source could not be read, one line each. Scoring still ran.
+    pub unread_sources: Vec<String>,
     pub duplicates: usize,
     pub skipped_by_rules: usize,
     pub scored: Vec<Posting>,
@@ -53,17 +56,14 @@ impl Pass {
 
     /// One line for a log or a status bar.
     pub fn summary(&self) -> String {
-        let added = match &self.added {
-            Ok(count) => format!("{count} new postings"),
-            Err(error) => format!("no new postings ({error})"),
-        };
         let failed = self
             .scored
             .iter()
             .filter(|posting| posting.stage == Stage::Found)
             .count();
         let mut line = format!(
-            "{added}; {} scored ({} apply-ready, {} to review)",
+            "{} new postings; {} scored ({} apply-ready, {} to review)",
+            self.added,
             self.scored.len() - failed,
             self.apply_ready().count(),
             self.to_review()
@@ -73,6 +73,9 @@ impl Pass {
         }
         if self.waiting > 0 {
             line.push_str(&format!("; {} wait for the next run", self.waiting));
+        }
+        for unread in &self.unread_sources {
+            line.push_str(&format!("; could not read {unread}"));
         }
         match &self.written {
             Some(Ok(count)) => line.push_str(&format!("; {count} written to the sheet")),
@@ -100,20 +103,32 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     };
 
     let known = Store::open(database).and_then(|store| store.postings()).map_err(said)?;
-    let pulled = intake::pull(&known, Timestamp::now(), profile.limits).await;
-    let added = match pulled {
-        Ok(found) => Ok(Store::open(database)
-            .and_then(|mut store| store.add_found(&found))
-            .map_err(said)?),
-        Err(error) => Err(error),
-    };
+    let now = Timestamp::now();
+    let mut found = Vec::new();
+    let mut unread_sources = Vec::new();
+    for (source, pulled) in [
+        (intake::SOURCE, intake::pull(&known, now, profile.limits).await),
+        (
+            notify_mail::SOURCE,
+            notify_mail::pull(&known, now, profile.limits).await,
+        ),
+    ] {
+        match pulled {
+            Ok(postings) => found.extend(postings),
+            Err(error) => unread_sources.push(format!("{source} ({error})")),
+        }
+    }
+    let added = Store::open(database)
+        .and_then(|mut store| store.add_found(&found))
+        .map_err(said)?;
     if let (Some(session), Some(read)) = (&sheet, &snapshot) {
         // Every posting intake found goes into the sheet, including any an earlier pass could not add.
         let missing: Vec<Posting> = Store::open(database)
             .and_then(|store| store.postings())
             .map_err(said)?
             .into_iter()
-            .filter(|posting| posting.source == intake::SOURCE && !read.rows.contains_key(&posting.link))
+            .filter(|posting| [intake::SOURCE, notify_mail::SOURCE].contains(&posting.source.as_str()))
+            .filter(|posting| !read.rows.contains_key(&posting.link))
             .collect();
         if !missing.is_empty() {
             session.append_found(read, &missing).await?;
@@ -165,6 +180,7 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     };
     Ok(Pass {
         added,
+        unread_sources,
         duplicates: plan.duplicates.len(),
         skipped_by_rules: plan.skipped.len(),
         scored,
@@ -197,7 +213,8 @@ mod tests {
             sponsorship: None,
         };
         let pass = Pass {
-            added: Ok(3),
+            added: 3,
+            unread_sources: Vec::new(),
             duplicates: 0,
             skipped_by_rules: 0,
             scored: vec![
@@ -215,7 +232,8 @@ mod tests {
             "3 new postings; 3 scored (1 apply-ready, 1 to review); 1 could not be scored; 2 wait for the next run"
         );
         let failed_pull = Pass {
-            added: Err("GitHub answered the Simplify list with status 503".into()),
+            added: 0,
+            unread_sources: vec!["Simplify (GitHub answered the Simplify list with status 503)".into()],
             scored: Vec::new(),
             waiting: 0,
             written: Some(Ok(4)),
@@ -223,8 +241,8 @@ mod tests {
         };
         assert_eq!(
             failed_pull.summary(),
-            "no new postings (GitHub answered the Simplify list with status 503); 0 scored (0 apply-ready, 0 to review); \
-             4 written to the sheet"
+            "0 new postings; 0 scored (0 apply-ready, 0 to review); \
+             could not read Simplify (GitHub answered the Simplify list with status 503); 4 written to the sheet"
         );
     }
 
