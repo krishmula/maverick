@@ -11,15 +11,6 @@ use crate::score::{self, APPLY_READY, Profile, RUN_CAP};
 use crate::sheet::Session;
 use crate::store::Store;
 
-/// The run happens from 8 AM until 11 PM Pacific time, when the user can act on what it finds.
-pub fn in_hours(now: Timestamp) -> bool {
-    let hour = now
-        .in_tz("America/Los_Angeles")
-        .expect("the time zone database has Pacific time")
-        .hour();
-    (8..23).contains(&hour)
-}
-
 /// What one pass did.
 #[derive(Debug)]
 pub struct Pass {
@@ -244,15 +235,5 @@ mod tests {
             "0 new postings; 0 scored (0 apply-ready, 0 to review); \
              could not read Simplify (GitHub answered the Simplify list with status 503); 4 written to the sheet"
         );
-    }
-
-    #[test]
-    fn the_run_keeps_to_daytime_pacific_hours() {
-        // 2026-11-22 is in standard time, eight hours behind UTC.
-        let at = |utc: &str| in_hours(utc.parse().unwrap());
-        assert!(!at("2026-11-22T15:59:00Z"));
-        assert!(at("2026-11-22T16:00:00Z"));
-        assert!(at("2026-11-23T06:59:00Z"));
-        assert!(!at("2026-11-23T07:00:00Z"));
     }
 }
