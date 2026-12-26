@@ -553,11 +553,10 @@ impl MainView {
         self._funnel = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(FIRST_PASS).await;
             loop {
-                if let Some(refreshed) = funnel.pass().await {
-                    let shown = this.update_in(cx, |this, window, cx| this.refresh(refreshed, window, cx));
-                    if shown.is_err() {
-                        break;
-                    }
+                let refreshed = funnel.pass().await;
+                let shown = this.update_in(cx, |this, window, cx| this.refresh(refreshed, window, cx));
+                if shown.is_err() {
+                    break;
                 }
                 cx.background_executor().timer(BETWEEN_PASSES).await;
             }
