@@ -1600,54 +1600,61 @@ pub fn build_form(
     }
 }
 
-/// Infers `Role` for every field in DOM order, indexing single and repeated Work/Education blocks
-/// cleanly into `Role::Work(i, ...)` and `Role::School(i, ...)`.
+/// Infers `Role` for every field in DOM order. Repeated blocks count up from the user's latest job
+/// or school: `Role::Work(0, ...)`, `Role::Work(1, ...)` and so on.
 fn infer_roles_for_snapshot(snapshot: &Snapshot) -> Vec<Option<Role>> {
-    let mut work_counts: HashMap<u8, usize> = HashMap::new();
-    let mut school_counts: HashMap<u8, usize> = HashMap::new();
+    let (mut jobs, mut schools) = (Blocks::default(), Blocks::default());
     snapshot
         .fields
         .iter()
         .map(|field| {
+            let label = normalize(&field.label);
             if let Some(part) = infer_work_part(field) {
-                let tag = work_part_tag(part);
-                let index = work_counts.entry(tag).or_default();
-                let assigned = Role::Work(*index, part);
-                *index += 1;
-                return Some(assigned);
+                // A block can ask for the company as "Current company" and the next as "Company".
+                let asks = match part {
+                    WorkPart::Company => "company",
+                    _ => &label,
+                };
+                let current = matches!(label.as_str(), "current company" | "current employer");
+                return Some(Role::Work(jobs.place(asks, &field.section, current), part));
             }
             if let Some(part) = infer_school_part(field) {
-                let tag = school_part_tag(part);
-                let index = school_counts.entry(tag).or_default();
-                let assigned = Role::School(*index, part);
-                *index += 1;
-                return Some(assigned);
+                return Some(Role::School(schools.place(&label, &field.section, false), part));
             }
             infer_role(field)
         })
         .collect()
 }
 
-fn work_part_tag(part: WorkPart) -> u8 {
-    match part {
-        WorkPart::Title => 0,
-        WorkPart::Company => 1,
-        WorkPart::Location => 2,
-        WorkPart::Current => 3,
-        WorkPart::From => 4,
-        WorkPart::To => 5,
-        WorkPart::Description => 6,
-    }
+/// Counts the work or education blocks of a form. A block ends where a question it already asked
+/// comes again. "Start month" and "Start year" are two questions of one block.
+#[derive(Default)]
+struct Blocks {
+    place: usize,
+    asked: HashSet<String>,
+    /// The section of a block that has asked only for the current company so far.
+    alone_in: Option<String>,
 }
 
-fn school_part_tag(part: SchoolPart) -> u8 {
-    match part {
-        SchoolPart::Name => 0,
-        SchoolPart::Degree => 1,
-        SchoolPart::Field => 2,
-        SchoolPart::Grade => 3,
-        SchoolPart::From => 4,
-        SchoolPart::To => 5,
+impl Blocks {
+    /// The place of the block that the question `asks` belongs to. `current` marks a question about
+    /// the current job, which can stand alone, outside every block.
+    fn place(&mut self, asks: &str, section: &str, current: bool) -> usize {
+        if self.alone_in.take().is_some_and(|alone| alone != section) {
+            self.asked.clear();
+        }
+        if self.asked.contains(asks) {
+            if current {
+                return 0;
+            }
+            self.place += 1;
+            self.asked.clear();
+        }
+        if current && self.asked.is_empty() {
+            self.alone_in = Some(section.to_owned());
+        }
+        self.asked.insert(asks.to_owned());
+        self.place
     }
 }
 
@@ -4159,6 +4166,113 @@ mod tests {
                 Some(Role::School(0, SchoolPart::Name)),
                 Some(Role::School(0, SchoolPart::Degree)),
             ]
+        );
+    }
+
+    fn work_answers(fields: &[(&str, &str)]) -> Vec<Option<Answer>> {
+        let answers: Answers = serde_json::from_str(
+            r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/tmp/ada.pdf",
+                 "rules": [],
+                 "work": [
+                    { "title": "Engineer", "company": "Example Robotics", "location": "Springfield", "from": "2023-06" },
+                    { "title": "Intern", "company": "Example Labs", "location": "Chicago", "from": "2022-01", "to": "2022-08" }
+                 ] }"#,
+        )
+        .unwrap();
+        let snapshot = Snapshot {
+            fields: fields
+                .iter()
+                .enumerate()
+                .map(|(at, (label, section))| ScannedField {
+                    id: format!("f{at}"),
+                    widget: "text".into(),
+                    label: (*label).into(),
+                    section: (*section).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        build_form(&snapshot, "Engineer", "", &HashMap::new())
+            .fields
+            .iter()
+            .map(|field| answers.answer(&field.question).ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_standalone_company_question_does_not_shift_the_work_block() {
+        let text = |text: &str| Some(Answer::Text(text.into()));
+        assert_eq!(
+            work_answers(&[
+                ("Current company", "Personal information"),
+                ("Job title", "Work Experience"),
+                ("Company", "Work Experience"),
+            ]),
+            [text("Example Robotics"), text("Engineer"), text("Example Robotics")]
+        );
+    }
+
+    #[test]
+    fn start_month_and_year_are_of_one_job() {
+        let section = "Work Experience";
+        let snapshot = Snapshot {
+            fields: ["Job title", "Start month", "Start year"]
+                .iter()
+                .enumerate()
+                .map(|(at, label)| ScannedField {
+                    id: format!("f{at}"),
+                    widget: "text".into(),
+                    label: (*label).into(),
+                    section: section.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let form = build_form(&snapshot, "Engineer", "", &HashMap::new());
+        let jobs: Vec<_> = form
+            .fields
+            .iter()
+            .map(|field| match field.question.role {
+                Some(Role::Work(place, _)) => place,
+                role => panic!("{role:?}"),
+            })
+            .collect();
+        assert_eq!(jobs, [0, 0, 0], "the job each field is about");
+    }
+
+    #[test]
+    fn work_blocks_count_up_when_a_question_comes_again() {
+        let text = |text: &str| Some(Answer::Text(text.into()));
+        let section = "Work Experience";
+        // The current job's block says "Current company", and has a city beside its location.
+        assert_eq!(
+            work_answers(&[
+                ("Current company", section),
+                ("Job title", section),
+                ("Location", section),
+                ("City", section),
+                ("Company", section),
+                ("Job title", section),
+            ]),
+            [
+                text("Example Robotics"),
+                text("Engineer"),
+                text("Springfield"),
+                text("Springfield"),
+                text("Example Labs"),
+                text("Intern"),
+            ]
+        );
+        // A question about the current job after the blocks is still about the first job.
+        assert_eq!(
+            work_answers(&[
+                ("Company", section),
+                ("Company", section),
+                ("Current employer", "Other questions")
+            ])[2],
+            text("Example Robotics")
         );
     }
 }
