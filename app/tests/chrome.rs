@@ -1007,6 +1007,52 @@ async fn workday_checks_only_the_terms_box() {
     );
 }
 
+/// A search list with no row spelled like the saved answer goes to the model, which picks a row.
+/// The applicant is made up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary, and asks the model for real"]
+async fn the_model_picks_from_a_workday_search_list_that_spells_the_answer_another_way() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let listed = "LinkedIn|LinkedIn Jobs|Employee Referral";
+    assert!(WORKDAY_PAGE.contains(listed));
+    let other = WORKDAY_PAGE.replace(
+        listed,
+        "Job Board - LinkedIn|LinkedIn Learning Course|Employee Referral",
+    );
+    let form = serve(Box::leak(other.into_boxed_str())).await;
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    page.navigate(&form).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "rules": [{ "any": ["how did you hear"], "answer": "LinkedIn" }],
+        "facts": ["Found this job on the LinkedIn job board."],
+    }))
+    .unwrap();
+    let job = workday::Job {
+        job: "Backend Engineer, Springfield".into(),
+        description: String::new(),
+    };
+    let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
+    let heard = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.title == "How Did You Hear About Us?")
+        .unwrap();
+    assert!(
+        matches!(&heard.result, FieldResult::Filled { shown, .. } if shown == "Job Board - LinkedIn"),
+        "{heard:?} {:?}",
+        report.model_problem
+    );
+}
+
 /// A reconstruction of the country fields of Workday's "My Information": see the comment at its
 /// top.
 const WORKDAY_COUNTRY: &str = include_str!("workday_country.html");

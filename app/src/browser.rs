@@ -665,9 +665,9 @@ impl Browser {
     }
 
     /// Hands a form that waits on the user back to Maverick, once the user did what it needed.
-    /// A form Maverick filled gets its Submit pressed, and the site decides. A form Maverick
-    /// stopped short of, as at a sign-in wall, is filled from where the tab is, and submitted
-    /// when nothing in it is left for the user.
+    /// A form Maverick filled to the end gets its Submit pressed, and the site decides. A form with
+    /// something left, as at a sign-in wall or after the model could not be asked, is filled from
+    /// where the tab is, and submitted when nothing in it is left for the user.
     pub fn finish(&mut self, address: &str, cx: &mut Context<Self>) {
         let Some(run) = self.queue.get(address) else {
             return;
@@ -678,10 +678,19 @@ impl Browser {
         let Some(system) = run.system() else {
             return;
         };
-        let filled = run
-            .report
-            .as_ref()
-            .is_some_and(|report| !matches!(report.end, apply::End::Stopped(_) | apply::End::MaybeSent(_)));
+        let filled = run.report.as_ref().is_some_and(|report| match report.end {
+            apply::End::Stopped(_) | apply::End::MaybeSent(_) => false,
+            apply::End::Page => !report.is_unfinished(),
+            apply::End::Review | apply::End::Sent => true,
+        });
+        // A form of one page describes its questions without what the tab holds, and the user may
+        // have changed an answer there.
+        let settled = match &run.report {
+            Some(report) if report.end == apply::End::Page => {
+                report.outcomes.iter().map(|outcome| outcome.title.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
         let title = run.title.clone();
         let entry = Activity::now(
             address,
@@ -709,7 +718,13 @@ impl Browser {
                 run.step = Step::Filling;
             }
             cx.notify();
-            self.run_fill(address.to_owned(), title, Target::HandedBack(tab), false, cx);
+            self.run_fill(
+                address.to_owned(),
+                title,
+                Target::HandedBack { tab, settled },
+                false,
+                cx,
+            );
             return;
         }
         if let Some(run) = self.queue.get_mut(address) {
@@ -846,7 +861,7 @@ impl Browser {
         );
         let handed_back = matches!(
             target,
-            Target::HandedBack(_)
+            Target::HandedBack { .. }
                 | Target::Unloaded {
                     refill: Refill::Submit,
                     ..
@@ -1148,7 +1163,11 @@ const REOPEN: &str = "Open the application to restore your answers and review it
 /// Where the form to fill is.
 enum Target {
     /// Let Maverick finish after the user completed the missing answers.
-    HandedBack(Tab),
+    HandedBack {
+        tab: Tab,
+        /// The questions an earlier fill read. A field that holds something keeps it.
+        settled: Vec<String>,
+    },
     Restore(Tab),
     /// Enter the answers the user gave away from the form. Its tab stays where it is.
     Answered {
@@ -1455,9 +1474,12 @@ async fn fill_form(
     // Read on every run, so an edit to the file counts at once.
     let mut answers = Answers::load_with_voice(&answers_file)?;
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
-    let handed_back = matches!(target, Target::HandedBack(_));
+    let handed_back = matches!(target, Target::HandedBack { .. });
+    if let Target::HandedBack { settled, .. } = &target {
+        answers.settled = settled.clone();
+    }
     let (mut tab, form, source) = match target {
-        Target::HandedBack(tab) | Target::Restore(tab) => {
+        Target::HandedBack { tab, .. } | Target::Restore(tab) => {
             let forward = Command::ActivateTab {
                 tab_id: tab.tab.id,
                 window_id: tab.tab.window_id,
@@ -1555,7 +1577,8 @@ async fn fill_form(
     if page
         .draft
         .as_ref()
-        .is_some_and(|draft| draft.restoring || !draft.edits.is_empty())
+        // The tab of a form handed back still holds the edits, and the user asked for the Submit.
+        .is_some_and(|draft| draft.restoring || !handed_back && !draft.edits.is_empty())
     {
         may_submit.store(false, Ordering::SeqCst);
     }
@@ -2485,6 +2508,38 @@ mod tests {
             [ActivityKind::Decided, ActivityKind::Submitted, ActivityKind::Waits]
         );
         assert_eq!(logged[0].1, "You handed the form back to Maverick.");
+    }
+
+    /// Submit was pressed on forms with empty required fields, after the model could not be asked.
+    /// A form with something left is filled first.
+    #[gpui_kit::test]
+    fn an_unfinished_form_handed_back_is_filled_before_its_submit(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let open = apply::Outcome {
+            title: "Will you need sponsorship?".into(),
+            question: None,
+            required: true,
+            result: apply::FieldResult::Left(maverick_core::answers::Unanswered::NoRule),
+        };
+        for (outcomes, model_problem) in [(vec![open], None), (Vec::new(), Some("5-hour limit".to_owned()))] {
+            let report = Report {
+                outcomes,
+                model_problem,
+                note: None,
+                end: apply::End::Page,
+            };
+            let (browser, address, _runtime) = waiting_browser(cx, Some(report));
+            browser.update(cx, |browser, cx| browser.finish(&address, cx));
+            browser.read_with(cx, |browser, _| {
+                assert_eq!(browser.queue().get(&address).unwrap().step, Step::Filling);
+                assert!(browser.may_submit[&address].load(Ordering::SeqCst));
+            });
+            let (_, logged) = settled(cx, &browser, &address);
+            assert!(
+                !logged.iter().any(|(kind, _)| *kind == ActivityKind::Submitted),
+                "{logged:?}"
+            );
+        }
     }
 
     /// Opening an unloaded form fills it again in its own tab. Handing it back does too, and

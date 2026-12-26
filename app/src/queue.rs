@@ -65,8 +65,18 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
         // The form's own checks let every page through.
         End::Review => return report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
         End::Sent => return Step::Submitting,
-        End::Stopped(why) | End::MaybeSent(why) => return Step::NeedsYou(why.clone()),
+        End::MaybeSent(why) => return Step::NeedsYou(why.clone()),
+        End::Stopped(why) => {
+            return Step::NeedsYou(match report.without_the_model() {
+                Some(away) => format!("{why} {away}"),
+                None => why.clone(),
+            });
+        }
         End::Page => {}
+    }
+    // The count of open fields alone would read as if the user had no answer to them.
+    if let Some(away) = report.without_the_model() {
+        return Step::NeedsYou(away);
     }
     match report.outcomes.iter().filter(|outcome| outcome.is_open()).count() {
         0 => report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
@@ -282,6 +292,34 @@ mod tests {
 
     fn after_fill_alone(report: &Report) -> Step {
         after_fill(report, None)
+    }
+
+    /// The open fields alone would read as if the user had no saved answer to them.
+    #[test]
+    fn a_form_filled_without_the_model_says_so() {
+        for end in [
+            End::Page,
+            End::Stopped("Workday did not take \"My Information\".".into()),
+        ] {
+            let report = Report {
+                outcomes: vec![Outcome {
+                    title: "Will you need sponsorship?".into(),
+                    question: None,
+                    required: true,
+                    result: FieldResult::Left(Unanswered::NoRule),
+                }],
+                model_problem: Some("You've hit your 5-hour limit".into()),
+                note: None,
+                end,
+            };
+            let Step::NeedsYou(why) = after_fill_alone(&report) else {
+                panic!("the form waits");
+            };
+            assert!(
+                why.contains("5-hour limit") && why.contains("Let Maverick finish"),
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -170,6 +170,29 @@ impl Draft {
         )
     }
 
+    /// The user's edits to a field, found by its question.
+    fn edits_to(&self, field: &Field) -> impl Iterator<Item = &Edit> {
+        let words = |text: &str| {
+            let text = text.trim().trim_end_matches(['*', ' ']).to_lowercase();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let title = words(&field.question.title);
+        self.edits.iter().filter(move |edit| words(&edit.question) == title)
+    }
+
+    /// Whether the user emptied a field Maverick had filled.
+    pub(crate) fn cleared(&self, field: &Field) -> bool {
+        self.edits_to(field).any(|edit| edit.edited && edit.value == "")
+    }
+
+    /// Whether the user's own edit settles a field, so the model is not asked about it.
+    pub(crate) fn answered(&self, field: &Field) -> bool {
+        self.cleared(field)
+            || self
+                .edits_to(field)
+                .any(|edit| edit.value.as_str().is_some_and(|value| !value.trim().is_empty()))
+    }
+
     pub(crate) fn previous(&self, field: &Field) -> Option<(Answer, Source)> {
         let (text, essay) = self
             .model

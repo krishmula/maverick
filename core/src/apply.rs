@@ -296,7 +296,7 @@ impl System {
         if before.captcha || before.sign_in || before.closed {
             return Ok(Sent::Unconfirmed("Check the application tab before submitting.".into()));
         }
-        if before.fields.iter().any(|field| !field.validation.is_empty()) {
+        if before.fields.iter().any(|field| refuses(field, answers.handed_back)) {
             if !generic::repair(page, answers, &before, report).await? {
                 return Ok(Sent::Unconfirmed(
                     "The page still shows a field error. Check it in the tab.".into(),
@@ -776,7 +776,26 @@ impl Outcome {
     }
 }
 
+/// What the user reads when the model gave nothing for a form.
+fn model_away(problem: &str) -> String {
+    format!("The model could not be asked: {problem}. Once it answers again, click Let Maverick finish.")
+}
+
 impl Report {
+    /// Why the form waits, when the model could not be asked.
+    pub fn without_the_model(&self) -> Option<String> {
+        self.model_problem.as_deref().map(model_away)
+    }
+
+    /// Whether the fill left something that another fill may answer.
+    pub fn is_unfinished(&self) -> bool {
+        self.model_problem.is_some()
+            || self
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.is_open() || matches!(outcome.result, FieldResult::Failed(_)))
+    }
+
     /// The questions left for the user, when short answers to them are all this form waits for.
     /// Empty when anything else holds the form, such as a consent or an answer that did not go in.
     pub fn open_questions(&self) -> Vec<Question> {
@@ -834,7 +853,7 @@ impl Report {
             End::Page | End::Review => {}
         }
         if let Some(problem) = &self.model_problem {
-            return Some(format!("The model could not be asked: {problem}"));
+            return Some(model_away(problem));
         }
         let failed = count(|outcome| matches!(outcome.result, FieldResult::Failed(_)));
         if failed > 0 {
@@ -955,7 +974,11 @@ where
     let mut sources = vec![Source::StandardAnswer; fields.len()];
     if let Some(draft) = &page.draft {
         for (i, field) in fields.iter().enumerate() {
-            if field.held && (draft.restoring || !draft.edits.is_empty()) {
+            // Workday starts a form on the country it guesses from where the user is, so a country
+            // the form holds is not one the user picked. State and phone depend on it.
+            let guessed = field.question.role == Some(Role::Country) && planned[i].is_ok();
+            let kept = field.held && !guessed && (draft.restoring || !draft.edits.is_empty());
+            if kept || answers.handed_back && draft.cleared(field) {
                 planned[i] = Err(Unanswered::Held);
             } else if planned[i].is_err()
                 && !matches!(planned[i], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
@@ -989,6 +1012,8 @@ where
         }
     }
     let mut results = vec![FieldResult::Left(Unanswered::NoRule); fields.len()];
+    // The rows of each search list that spells no option like the answer.
+    let mut offered = vec![Vec::new(); fields.len()];
     // A resume upload may populate or redraw the rest of the page.
     let mut order: Vec<_> = (0..fields.len()).collect();
     order.sort_by_key(|&i| fields[i].question.role != Some(Role::Resume));
@@ -1029,7 +1054,7 @@ where
             }
         }
         results[i] = match &planned[i] {
-            Ok(answer) => entered(system, page, &fields[i], answer, sources[i].clone()).await?,
+            Ok(answer) => entered(system, page, &fields[i], answer, sources[i].clone(), &mut offered[i]).await?,
             Err(Unanswered::NeedsUser) => FieldResult::Left(Unanswered::NeedsUser),
             Err(_) if fields[i].held => FieldResult::Left(Unanswered::Held),
             Err(why) => FieldResult::Left(why.clone()),
@@ -1038,15 +1063,13 @@ where
 
     let mut model_problem = None;
     let mut previous = vec![String::new(); fields.len()];
-    let mut snapshot = inspect(page, fields, &mut results).await?;
+    let mut snapshot = inspect(page, fields, &mut results, answers.handed_back).await?;
     // Ashby and Greenhouse describe questions via API without the selections
     // already in the tab. On handback, verify those against the live controls.
     if answers.handed_back {
         for (field, result) in fields.iter().zip(&mut results) {
             if matches!(result, FieldResult::Left(Unanswered::NeedsUser))
-                && snapshot
-                    .control(field)
-                    .is_some_and(|c| c.held && c.validation.is_empty())
+                && snapshot.control(field).is_some_and(|c| c.held && !refuses(c, true))
             {
                 *result = FieldResult::Left(Unanswered::Held);
             }
@@ -1075,7 +1098,7 @@ where
         }
     }
     if changed {
-        snapshot = inspect(page, fields, &mut results).await?;
+        snapshot = inspect(page, fields, &mut results, answers.handed_back).await?;
     }
     // Normal fills and corrections use the same disclosures, including on employer forms.
     let mut facts = facts_for_a_model(answers);
@@ -1093,18 +1116,23 @@ where
     // First ask about every unresolved field. One fresh look at the page and one recovery
     // attempt are enough. Never repeat successful entries or advance the page in this loop.
     for recovery in [false, true] {
-        if page.draft.as_ref().is_some_and(|draft| draft.restoring) {
-            break;
-        }
         let pending: Vec<_> = fields
             .iter()
             .enumerate()
+            // A form opened again asks only for what still holds it up. The model may have been out
+            // of reach the first time.
+            .filter(|(_, field)| {
+                page.draft
+                    .as_ref()
+                    .is_none_or(|draft| !draft.restoring || field.required && !draft.answered(field))
+            })
             .filter_map(|(i, field)| {
                 let question = model_question(
                     field,
                     &results[i],
                     &planned[i],
                     &rivals[i],
+                    &offered[i],
                     snapshot.control(field),
                     recovery.then_some(previous[i].as_str()),
                 )?;
@@ -1145,13 +1173,13 @@ where
                 if recovery {
                     break;
                 }
-                snapshot = inspect(page, fields, &mut results).await?;
+                snapshot = inspect(page, fields, &mut results, answers.handed_back).await?;
                 continue;
             }
         };
         // A model call can outlast a redirect or redraw. Never put an answer for
         // one page into a different page, or replace a value the user just entered.
-        let current = inspect(page, fields, &mut results).await?;
+        let current = inspect(page, fields, &mut results, answers.handed_back).await?;
         if !snapshot.url.is_empty() && (snapshot.url != current.url || snapshot.document_id != current.document_id) {
             return Err(FillError::Changed(
                 "The page changed while Maverick was answering. Check the new page.".into(),
@@ -1218,7 +1246,11 @@ where
                     continue;
                 }
             }
-            let proposed = match model_value(&question.kind, &stated, written, planned[i].as_ref().ok()) {
+            // An offered row is the saved answer in the list's own words, and the search types it.
+            let from_rows = !offered[i].is_empty();
+            let kept = planned[i].as_ref().ok().filter(|_| !from_rows);
+            let proposed = match model_value(&question.kind, &stated, written, kept) {
+                Ok(Answer::Choice(row)) if from_rows => Answer::Text(row),
                 Ok(value) => value,
                 Err(why) => {
                     previous[i].push_str(&format!(" rejected: {why}"));
@@ -1250,10 +1282,10 @@ where
                 let result = generic::enter_control(page, control, &target, &proposed).await;
                 entry_result(result, field, by)?
             } else {
-                entered(system, page, field, &proposed, by).await?
+                entered(system, page, field, &proposed, by, &mut offered[i]).await?
             };
         }
-        snapshot = inspect(page, fields, &mut results).await?;
+        snapshot = inspect(page, fields, &mut results, answers.handed_back).await?;
     }
     let outcomes = form
         .fields
@@ -1279,6 +1311,7 @@ fn model_question(
     result: &FieldResult,
     plan: &Result<Answer, Unanswered>,
     rivals: &[&str],
+    offered: &[String],
     control: Option<&generic::ScannedField>,
     retry: Option<&str>,
 ) -> Option<Question> {
@@ -1322,6 +1355,11 @@ fn model_question(
                 .push_str(&format!(" [validation: {}]", control.validation));
         }
     }
+    if !offered.is_empty() {
+        question.kind = Kind::Choice {
+            options: offered.to_vec(),
+        };
+    }
     if let Some(role) = question.role {
         let label = match role {
             Role::Work(index, part) => format!("Job {} {part:?}", index + 1),
@@ -1347,9 +1385,13 @@ fn model_question(
         ));
     }
     if let Ok(answer) = plan {
+        let allowed = match offered.is_empty() {
+            true => "reformat only",
+            false => "match it to an equivalent option only",
+        };
         question
             .title
-            .push_str(&format!(" [saved answer: {answer:?}, reformat only]"));
+            .push_str(&format!(" [saved answer: {answer:?}, {allowed}]"));
     }
     if let FieldResult::Failed(problem) = result {
         question
@@ -1410,9 +1452,23 @@ fn limited(text: &str) -> String {
     text.chars().take(240).collect()
 }
 
+/// Whether the site rejects what a field holds.
+///
+/// After a refused submit, Greenhouse keeps "This field is required." under a field until the next
+/// submit, also once the field has an answer. On a form the user hands back, that is no refusal.
+fn refuses(control: &generic::ScannedField, handed_back: bool) -> bool {
+    let missing = control.validation.to_lowercase().contains("is required");
+    !control.validation.is_empty() && !(handed_back && control.held && missing)
+}
+
 /// Some controls accept keystrokes but reject the value. Check the browser's validation
 /// result before considering such a field finished, even when the displayed value matched.
-async fn inspect(page: &Page, fields: &[Field], results: &mut [FieldResult]) -> Result<generic::Snapshot, FillError> {
+async fn inspect(
+    page: &Page,
+    fields: &[Field],
+    results: &mut [FieldResult],
+    handed_back: bool,
+) -> Result<generic::Snapshot, FillError> {
     if fields.is_empty() {
         return Ok(generic::Snapshot::default());
     }
@@ -1426,13 +1482,14 @@ async fn inspect(page: &Page, fields: &[Field], results: &mut [FieldResult]) -> 
     };
     for (field, result) in fields.iter().zip(results) {
         if let Some(control) = snapshot.control(field) {
-            if matches!(result, FieldResult::Filled { .. }) && !control.validation.is_empty() {
+            let refused = refuses(control, handed_back);
+            if matches!(result, FieldResult::Filled { .. }) && refused {
                 *result = FieldResult::Failed(control.validation.clone());
             } else if matches!(
                 result,
                 FieldResult::Left(Unanswered::NoRule | Unanswered::Unsupported(_))
             ) && control.held
-                && control.validation.is_empty()
+                && !refused
             {
                 // A resume upload or another answer may have populated it during this pass.
                 *result = FieldResult::Left(Unanswered::Held);
@@ -1671,8 +1728,13 @@ async fn entered(
     field: &Field,
     answer: &Answer,
     by: Source,
+    offered: &mut Vec<String>,
 ) -> Result<FieldResult, FillError> {
-    entry_result(system.enter(page, field, answer).await, field, by)
+    let result = system.enter(page, field, answer).await;
+    if let Err(Problem::OtherRows(rows)) = &result {
+        offered.clone_from(rows);
+    }
+    entry_result(result, field, by)
 }
 
 fn entry_result(result: Result<String, Problem>, field: &Field, by: Source) -> Result<FieldResult, FillError> {
@@ -1687,6 +1749,9 @@ fn entry_result(result: Result<String, Problem>, field: &Field, by: Source) -> R
     }
 }
 
+/// How `Problem::OtherRows` starts, before the rows.
+pub const OTHER_ROWS: &str = "the list spells no option like the answer. It offers: ";
+
 /// Why a known answer could not be entered.
 pub enum Problem {
     Page(PageError),
@@ -1695,6 +1760,8 @@ pub enum Problem {
     Mismatch(&'static str),
     /// A searchable list has no matching row for this answer.
     NoSuchRow(String),
+    /// A searchable list has rows, and none is spelled like the answer. The model can pick one.
+    OtherRows(Vec<String>),
     /// The page took the field away because of another answer.
     NotNeeded,
 }
@@ -1707,6 +1774,7 @@ impl fmt::Display for Problem {
             Self::Shows(shown) => write!(f, "the field shows {shown:?} instead"),
             Self::Mismatch(problem) => f.write_str(problem),
             Self::NoSuchRow(answer) => write!(f, "the list has no row for {answer:?}"),
+            Self::OtherRows(rows) => write!(f, "{OTHER_ROWS}{}", rows.join(" | ")),
             Self::NotNeeded => Unanswered::NotNeeded.fmt(f),
         }
     }
