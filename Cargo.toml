@@ -13,3 +13,5 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+# The window tests spend most of their time in the UI libraries. This builds them once, optimized.
+opt-level = 1
