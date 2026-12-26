@@ -1329,7 +1329,8 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         )
     });
     let review = match whole.end {
-        End::Review => " It stopped at the last page. Read it, then click Submit yourself.",
+        // Maverick may press Submit after this, so the note asks for nothing.
+        End::Review => " It reached the last page.",
         _ => "",
     };
     whole.note = Some(format!("{UNVERIFIED} {pages}{review}{saved}"));
@@ -2099,11 +2100,8 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
                     quoted(&name)
                 ),
             );
-            if page.evaluate(&format!("!!({})", listed.as_script())).await? == true {
-                return Ok(name);
-            }
-            // Workday keeps a file from an earlier application or an earlier try. The application
-            // sends the resume chosen for it, so each other file is deleted first.
+            // Workday keeps a file from an earlier application or an earlier try. A file of the same
+            // name can hold an older resume, so each one is deleted before the chosen one goes in.
             let other = within(id, "[data-automation-id=\"file-upload-item\"]");
             let delete = within(
                 id,

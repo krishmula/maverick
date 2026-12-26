@@ -959,7 +959,7 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
     assert_eq!(told(&whole.outcomes), expected);
     let note = whole.note.unwrap();
     assert!(note.contains("It filled: My Information."), "{note}");
-    assert!(note.contains("click Submit yourself"), "{note}");
+    assert!(note.contains("It reached the last page."), "{note}");
     assert_eq!(
         page.evaluate("[window.advanced === true, window.submitted === true]")
             .await

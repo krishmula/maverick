@@ -364,8 +364,13 @@
   upload.addEventListener("change", () => {
     const item = document.createElement("div");
     item.setAttribute("data-automation-id", "file-upload-item");
-    item.innerHTML = '<div data-automation-id="file-upload-successful"></div><div></div>';
-    item.lastChild.textContent = upload.files[0].name;
+    item.innerHTML =
+      '<div data-automation-id="file-upload-successful"></div><div></div><button type="button" data-automation-id="delete-file">x</button>';
+    item.children[1].textContent = upload.files[0].name;
+    item.lastChild.addEventListener("click", () => {
+      upload.value = "";
+      item.remove();
+    });
     upload.closest('[data-automation-id^="formField-"]').append(item);
   });
 </script>
