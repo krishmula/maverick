@@ -23,7 +23,7 @@ use maverick_core::page::{Locator, Page, PageError};
 use maverick_core::workday;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -2487,6 +2487,130 @@ fn print_outcomes(outcomes: &[Outcome]) {
             FieldResult::Failed(problem) => println!("FAILED  ({required}) {}: {problem}", outcome.title),
         }
     }
+}
+
+/// Drives a browser step by step from a shell, so that looking at a site needs no throwaway test
+/// and no guess at how long a page takes. `MAVERICK_PROBE` is the Unix socket it listens on:
+///
+/// ```sh
+/// MAVERICK_PROBE=/tmp/probe.sock cargo test -p maverick --test chrome probe -- --ignored --nocapture &
+/// echo '{"op":"open","url":"https://example.com"}' | nc -U /tmp/probe.sock
+/// ```
+///
+/// Each line is one step, and its reply comes when the step is done:
+/// - `open` and `nav` take a `url`, in a new background tab or in this one, and wait until the page stops changing.
+/// - `eval`, `click` and `fill` take `js`. For the last two it gives the element, and `fill` also takes `text`.
+/// - `wait` waits until `js` is true, for at most `seconds` (30 unless given).
+/// - `quit` closes the tabs it opened and ends the probe.
+///
+/// It starts a Chrome for Testing. With `MAVERICK_PROBE_LIVE` set it drives the user's own browser
+/// instead, and Maverick must not be running. A click there is real: never press a button that
+/// could send an application.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a tool: needs MAVERICK_PROBE, and MAVERICK_E2E_CHROME or MAVERICK_PROBE_LIVE"]
+async fn probe() {
+    let Some(path) = std::env::var_os("MAVERICK_PROBE") else {
+        return;
+    };
+    let live = std::env::var_os("MAVERICK_PROBE_LIVE").is_some();
+    let running = (!live).then(|| launch("data:text/html,<title>First</title>"));
+    let bridge = match &running {
+        Some(running) => running.bridge.clone(),
+        None => {
+            let bridge = Bridge::new();
+            let socket = bridge::bind(&maverick_core::socket_path().unwrap()).unwrap();
+            tokio::spawn(bridge.clone().serve(socket));
+            bridge
+        }
+    };
+    let connection = connected(&bridge).await;
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    println!("ready");
+    let mut pages: Vec<Page> = Vec::new();
+    'steps: loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (from, mut to) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(from).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let step: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let quit = step["op"] == "quit";
+            let reply = match probe_step(&bridge, connection, &mut pages, &step).await {
+                Ok(value) => json!({ "ok": value }),
+                Err(problem) => json!({ "error": problem }),
+            };
+            let _ = to.write_all(format!("{reply}\n").as_bytes()).await;
+            if quit {
+                break 'steps;
+            }
+        }
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+async fn probe_step(
+    bridge: &Arc<Bridge>,
+    connection: bridge::ConnectionId,
+    pages: &mut Vec<Page>,
+    step: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let text = |key: &str| step[key].as_str().ok_or(format!("the step has no {key}"));
+    let said = |error: PageError| error.to_string();
+    let op = text("op")?;
+    if op == "open" {
+        let url = text("url")?;
+        let tab = background_tab(bridge, connection).await;
+        pages.push(Page::attach(bridge.clone(), &tab).await.map_err(said)?);
+        let page = pages.last().expect("a page was just added");
+        page.navigate(url).await.map_err(said)?;
+        return settled_page(page).await.map_err(said);
+    }
+    if op == "quit" {
+        for page in pages.drain(..) {
+            let _ = page.send("Page.close", json!({})).await;
+        }
+        return Ok(json!("bye"));
+    }
+    let page = pages.last().ok_or("open a page first")?;
+    let element = || text("js").map(|js| Locator::script("the element", js));
+    match op {
+        "nav" => {
+            page.navigate(text("url")?).await.map_err(said)?;
+            settled_page(page).await.map_err(said)
+        }
+        "eval" => page.evaluate(text("js")?).await.map_err(said),
+        "click" => page.click(&element()?).await.map(|()| json!("clicked")).map_err(said),
+        "fill" => {
+            let filled = page.fill(&element()?, text("text")?).await;
+            filled.map(|()| json!("filled")).map_err(said)
+        }
+        "wait" => {
+            let limit = Duration::from_secs(step["seconds"].as_u64().unwrap_or(30));
+            let shown = page.wait_for(&element()?, limit).await;
+            shown.map(|()| json!("true")).map_err(said)
+        }
+        other => Err(format!("there is no step {other}")),
+    }
+}
+
+/// Waits until the page has something on it and has not changed for half a second, or for ten
+/// seconds at most. Gives its address, its title and whether it settled.
+async fn settled_page(page: &Page) -> Result<serde_json::Value, PageError> {
+    const LOOK: &str = "[document.querySelectorAll('*').length, document.body?.innerText.trim().length ?? 0]";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (mut last, mut steady) = (json!(null), 0);
+    while steady < 5 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The page can be between two documents.
+        let now = match page.evaluate(LOOK).await {
+            Err(error) if error.ends_the_work() => return Err(error),
+            now => now.unwrap_or_default(),
+        };
+        steady = if now == last && now[1] != 0 { steady + 1 } else { 0 };
+        last = now;
+    }
+    let mut shown = page.evaluate("({ url: location.href, title: document.title })").await?;
+    shown["settled"] = json!(steady >= 5);
+    Ok(shown)
 }
 
 /// A one-page PDF with nothing on it.
