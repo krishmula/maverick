@@ -467,6 +467,25 @@ impl Rows {
             .then(|| self.submitted.get(self.selected?.row))
             .flatten()
     }
+
+    /// The link of the selected posting or application.
+    fn selected_link(&self) -> Option<String> {
+        match self.section {
+            Section::Submitted => self.selected_application()?.link.clone(),
+            _ => Some(self.selected_entry()?.link.clone()),
+        }
+    }
+
+    /// The row that shows the posting or application at `link`.
+    fn row_of(&self, link: &str) -> Option<usize> {
+        match self.section {
+            Section::Submitted => self
+                .submitted
+                .iter()
+                .position(|sent| sent.link.as_deref() == Some(link)),
+            _ => self.entries.iter().position(|entry| entry.link == link),
+        }
+    }
 }
 
 pub(crate) fn board_row_id(row: usize) -> ElementId {
@@ -1025,6 +1044,7 @@ impl Board {
         let filter = self.filter.clone();
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             rows.note_new_scores(&data.entries);
             rows.entries = data.entries;
@@ -1035,7 +1055,7 @@ impl Board {
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
             sort_submitted(&mut rows.submitted, submitted_order);
-            select_row(list, 0, window, cx);
+            select_link(list, kept.as_deref(), 0, window, cx);
         });
         self.auto_approve(window, cx);
         cx.notify();
@@ -1508,16 +1528,18 @@ impl Board {
         }
     }
 
-    /// Sorts the postings into the lists again, keeping the selection's place.
+    /// Sorts the postings into the lists again. The selected posting stays selected, and when it
+    /// left the list the selection keeps its place.
     fn regroup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (order, filter) = (self.order, self.filter.clone());
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
             let row = list.selected_index().map_or(0, |ix| ix.row);
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
-            select_row(list, row, window, cx);
+            select_link(list, kept.as_deref(), row, window, cx);
         });
         cx.notify();
     }
@@ -1769,6 +1791,7 @@ impl Board {
         let (submitted_order, filter) = (self.submitted_order, self.filter.clone());
         self.list.update(cx, |list, cx| {
             let row = list.selected_index().map_or(0, |ix| ix.row);
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             for sent in new {
                 rows.entries.retain(|entry| entry.address != sent.address);
@@ -1778,7 +1801,7 @@ impl Board {
             }
             rows.refilter(&filter);
             sort_submitted(&mut rows.submitted, submitted_order);
-            select_row(list, row, window, cx);
+            select_link(list, kept.as_deref(), row, window, cx);
         });
         cx.notify();
     }
@@ -3185,6 +3208,19 @@ fn select_row(list: &mut ListState<Rows>, row: usize, window: &mut Window, cx: &
     list.set_selected_index(selected, window, cx);
     list.scroll_to_selected_item(window, cx);
     cx.notify();
+}
+
+/// Selects the posting or application at `link` wherever it is now, or `row` when the list no longer
+/// shows it. A change in the background must not put a decision on another posting.
+fn select_link(
+    list: &mut ListState<Rows>,
+    link: Option<&str>,
+    row: usize,
+    window: &mut Window,
+    cx: &mut Context<ListState<Rows>>,
+) {
+    let row = link.and_then(|link| list.delegate().row_of(link)).unwrap_or(row);
+    select_row(list, row, window, cx);
 }
 
 impl Render for Board {
@@ -4599,5 +4635,134 @@ mod tests {
         assert_eq!(host_of("chrome://extensions/"), "extensions");
         assert_eq!(host_of("about:blank"), "about:blank");
         assert_eq!(host_of("file:///Users/me/a.html"), "file:///Users/me/a.html");
+    }
+
+    /// Pending postings P90, P88, P70, P65 and P60, in that order, on lever.co.
+    fn ranked_board(
+        cx: &mut TestAppContext,
+        scratch: &std::path::Path,
+    ) -> (
+        tokio::runtime::Runtime,
+        gpui_kit::AnyWindowHandle,
+        Entity<Board>,
+        Entity<Browser>,
+        Vec<Posting>,
+    ) {
+        cx.executor().allow_parking();
+        let database = scratch.join("maverick.db");
+        let found = Timestamp::now() + jiff::SignedDuration::from_mins(1);
+        let postings: Vec<Posting> = [90u8, 88, 70, 65, 60]
+            .into_iter()
+            .map(|score| Posting {
+                found_at: found,
+                notes: Some(format!("Review - {score}, Backend/Infra: fits")),
+                ..posting(
+                    &format!("https://jobs.lever.co/example/{score}"),
+                    &format!("P{score}"),
+                    Stage::Review,
+                    Some(score),
+                    "10",
+                )
+            })
+            .collect();
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, Some(database.clone()), cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(900.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        (runtime, window, board, browser, postings)
+    }
+
+    fn selected_title(cx: &mut TestAppContext, board: &Entity<Board>) -> Option<String> {
+        board.read_with(cx, |board, cx| {
+            board.selected_entry(cx).map(|entry| entry.title.clone())
+        })
+    }
+
+    fn select_and_draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, board: &Entity<Board>, row: usize) {
+        cx.update_window(window, |_, window, cx| {
+            let list = board.read(cx).list.clone();
+            list.update(cx, |list, cx| select_row(list, row, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_keeps_the_selected_posting(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, _browser, postings) = ranked_board(cx, scratch.path());
+        select_and_draw(cx, window, &board, 2);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P70"));
+        cx.update_window(window, |_, window, cx| {
+            let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+            board.update(cx, |board, cx| board.replace(data, window, cx));
+            window.render_frame(cx);
+            board.update(cx, |board, cx| board.focus(window, cx));
+            window.press("s", cx);
+        })
+        .unwrap();
+        let database = scratch.path().join("maverick.db");
+        let decisions = || Store::open(&database).unwrap().decisions().unwrap();
+        wait_until("the decision is saved", || !decisions().is_empty());
+        assert_eq!(
+            decisions(),
+            HashMap::from([("https://jobs.lever.co/example/70".to_owned(), Decision::Skipped)])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn auto_apply_keeps_the_posting_the_user_reads_selected(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, browser, _) = ranked_board(cx, scratch.path());
+        let database = scratch.path().join("maverick.db");
+        select_and_draw(cx, window, &board, 2);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P70"));
+        let scope = auto::Scope {
+            min_score: 80,
+            ..Default::default()
+        };
+        scope.save(&database).unwrap();
+        auto::set_on(&database, true).unwrap();
+        // Chrome connects, so the browser has room and tells the board.
+        browser.update(cx, |browser, cx| {
+            browser.connect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let approved = browser.read_with(cx, |browser, _| browser.queue().runs().len());
+        assert!(approved > 0, "Auto-apply approved a posting above the selected one");
+        assert_eq!(
+            selected_title(cx, &board).as_deref(),
+            Some("P70"),
+            "{approved} approved"
+        );
     }
 }
