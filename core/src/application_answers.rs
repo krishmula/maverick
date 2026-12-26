@@ -103,6 +103,15 @@ impl Store {
 }
 
 impl Draft {
+    /// Makes `resume` the one the application to `address` sends, when it has a draft already.
+    pub fn use_resume(database: &Path, address: &str, resume: &Path) -> Result<(), StoreError> {
+        Store::open(database)?.db.execute(
+            "UPDATE application_drafts SET resume = ?2 WHERE address = ?1",
+            params![address, resume.to_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn load(database: &Path, address: &str, answers: &mut Answers, restoring: bool) -> Result<Self, StoreError> {
         let store = Store::open(database)?;
         if !restoring {
@@ -274,6 +283,24 @@ mod tests {
         let second = Draft::load(&file, "job-b", &mut next, false).unwrap();
         assert_eq!(second.previous(&essay()), None);
         assert!(second.edits.is_empty());
+    }
+
+    #[test]
+    fn a_draft_keeps_its_resume_until_another_one_is_chosen_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jobs.db");
+        let load = |resume: &str| {
+            let mut answers = Answers {
+                resume: resume.into(),
+                ..Default::default()
+            };
+            Draft::load(&file, "job-a", &mut answers, false).unwrap();
+            answers.resume
+        };
+        assert_eq!(load("first.pdf"), Path::new("first.pdf"));
+        assert_eq!(load("second.pdf"), Path::new("first.pdf"));
+        Draft::use_resume(&file, "job-a", Path::new("second.pdf")).unwrap();
+        assert_eq!(load("first.pdf"), Path::new("second.pdf"));
     }
 
     #[test]

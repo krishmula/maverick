@@ -1309,6 +1309,56 @@ async fn answers_for(answers_file: &Path, address: &str, answers: Answers) -> Re
         .map_err(|error| error.to_string())?
 }
 
+/// Which resume a fill sends when the application already has a draft.
+#[derive(Clone, Copy)]
+enum ResumeChoice {
+    /// The one its posting's pane shows now: the form starts empty.
+    Current,
+    /// The one the user picked for the posting, else the draft's. A different default resume must
+    /// not change an application already in progress.
+    PickedOrSaved,
+    /// The draft's, which the open form holds.
+    Saved,
+}
+
+/// Opens the draft of the application to `posting`. The answers that come back speak from the resume
+/// the application sends. `own` is the answers file as the user wrote it, and `answers` is the same
+/// with the resume chosen for the posting at `address`.
+fn open_draft(
+    database: &Path,
+    posting: &str,
+    address: &str,
+    own: Answers,
+    mut answers: Answers,
+    choice: ResumeChoice,
+    restoring: bool,
+) -> Result<(Draft, Answers), String> {
+    let said = |error| format!("Could not open saved application answers: {error}");
+    let current = match choice {
+        ResumeChoice::Current => true,
+        ResumeChoice::PickedOrSaved => Store::open(database)
+            .and_then(|store| store.picked_resume(address))
+            .map_err(said)?
+            .is_some(),
+        ResumeChoice::Saved => false,
+    };
+    if current {
+        Draft::use_resume(database, posting, &answers.resume).map_err(said)?;
+    }
+    let chosen = answers.resume.clone();
+    let draft = Draft::load(database, posting, &mut answers, restoring).map_err(said)?;
+    if answers.resume != chosen {
+        // The background and the work descriptions come from the file the application sends.
+        let sent = maverick_core::resumes::with_resume(own, answers.resume.clone())?;
+        answers = Answers {
+            background: sent.background,
+            work: sent.work,
+            ..answers
+        };
+    }
+    Ok((draft, answers))
+}
+
 /// Records an application the system confirmed.
 async fn applied(database: Option<PathBuf>, title: String, address: String) -> Applied {
     let (role, link) = (title.clone(), address.clone());
@@ -1473,6 +1523,18 @@ async fn fill_form(
     let answers_file = answers_file.ok_or("This system has no application data directory.")?;
     // Read on every run, so an edit to the file counts at once.
     let mut answers = Answers::load_with_voice(&answers_file)?;
+    let choice = match &target {
+        Target::Posting { restore: false, .. } => ResumeChoice::Current,
+        // The form keeps the file it holds, and the text has to match that file.
+        Target::HandedBack { settled, .. } if !settled.is_empty() => ResumeChoice::Saved,
+        Target::HandedBack { .. }
+        | Target::Unloaded {
+            refill: Refill::Submit, ..
+        } => ResumeChoice::PickedOrSaved,
+        Target::Posting { .. } | Target::Restore(_) | Target::Answered { .. } | Target::Unloaded { .. } => {
+            ResumeChoice::Saved
+        }
+    };
     // A tab the user picked comes forward, so the user can watch the form fill and then review it.
     let handed_back = matches!(target, Target::HandedBack { .. });
     if let Target::HandedBack { settled, .. } = &target {
@@ -1546,22 +1608,16 @@ async fn fill_form(
         .or_else(|| system.posting_address(on))
         .ok_or(not_fillable)?;
     let restoring = application.as_ref().is_some_and(|(_, _, restoring)| *restoring);
-    // A different default resume must not change an application already in progress.
+    let own = answers.clone();
     let mut answers = if restoring {
         answers
     } else {
         answers_for(&answers_file, &address, answers).await?
     };
     let draft = if let Some((database, posting, restoring)) = application {
+        let picked_at = address.clone();
         let (loaded, prepared) = tokio::task::spawn_blocking(move || {
-            let original = answers.resume.clone();
-            let draft = Draft::load(&database, &posting, &mut answers, restoring)
-                .map_err(|error| format!("Could not open saved application answers: {error}"))?;
-            if restoring {
-                let chosen = std::mem::replace(&mut answers.resume, original);
-                answers = maverick_core::resumes::with_resume(answers, chosen)?;
-            }
-            Ok::<_, String>((draft, answers))
+            open_draft(&database, &posting, &picked_at, own, answers, choice, restoring)
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -2734,5 +2790,246 @@ mod tests {
             workday_reentry("https://other-co.wd5.myworkdayjobs.com/en-US/Careers/login", posting),
             None
         );
+    }
+
+    /// The tests that read a resume's text need pdftotext, which the CI machine does not have.
+    fn no_pdftotext() -> bool {
+        let missing = maverick_core::providers::find_command("pdftotext").is_none();
+        if missing {
+            eprintln!("skipped: pdftotext is not installed");
+        }
+        missing
+    }
+
+    /// A one-line PDF that pdftotext can read.
+    fn one_line_pdf(path: &Path, line: &str) {
+        let text = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let (mut pdf, mut places) = ("%PDF-1.4\n".to_owned(), Vec::new());
+        for (at, object) in objects.iter().enumerate() {
+            places.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", at + 1));
+        }
+        let start = pdf.len();
+        pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+        for place in places {
+            pdf.push_str(&format!("{place:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        ));
+        std::fs::write(path, pdf).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_resume_picked_after_a_failed_try_is_the_one_sent(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        if no_pdftotext() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let (first, second) = (scratch.path().join("First.pdf"), scratch.path().join("Second.pdf"));
+        one_line_pdf(&first, "Text of the first resume");
+        one_line_pdf(&second, "Text of the second resume");
+        let database = scratch.path().join("maverick.db");
+        let store = Store::open(&database).unwrap();
+        store.add_resume(&first).unwrap();
+        store.add_resume(&second).unwrap();
+        let answers = scratch.path().join("answers.json");
+        let file =
+            json!({ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": first });
+        std::fs::write(&answers, file.to_string()).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::new();
+        let socket = scratch.path().join("bridge.sock");
+        runtime.spawn(bridge.clone().serve(bridge::bind(&socket).unwrap()));
+
+        // The first page load fails and the second works. The form asks for a resume alone.
+        let uploaded = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let seen = uploaded.clone();
+        let mut chrome = UnixStream::connect(&socket).unwrap();
+        std::thread::spawn(move || {
+            let send = |chrome: &mut UnixStream, message: Value| {
+                let body = serde_json::to_vec(&message).unwrap();
+                let length = u32::try_from(body.len()).unwrap().to_ne_bytes();
+                chrome.write_all(&length).and_then(|()| chrome.write_all(&body)).is_ok()
+            };
+            send(&mut chrome, json!({ "kind": "tabs", "tabs": [] }));
+            let mut loads = 0;
+            loop {
+                let mut length = [0u8; 4];
+                if chrome.read_exact(&mut length).is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; u32::from_ne_bytes(length) as usize];
+                chrome.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let mut loaded = false;
+                let value = match (
+                    request["method"].as_str().unwrap(),
+                    request["command"].as_str().unwrap_or_default(),
+                ) {
+                    ("tabs.createApplication", _) => json!({ "id": 41, "windowId": 1 }),
+                    (_, "Page.navigate") => {
+                        loads += 1;
+                        loaded = loads > 1;
+                        match loaded {
+                            true => json!({}),
+                            false => json!({ "errorText": "net::ERR_NAME_NOT_RESOLVED" }),
+                        }
+                    }
+                    (_, "DOM.setFileInputFiles") => {
+                        *seen.lock().unwrap() = Some(request["params"]["files"].clone());
+                        return;
+                    }
+                    (_, "Runtime.evaluate") => {
+                        let expression = request["params"]["expression"].as_str().unwrap();
+                        if request["params"]["returnByValue"] != true {
+                            json!({ "result": { "objectId": "input" } })
+                        } else if expression == "location.href" {
+                            json!({ "result": { "value": "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9401/application" } })
+                        } else if expression.contains("non-user-graphql") {
+                            json!({ "result": { "value": { "data": { "jobPosting": {
+                                "title": "Engineer", "locationName": null, "descriptionHtml": "",
+                                "applicationForm": { "sections": [{ "fieldEntries": [{
+                                    "field": { "path": "_systemfield_resume", "title": "Resume", "type": "File" },
+                                    "isRequired": true
+                                }] }] }
+                            } } } } })
+                        } else {
+                            json!({ "result": { "value": true } })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                send(
+                    &mut chrome,
+                    json!({ "kind": "result", "id": request["id"], "value": value }),
+                );
+                if loaded {
+                    let event = json!({ "kind": "event", "tabId": 41, "method": "Page.loadEventFired", "params": {} });
+                    send(&mut chrome, event);
+                }
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridge.connections().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the stand-in Chrome connects");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut browser = Browser::new(
+                    bridge.clone(),
+                    background,
+                    Err("none".into()),
+                    Some(answers),
+                    Some(database.clone()),
+                    cx,
+                );
+                browser.asks_if_closed = false;
+                browser
+            })
+        });
+        let address = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9401";
+        let approve = |cx: &mut gpui_kit::TestAppContext| {
+            browser.update(cx, |browser, cx| {
+                browser.enqueue("Engineer at Example Co".into(), address.into(), "Example Co", cx);
+            });
+        };
+        approve(cx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let step = browser.read_with(cx, |browser, _| browser.queue().runs()[0].step.clone());
+            if matches!(&step, Step::Failed(_, why) if why.contains("did not load")) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the first try fails: {step:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // What a click on the second resume in the posting's pane saves.
+        let picked = store
+            .resumes()
+            .unwrap()
+            .into_iter()
+            .find(|resume| resume.path == second)
+            .unwrap();
+        store.pick_resume(address, Some(picked.id)).unwrap();
+        assert_eq!(
+            maverick_core::resumes::file_for(&database, address, &first).unwrap(),
+            second
+        );
+        approve(cx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while uploaded.lock().unwrap().is_none() {
+            cx.run_until_parked();
+            let step = browser.read_with(cx, |browser, _| browser.queue().runs()[0].step.clone());
+            assert!(std::time::Instant::now() < deadline, "the second try uploads: {step:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            uploaded.lock().unwrap().clone().unwrap(),
+            json!([second]),
+            "the file uploaded"
+        );
+    }
+
+    #[test]
+    fn a_form_in_progress_changes_its_resume_only_for_the_users_pick() {
+        if no_pdftotext() {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let (first, second) = (scratch.path().join("First.pdf"), scratch.path().join("Second.pdf"));
+        one_line_pdf(&first, "Text of the first resume");
+        one_line_pdf(&second, "Text of the second resume");
+        let database = scratch.path().join("maverick.db");
+        let store = Store::open(&database).unwrap();
+        store.add_resume(&first).unwrap();
+        store.add_resume(&second).unwrap();
+        let address = "https://jobs.lever.co/example/1";
+        let own = Answers {
+            resume: first.clone(),
+            background: vec!["Text of the first resume".into()],
+            ..Default::default()
+        };
+        // `chosen` is the resume the posting would send now, as its pane shows it.
+        let open = |chosen: &Path, choice| {
+            let answers = maverick_core::resumes::with_resume(own.clone(), chosen.to_owned()).unwrap();
+            let (_, answers) = open_draft(&database, address, address, own.clone(), answers, choice, false).unwrap();
+            (answers.resume, answers.background.join(" ").trim().to_owned())
+        };
+        let sends = |file: &Path, text: &str| (file.to_owned(), format!("Text of the {text} resume"));
+        assert_eq!(open(&first, ResumeChoice::Current), sends(&first, "first"));
+        // Only the default changed.
+        assert_eq!(open(&second, ResumeChoice::PickedOrSaved), sends(&first, "first"));
+        let id = store
+            .resumes()
+            .unwrap()
+            .into_iter()
+            .find(|resume| resume.path == second)
+            .unwrap()
+            .id;
+        store.pick_resume(address, Some(id)).unwrap();
+        // The open form holds the first file, so the text stays the first resume's.
+        assert_eq!(open(&second, ResumeChoice::Saved), sends(&first, "first"));
+        assert_eq!(open(&second, ResumeChoice::PickedOrSaved), sends(&second, "second"));
+        assert_eq!(open(&first, ResumeChoice::Saved), sends(&second, "second"));
     }
 }
