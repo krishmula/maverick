@@ -215,16 +215,6 @@ async fn chrome_lists_tabs_and_switches_them_through_the_app_binary() {
         titled(tabs, "Third").is_some_and(|held| held.tab.active && opened["id"] == held.tab.id)
     })
     .await;
-
-    let mut samples = Vec::new();
-    for _ in 0..200 {
-        samples.push(bridge.ping(background.connection).await.unwrap());
-    }
-    samples.sort();
-    println!(
-        "ping round trip: median {:?}, p95 {:?}, max {:?}",
-        samples[100], samples[190], samples[199]
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2190,8 +2180,8 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
 }
 
 /// Fills each live posting in a list and writes one JSON line per posting: the system, how long
-/// the page took to open, how long the fill took, and what happened to every field. It never
-/// submits, and it closes each tab it opened.
+/// the page took to open, how long the fill took, and what happened to every field.
+/// Setting MAVERICK_E2E_SURVEY_SUBMIT to any value enables real submissions.
 ///
 /// `MAVERICK_E2E_SURVEY` names a file with one posting address per line.
 /// `MAVERICK_E2E_SURVEY_OUT` names the file to append to.
@@ -2219,6 +2209,10 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     let number = |name: &str| std::env::var(name).ok().and_then(|number| number.parse::<usize>().ok());
     let most = number("MAVERICK_E2E_SURVEY_MOST").unwrap_or(usize::MAX);
     let at_once = number("MAVERICK_E2E_SURVEY_AT_ONCE").unwrap_or(1);
+    assert!(
+        at_once > 0 && most > 0 && !list.trim().is_empty(),
+        "no postings to survey"
+    );
 
     let (bridge, _running) = if std::env::var_os("MAVERICK_E2E_SURVEY_REAL").is_some() {
         let socket = maverick_core::socket_path().unwrap();
@@ -2273,6 +2267,9 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                 // The extension reconnects at times, so each posting takes the connection of now.
                 let connection = connected(&bridge).await;
                 let line = survey_one(&bridge, connection, &posting, &answers).await;
+                if std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_none() {
+                    assert!(line.get("sent").is_none(), "unexpected submission on {posting}");
+                }
                 if line["sent"] == "confirmed"
                     && let Some(database) = &database
                 {

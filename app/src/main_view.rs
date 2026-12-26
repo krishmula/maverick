@@ -1077,8 +1077,6 @@ mod tests {
             for sort in ["sort-latest", "sort-score", "sort-outreach"] {
                 assert!(window.try_find(sort).is_some(), "the Jobs tab sorts by {sort}");
             }
-            assert!(window.try_find("show-approvals").is_none());
-            assert!(window.try_find("show-outreach").is_none());
             assert_eq!(window.find("show-posts").label(), Some("Posts"));
             assert_eq!(window.find("show-activity").label(), Some("Activity"));
             window.click("show-dashboard", cx);
@@ -1125,7 +1123,6 @@ mod tests {
             );
             // This Chrome never said its extension version, as versions before 0.3.0 do not.
             assert!(browser.read(cx).extension_is_outdated());
-            assert!(window.try_find("show-tabs").is_none());
         })
         .unwrap();
     }

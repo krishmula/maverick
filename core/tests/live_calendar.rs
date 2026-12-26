@@ -7,9 +7,11 @@ use maverick_core::calendar::{self, Span};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "writes to the real Google calendar"]
 async fn a_block_is_added_moved_and_deleted() {
-    if std::env::var("MAVERICK_E2E_CALENDAR").is_err() {
-        return;
-    }
+    assert_eq!(
+        std::env::var("MAVERICK_E2E_CALENDAR").as_deref(),
+        Ok("1"),
+        "set MAVERICK_E2E_CALENDAR=1 to run this live test"
+    );
     let title = "Maverick test block, safe to delete";
     let day = ZonedDateTime::now()
         .start_of_day()

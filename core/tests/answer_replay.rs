@@ -449,6 +449,8 @@ async fn record_replies() {
         model: choice.label(),
         ..Replies::default()
     };
+    let expected = cases.cases.len();
+    assert!(expected > 0, "no forms to record");
     let turns = Arc::new(Semaphore::new(4));
     let mut asking = JoinSet::new();
     for case in cases.cases {
@@ -465,6 +467,7 @@ async fn record_replies() {
         replies.seconds.insert(name.clone(), seconds);
         replies.said.insert(name, said);
     }
+    assert_eq!(replies.said.len(), expected, "each form needs a unique recording");
     let text = serde_json::to_string_pretty(&replies).unwrap() + "\n";
     std::fs::write(folder().join("replies.json"), text).unwrap();
 }

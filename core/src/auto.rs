@@ -293,7 +293,6 @@ mod tests {
         assert!(!on_backlog(&database));
         set_on_backlog(&database, true).unwrap();
         assert!(!is_on(&database));
-        assert!(!is_on(&database));
         assert_eq!(on_since(&database), None);
     }
 }
