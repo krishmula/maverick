@@ -1227,7 +1227,9 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
         // require the field, the page can go on without it, and the report still names it. On a
         // live form the Field of Study list had no "Computer Science".
         let stops = |outcome: &Outcome| match &outcome.result {
-            FieldResult::Failed(problem) => outcome.required || problem != NO_SEARCH_ROW,
+            FieldResult::Failed(problem) => {
+                outcome.required || problem != NO_SEARCH_ROW && !problem.starts_with(apply::OTHER_ROWS)
+            }
             _ => false,
         };
         let failed = entered.iter().filter(|(_, outcome)| stops(outcome)).count();
@@ -1882,9 +1884,14 @@ async fn with_options(page: &Page, mut fields: Vec<Field>) -> Result<Vec<Field>,
         }
         field.question.kind = match read {
             Ok(options) if !options.is_empty() => Kind::Choice { options },
-            Ok(_) | Err(Problem::Shows(_) | Problem::Mismatch(_) | Problem::NoSuchRow(_) | Problem::NotNeeded) => {
-                Kind::Unsupported("list that did not open".into())
-            }
+            Ok(_)
+            | Err(
+                Problem::Shows(_)
+                | Problem::Mismatch(_)
+                | Problem::NoSuchRow(_)
+                | Problem::OtherRows(_)
+                | Problem::NotNeeded,
+            ) => Kind::Unsupported("list that did not open".into()),
             Err(Problem::Page(error)) if error.ends_the_work() => {
                 return Err(during(format!("reading the options of {:?}", field.question.title))(
                     error,
@@ -2251,7 +2258,15 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
     let Some(row) = spelled else {
         // Tab closes the list and leaves the field as it was.
         page.press(Key::Tab).await?;
-        return Err(Problem::Mismatch(NO_SEARCH_ROW));
+        let offered: Vec<String> = leaves()
+            .map(|row| now.rows[row].label.clone())
+            .filter(|label| !label.is_empty())
+            .take(MOST_OFFERED)
+            .collect();
+        return Err(match offered.is_empty() {
+            true => Problem::Mismatch(NO_SEARCH_ROW),
+            false => Problem::OtherRows(offered),
+        });
     };
     // The row is found by its label when it is clicked: the list can still reorder its rows
     // after the look, and on a live page a click by place then missed the option.
@@ -2277,6 +2292,9 @@ async fn search(page: &Page, id: &str, wanted: &str) -> Result<String, Problem> 
 
 /// What a search list says when it left its field as it was.
 const NO_SEARCH_ROW: &str = "the search found no option, or several options and none of them spelled like the answer";
+
+/// How many rows of a search list the model gets to pick from.
+const MOST_OFFERED: usize = 40;
 
 /// How many files of an earlier try are taken off an upload field before the new one goes in.
 const MOST_OLD_FILES: usize = 5;
@@ -2304,7 +2322,7 @@ async fn search_each(page: &Page, id: &str, wanted: &[String]) -> Result<String,
         };
         match picked {
             Ok(label) => added.push(label),
-            Err(Problem::Mismatch(_) | Problem::Shows(_)) => {}
+            Err(Problem::Mismatch(_) | Problem::Shows(_) | Problem::OtherRows(_)) => {}
             Err(other) => return Err(other),
         }
     }
