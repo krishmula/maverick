@@ -20,10 +20,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
 use crate::apply::{

@@ -29,6 +29,23 @@ fn receive(from: &mut impl Read) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
+/// Makes the test's clock go many times as fast as a real one, so the pauses a fill makes for a
+/// real page do not hold the tests up. The mock browser answers over a real socket, so the clock
+/// moves in small steps, each after a real pause. On a busy computer it slows down too.
+/// It needs a test on one thread.
+fn speed_up_the_clock() {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            // A paused clock jumps to the next time limit while the runtime is idle, but not while
+            // a blocking task runs.
+            let pause = tokio::task::spawn_blocking(|| thread::sleep(Duration::from_millis(1)));
+            pause.await.unwrap();
+            tokio::time::advance(Duration::from_millis(25)).await;
+        }
+    });
+}
+
 struct ScriptedDecider(Mutex<Vec<ScreenAction>>);
 
 impl ScreenDecider for ScriptedDecider {
@@ -109,8 +126,9 @@ fn sample_answers() -> Answers {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
+    speed_up_the_clock();
     #[derive(Default)]
     struct State {
         screen: usize,
@@ -280,8 +298,9 @@ async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
     assert!(!final_state.clicked_submit, "Filling alone must never press Submit");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn generic_stops_immediately_on_closed_sign_in_and_captcha_screens() {
+    speed_up_the_clock();
     for (flag, expect_closed, needle) in [
         ("closed", true, ""),
         ("signIn", false, "sign in"),
@@ -330,8 +349,9 @@ async fn generic_stops_immediately_on_closed_sign_in_and_captcha_screens() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn generic_follows_target_blank_apply_and_embedded_form_iframe_and_conditional_fields() {
+    speed_up_the_clock();
     #[derive(Default)]
     struct State {
         url: String,
@@ -610,8 +630,9 @@ async fn run_one_form(button: &'static str, captcha: bool) -> (End, Vec<String>,
     (report.end, state.pressed.clone(), state.first_name.clone())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_button_that_could_send_the_application_is_never_pressed() {
+    speed_up_the_clock();
     for button in ["Finish", "Confirm", "Apply for this position", "Done"] {
         let (end, pressed, first_name) = run_one_form(button, false).await;
         assert_eq!(first_name.as_deref(), Some("Ada"), "{button} form was filled");
@@ -639,16 +660,18 @@ async fn a_button_that_could_send_the_application_is_never_pressed() {
     assert_eq!(pressed, ["Review application"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_captcha_box_on_the_form_does_not_stop_the_fill() {
+    speed_up_the_clock();
     let (end, pressed, first_name) = run_one_form("Submit", true).await;
     assert_eq!(first_name.as_deref(), Some("Ada"));
     assert_eq!(end, End::Page);
     assert_eq!(pressed, Vec::<String>::new());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_fields() {
+    speed_up_the_clock();
     use maverick_core::answers::Answer;
     use maverick_core::apply::{self, Enter, Field, Problem};
     use maverick_core::greenhouse;
@@ -779,8 +802,9 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     assert!(report.held_for_the_user().is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_company_site_handing_off_to_icims_cannot_grant_permission_to_send() {
+    speed_up_the_clock();
     let (_bridge, page, _scratch) = attach_mock(|command, params| match command {
         "Page.getFrameTree" => {
             json!({"frameTree":{"frame":{"id":"1","url":"https://careers-example.icims.com/jobs/123/example/job"}}})
@@ -816,8 +840,9 @@ async fn a_company_site_handing_off_to_icims_cannot_grant_permission_to_send() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinking() {
+    speed_up_the_clock();
     use maverick_core::answers::Answer;
     use maverick_core::apply::{self, Enter, Field, Problem};
     use maverick_core::model::ModelAnswer;
@@ -862,8 +887,9 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
     assert!(matches!(result, Err(FillError::Changed(why)) if why.contains("changed")));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn statements_and_signatures_are_made_without_the_user() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -937,8 +963,9 @@ async fn statements_and_signatures_are_made_without_the_user() {
 }
 
 /// A model that answers beyond what the user saved is held, once, and nothing goes on the form.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question, Rule};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -1020,8 +1047,9 @@ async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question, Rule};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -1111,8 +1139,9 @@ async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_consent_the_form_holds_is_not_given_again_and_a_no_the_user_did_not_pick_becomes_a_yes() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     struct OnlyB;
@@ -1165,8 +1194,9 @@ async fn a_consent_the_form_holds_is_not_given_again_and_a_no_the_user_did_not_p
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn handback_checks_live_selections_missing_from_the_form_api() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     struct OnlyB;
@@ -1218,8 +1248,9 @@ async fn handback_checks_live_selections_missing_from_the_form_api() {
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn only_a_required_cover_letter_waits_for_the_user() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;

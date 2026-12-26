@@ -4,7 +4,9 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::amazon;
 use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, own_words, refuses_transcript};
