@@ -1501,3 +1501,240 @@ async fn the_model_picks_a_row_when_a_search_list_spells_the_answer_another_way(
         assert_eq!(tried.len(), if filled { 2 } else { 1 }, "{tried:?}");
     }
 }
+
+fn made_up_answers() -> Answers {
+    serde_json::from_str(
+        r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 010 0100", "resume": "/tmp/ada.pdf",
+             "rules": [{ "any": ["linkedin"], "answer": "https://linkedin.example.com/ada" }],
+             "standing": { "share_transcript": true } }"#,
+    )
+    .unwrap()
+}
+
+/// An Eightfold form whose optional transcript box never takes a file.
+async fn fill_eightfold(with_extension: bool) -> maverick_core::apply::Report {
+    let transcript = tempfile::NamedTempFile::new().unwrap();
+    let values = Mutex::new((String::new(), HashMap::<String, String>::new()));
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut state = values.lock().unwrap();
+        let ids = ["c_phone", "c_ext", "q_linkedin", "q_transcript"];
+        if command == "Input.insertText" {
+            let id = state.0.clone();
+            state.1.insert(id, params["text"].as_str().unwrap().to_owned());
+        }
+        if command != "Runtime.evaluate" {
+            return json!({});
+        }
+        let expr = params["expression"].as_str().unwrap();
+        let named = ids.iter().find(|id| expr.contains(&format!("\"{id}\"")));
+        let held = |id: &str| state.1.contains_key(id);
+        let value = if expr == "location.href" {
+            json!("https://acme.eightfold.ai/careers/apply?pid=137484449509")
+        } else if expr.contains("need to be logged") {
+            json!("form")
+        } else if expr.contains("__maverickNoFilePreviews") {
+            Value::Null
+        } else if expr.contains("/api/application/v2/questions") {
+            json!({ "status": 200, "message": "", "job": "Engineer, Austin", "description": "Build things." })
+        } else if expr.contains("const questionOf") || expr.contains("window.__maverickQuestions ?? []") {
+            let mut seen = vec![
+                json!({ "path": "c_phone", "id": "phone", "control": "phone", "title": "Phone", "required": true, "held": held("c_phone") }),
+                json!({ "path": "c_ext", "id": "ext", "control": "phone", "title": "Phone Extension", "required": false, "held": false }),
+                json!({ "path": "q_linkedin", "id": "l", "control": "text", "title": "LinkedIn profile", "required": false, "held": held("q_linkedin") }),
+                json!({ "path": "q_transcript", "id": "t", "control": "file", "title": "Transcript", "required": false, "held": false }),
+            ];
+            if !with_extension {
+                seen.remove(1);
+            }
+            json!(seen)
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://acme.eightfold.ai/careers/apply?pid=137484449509", "fields": [
+                { "id": "c_phone", "widget": "tel", "label": "Phone", "required": true, "held": held("c_phone") },
+                { "id": "q_linkedin", "widget": "text", "label": "LinkedIn profile", "held": held("q_linkedin") },
+                { "id": "q_transcript", "widget": "file", "label": "Transcript", "held": false },
+            ] })
+        } else if expr.contains("confirmUploadResume") {
+            json!(false)
+        } else if expr.contains("element.focus()") {
+            state.0 = (*named.unwrap()).to_owned();
+            json!("focused")
+        } else if expr.contains(".endsWith(") || expr.contains("===") {
+            json!(true)
+        } else if expr.contains("type=\"file\"") {
+            // The file input is gone, so the upload fails.
+            Value::Null
+        } else {
+            json!(named.and_then(|id| state.1.get(*id)).cloned().unwrap_or_default())
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let mut answers = made_up_answers();
+    answers.transcript = Some(transcript.path().to_owned());
+    System::Eightfold.fill(&page, &answers).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_answer_is_reported_beside_a_dropped_phone_extension() {
+    for with_extension in [false, true] {
+        let report = fill_eightfold(with_extension).await;
+        let failed: Vec<_> = report
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome.result, FieldResult::Failed(_)))
+            .map(|outcome| outcome.title.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            ["Transcript"],
+            "with an optional phone extension: {with_extension}; held: {:?}; report: {:?}",
+            report.held_for_the_user(),
+            report
+                .outcomes
+                .iter()
+                .map(|o| (&o.title, &o.result))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_note_does_not_ask_for_a_second_submit() {
+    use maverick_core::apply::Sent;
+    use maverick_core::credentials::SignIn;
+
+    let screen = Arc::new(Mutex::new(0));
+    let at = screen.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut at = at.lock().unwrap();
+        if command == "Input.dispatchMouseEvent" && params["type"] == "mouseReleased" {
+            *at += 1;
+        }
+        if command != "Runtime.evaluate" {
+            return json!({});
+        }
+        let expr = params["expression"].as_str().unwrap();
+        let value = if expr == "location.href" {
+            json!("https://example.wd5.myworkdayjobs.com/en-US/External/job/Austin-TX/Engineer_R-1/apply/applyManually")
+        } else if expr.contains("jobPostingInfo") {
+            json!({ "status": 200, "posted": true, "title": "Engineer", "location": "Austin", "description": "" })
+        } else if expr.contains("Job_Application_ID") {
+            // Workday goes back to its job list with an application number and shows no confirmation.
+            assert_eq!(*at, 2, "Submit was pressed");
+            json!("left")
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://example.wd5.myworkdayjobs.com/apply", "fields": [] })
+        } else if expr.contains("errorHeading") {
+            match *at {
+                0 => json!({ "step": "My Information", "next": "Save and Continue", "errors": [] }),
+                _ => json!({ "step": "Review", "next": "Submit", "errors": [] }),
+            }
+        } else if expr.contains("const structure = {") {
+            json!({ "page": "applyFlowMyInfoPage", "step": "My Information", "fields": [] })
+        } else if expr.contains("signInContent") {
+            json!({ "screen": "page", "fields": *at })
+        } else if expr.contains(".join(\"|\")") {
+            json!(format!("page {at}"))
+        } else if expr.contains("elementFromPoint") {
+            json!({ "x": 5.0, "y": 5.0 })
+        } else if expr.starts_with("!!(") && expr.contains("pageFooterNextButton") {
+            json!(true)
+        } else {
+            Value::Null
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let answers = made_up_answers();
+    let mut report = maverick_core::workday::fill_with(&page, &answers, None, &None::<SignIn>)
+        .await
+        .unwrap();
+    assert_eq!(report.end, End::Review);
+    let sent = System::Workday
+        .submit_completed(&page, &answers, &mut report, &std::sync::atomic::AtomicBool::new(true))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sent, Sent::Unconfirmed(why) if why.contains("probably went through")),
+        "{sent:?}"
+    );
+    let note = report.note.unwrap_or_default();
+    assert!(!note.contains("click Submit yourself"), "the note after Submit: {note}");
+}
+
+/// Uploads `Resume.pdf` to a Workday field that holds the file `already`, and returns what the field
+/// holds then. A file the upload put there is marked as new.
+async fn upload_over(already: &str) -> (FieldResult, Vec<String>) {
+    let folder = tempfile::tempdir().unwrap();
+    let resume = folder.path().join("Resume.pdf");
+    std::fs::write(&resume, b"%PDF").unwrap();
+    let files = Arc::new(Mutex::new(vec![already.to_owned()]));
+    let on_page = files.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut files = on_page.lock().unwrap();
+        match command {
+            "Input.dispatchMouseEvent" if params["type"] == "mouseReleased" => {
+                files.remove(0);
+                return json!({});
+            }
+            "DOM.setFileInputFiles" => {
+                let path = std::path::Path::new(params["files"][0].as_str().unwrap());
+                files.push(format!("{} (new)", path.file_name().unwrap().to_str().unwrap()));
+                return json!({});
+            }
+            "Runtime.evaluate" => {}
+            _ => return json!({}),
+        }
+        let expr = params["expression"].as_str().unwrap();
+        if params["returnByValue"] != true {
+            return json!({ "result": { "objectId": "input" } });
+        }
+        let value = if expr.contains("const structure = {") {
+            json!({ "page": "applyFlowMyExpPage", "step": "My Experience", "fields": [{
+                "id": "resumeAttachments--attachments", "entry": null, "held": !files.is_empty(), "unique": true,
+                "title": "Upload a file", "required": true, "control": "file", "input": "file", "options": []
+            }] })
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://example.wd5.myworkdayjobs.com/apply", "fields": [
+                { "id": "f1", "widget": "file", "label": "Upload a file", "required": true, "held": !files.is_empty() }
+            ] })
+        } else if expr.contains("elementFromPoint") {
+            json!({ "x": 5.0, "y": 5.0 })
+        } else if expr.contains("element.textContent") {
+            json!(files.iter().any(|name| name.contains("Resume.pdf")))
+        } else if let Some((_, before)) = expr.split_once(".length !== ") {
+            json!(files.len() != before.trim_end_matches(')').parse::<usize>().unwrap())
+        } else if expr.contains(".length") {
+            json!(files.len())
+        } else if expr.contains("file-upload-item") {
+            json!(!files.is_empty())
+        } else {
+            Value::Null
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let mut answers = made_up_answers();
+    answers.resume = resume;
+    let job = maverick_core::workday::Job {
+        job: "Engineer".into(),
+        description: String::new(),
+    };
+    let report = maverick_core::workday::fill_page(&page, &answers, job, None)
+        .await
+        .unwrap();
+    let files = files.lock().unwrap().clone();
+    (report.outcomes[0].result.clone(), files)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_workday_already_holds_is_replaced_whatever_its_name() {
+    for already in ["Old.pdf", "Infra Resume.pdf", "Resume.pdf"] {
+        let (result, files) = upload_over(already).await;
+        assert_eq!(
+            files,
+            ["Resume.pdf (new)"],
+            "{already} was attached before; the report says {result:?}"
+        );
+    }
+}
