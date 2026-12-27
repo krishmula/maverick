@@ -39,6 +39,9 @@ pub struct Browser {
     state: BrowserState,
     latency: Latency,
     failure: Option<String>,
+    /// The postings whose tab the user asked for, in order.
+    #[cfg(test)]
+    pub taken_to: Vec<String>,
     _watches: [Task<()>; 2],
 }
 
@@ -95,6 +98,8 @@ impl Browser {
             extension_is_outdated: false,
             latency: Latency::Measuring,
             failure: None,
+            #[cfg(test)]
+            taken_to: Vec::new(),
             _watches: [watch_chrome, watch_runner],
         };
         if browser.is_connected() {
@@ -296,6 +301,8 @@ impl Browser {
 
     /// Brings a queued posting's tab forward, or opens its form again when the tab is gone.
     pub fn show_run(&mut self, address: &str, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.taken_to.push(address.to_owned());
         let Some(run) = self.queue().get(address) else { return };
         match run.tab.clone() {
             Some(tab) => self.activate(&tab, cx),

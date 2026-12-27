@@ -18,6 +18,8 @@ Maverick is built in Rust with [GPUI](https://www.gpui.rs) and connects to the C
 
 Applications that need input or review move here immediately. The queue keeps working.
 
+Click a posting in **Needs You** or **Queue** to read it in the side pane. **Open application** on the posting, or Enter, brings its tab forward.
+
 In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds and unloads those nobody used for that long, so they stop using memory. The tab stays in the tab strip. These tabs stay loaded:
 
 - the tab in front of each window
