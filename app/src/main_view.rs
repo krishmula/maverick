@@ -31,10 +31,10 @@ use crate::motion;
 use crate::notices::{Notices, Opens};
 use crate::notify::Reply;
 use crate::outreach::{OutreachView, PostsEvent};
-use crate::queue::Step;
 use crate::schedule::{BETWEEN_PASSES, FIRST_PASS, Funnel, Lists, Refreshed};
 use crate::setup::{Finished, Setup};
 use crate::ui::{self, Palette, Signal};
+use maverick_core::queue::Step;
 
 /// How often the band redraws while the window is in front.
 const FRAME: Duration = Duration::from_millis(66);
@@ -299,10 +299,10 @@ impl MainView {
     fn heed(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
         match reply {
             Reply::Open(opens) => self.open(opens, window, cx),
-            Reply::Submit(address) => self.browser.update(cx, |browser, cx| {
+            Reply::Submit(address) => self.browser.update(cx, |browser, _| {
                 let ready = browser.queue().get(&address).is_some_and(|run| run.step == Step::Ready);
                 if ready {
-                    browser.finish(&address, cx);
+                    browser.finish(&address);
                 }
             }),
             Reply::Answer {
@@ -311,7 +311,7 @@ impl MainView {
                 typed,
             } => self
                 .browser
-                .update(cx, |browser, cx| browser.answer(&address, &question, &typed, cx)),
+                .update(cx, |browser, _| browser.answer(address, question, typed)),
         }
     }
 

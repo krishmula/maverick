@@ -21,7 +21,6 @@ mod notify;
 mod outreach;
 mod pane_widths;
 mod progress;
-mod queue;
 mod report;
 mod resumes;
 mod schedule;

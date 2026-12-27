@@ -1776,7 +1776,7 @@ impl Connections {
         }
         let minutes = self.browser.read(cx).idle_minutes;
         let mut choices = h_flex().gap_2();
-        for value in crate::browser::IDLE_MINUTES {
+        for value in maverick_core::runner::IDLE_MINUTES {
             let label = if value == 0 {
                 "Never".to_owned()
             } else {

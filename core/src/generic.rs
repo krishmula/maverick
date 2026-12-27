@@ -34,7 +34,7 @@ use crate::oracle;
 use crate::page::{Key, Locator, Page, PageError};
 use crate::providers::{self, Job};
 
-/// Generic pages have no fixed confirmation selector; `browser.rs` watches tab URL and title
+/// Generic pages have no fixed confirmation selector; `runner.rs` watches tab URL and title
 /// changes through `looks_submitted` instead.
 pub const SUBMITTED: &str = "";
 
