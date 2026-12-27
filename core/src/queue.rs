@@ -1,9 +1,9 @@
 //! The apply queue: approved postings, filled several at once, each in its own Chrome tab.
 
-use maverick_core::answers::{Given, Question};
-use maverick_core::apply::{End, Report, Sent, System};
-use maverick_core::bridge::Tab;
-use maverick_core::jobs::{ActivityKind, Failure};
+use crate::answers::{Given, Question};
+use crate::apply::{End, FieldResult, Report, Sent, Source, System};
+use crate::bridge::Tab;
+use crate::jobs::{ActivityKind, Failure};
 
 /// How many forms fill at once unless the user picks another number.
 pub const DEFAULT_PARALLEL: usize = 3;
@@ -101,6 +101,109 @@ pub fn logged(step: &Step, report: Option<&Report>) -> Option<(ActivityKind, Str
     }
 }
 
+/// The activity log's entry for a filled form: one sentence with the counts, and one line per
+/// field on how it was answered.
+pub(crate) fn filled(report: &Report) -> (String, String) {
+    let count =
+        |holds: fn(&FieldResult) -> bool| report.outcomes.iter().filter(|outcome| holds(&outcome.result)).count();
+    let parts = [
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::StandardAnswer,
+                        ..
+                    }
+                )
+            }),
+            "from your answers",
+        ),
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::Model { .. },
+                        ..
+                    }
+                )
+            }),
+            "from the model",
+        ),
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::Draft { .. },
+                        ..
+                    }
+                )
+            }),
+            "drafted",
+        ),
+        (count(|result| matches!(result, FieldResult::Left(_))), "left for you"),
+        (
+            count(|result| matches!(result, FieldResult::Failed(_))),
+            "could not be entered",
+        ),
+    ];
+    let said: Vec<String> = parts
+        .iter()
+        .filter(|(number, _)| *number > 0)
+        .map(|(number, how)| format!("{number} {how}"))
+        .collect();
+    let fields = report.outcomes.len();
+    let what = match said.is_empty() {
+        true => "Filled the form. It had no fields Maverick could read.".to_owned(),
+        false => format!(
+            "Filled the form's {fields} {}: {}.",
+            if fields == 1 { "field" } else { "fields" },
+            said.join(", ")
+        ),
+    };
+    let detail = report
+        .outcomes
+        .iter()
+        .map(|outcome| {
+            let title = outcome.title.lines().next().unwrap_or_default().trim();
+            let how = match &outcome.result {
+                FieldResult::Filled {
+                    shown,
+                    by: Source::StandardAnswer,
+                } => format!("{}, from your answers", short(shown)),
+                FieldResult::Filled {
+                    shown,
+                    by: Source::Model { basis },
+                } => {
+                    format!("{}, from the model, based on: {}", short(shown), short(basis))
+                }
+                FieldResult::Filled {
+                    by: Source::Draft { .. },
+                    ..
+                } => "drafted by the model".to_owned(),
+                FieldResult::Left(why) if outcome.required => format!("left for you (required): {why}"),
+                FieldResult::Left(why) => format!("left for you: {why}"),
+                FieldResult::Failed(why) => format!("could not be entered: {why}"),
+            };
+            format!("{title}: {how}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (what, detail)
+}
+
+/// The start of a long text, on one line.
+fn short(text: &str) -> String {
+    const MOST: usize = 90;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line,
+    }
+}
+
 /// What a form that is ready for the user's Submit still asks of the user.
 pub fn ready(report: Option<&Report>) -> String {
     match report.and_then(Report::held_for_the_user) {
@@ -157,7 +260,7 @@ impl Run {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Queue {
     runs: Vec<Run>,
     parallel: usize,
@@ -285,8 +388,8 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use maverick_core::answers::Unanswered;
-    use maverick_core::apply::{FieldResult, Outcome, Source};
+    use crate::answers::Unanswered;
+    use crate::apply::{FieldResult, Outcome, Source};
 
     use super::*;
 
@@ -441,7 +544,7 @@ mod tests {
             outcomes,
             model_problem: None,
             note: None,
-            end: maverick_core::apply::End::Page,
+            end: crate::apply::End::Page,
         };
         assert_eq!(
             after_fill_alone(&report(vec![outcome(true, filled()), outcome(false, left())])),
