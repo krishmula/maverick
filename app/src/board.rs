@@ -4732,8 +4732,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Opening a tab for a form that lost its own turns the run to `Opening`, so the step says
-    /// whether the user was taken to Chrome.
     #[gpui_kit::test]
     fn a_click_on_a_posting_shows_it_and_only_the_button_or_enter_opens_its_tab(cx: &mut TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
@@ -4745,36 +4743,26 @@ mod tests {
             window.press("a", cx);
         })
         .unwrap();
-        let wait_on_the_user = |cx: &mut TestAppContext| {
-            browser.update(cx, |browser, cx| {
-                for index in 0..2 {
-                    browser.set_run_step(index, Step::NeedsYou("Sign in".into()), cx);
-                }
-            });
-            cx.run_until_parked();
-        };
-        let opened = |cx: &mut TestAppContext| {
-            browser.read_with(cx, |browser, _| {
-                let runs = browser.queue().runs().iter();
-                runs.filter(|run| run.step == Step::Opening)
-                    .map(|run| run.title.clone())
-                    .collect::<Vec<_>>()
-            })
-        };
-        wait_on_the_user(cx);
+        wait_until("the runner has caught up", || {
+            browser.read_with(cx, |browser, _| browser.is_caught_up())
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            for index in 0..2 {
+                browser.set_run_step(index, Step::NeedsYou("Sign in".into()), cx);
+            }
+        });
+        cx.run_until_parked();
+        let taken_to = |cx: &mut TestAppContext| browser.read_with(cx, |browser, _| browser.taken_to.clone());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("board-needs-you", cx);
             window.render_frame(cx);
         })
         .unwrap();
-        // The button selects its own posting. Chrome is not connected yet, so the posting stays here
-        // instead of moving to the queue.
-        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
-            .unwrap();
+        select_and_draw(cx, window, &board, 1);
         assert_eq!(selected_title(cx, &board).as_deref(), Some("P88"));
 
-        browser.update(cx, |browser, _| browser.connect());
         cx.update_window(window, |_, window, cx| {
             window.click_at("board-list", gpui_kit::point(px(100.), px(20.)), cx);
             window.render_frame(cx);
@@ -4782,18 +4770,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(selected_title(cx, &board).as_deref(), Some("P90"));
-        assert!(opened(cx).is_empty(), "{:?}", opened(cx));
+        assert!(taken_to(cx).is_empty(), "{:?}", taken_to(cx));
+
+        // The button opens and selects its own posting, not the one selected before.
+        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
+            .unwrap();
+        assert_eq!(taken_to(cx), ["https://jobs.lever.co/example/88"]);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P88"));
 
         cx.update_window(window, |_, window, cx| window.press("enter", cx))
             .unwrap();
-        assert_eq!(opened(cx), ["P90 at Example Co"]);
-
-        // The button opens its own posting, not the selected one.
-        wait_on_the_user(cx);
-        select_and_draw(cx, window, &board, 0);
-        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
-            .unwrap();
-        assert_eq!(opened(cx), ["P88 at Example Co"]);
+        assert_eq!(
+            taken_to(cx),
+            ["https://jobs.lever.co/example/88", "https://jobs.lever.co/example/88"]
+        );
     }
 
     #[gpui_kit::test]
