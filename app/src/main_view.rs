@@ -10,8 +10,8 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    canvas, div, fill, img, point, px, size,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, canvas, div, fill, img, point, px, size,
 };
 use maverick_core::bridge::BrowserState;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -24,6 +24,7 @@ use crate::board::{Board, Entry};
 use crate::browser::{Browser, Latency};
 use crate::connections::Connections;
 use crate::connections::OpenSetup;
+use crate::fitness::Fitness;
 use crate::icon::AppIcon;
 use crate::mav::Mav;
 use crate::menu_bar::MenuBar;
@@ -41,6 +42,9 @@ const FRAME: Duration = Duration::from_millis(66);
 /// How often Maverick checks whether a reminder or a summary is due.
 const NOTICE_CHECK: Duration = Duration::from_secs(20);
 const BAR_HEIGHT: f32 = 40.0;
+/// What the title bar leaves free for the window's three buttons.
+const TRAFFIC_LIGHTS: f32 = 80.0;
+const BAR_END: f32 = 14.0;
 const BAND_HEIGHT: f32 = 164.0;
 /// How many jobs the band tracks besides the target.
 const TRACKED: usize = 6;
@@ -57,6 +61,8 @@ enum Showing {
     Posts,
     /// What Maverick and the user did with each posting.
     Activity,
+    /// What the user tracks about their life. Fitness is its only part so far.
+    Life,
     /// Connections to Google, TickTick, the models and Chrome, auto-apply, and today's stats.
     Settings,
     /// The first-run guide.
@@ -74,6 +80,7 @@ pub struct MainView {
     outreach: Entity<OutreachView>,
     connections: Entity<Connections>,
     activity: Entity<ActivityView>,
+    fitness: Entity<Fitness>,
     setup: Entity<Setup>,
     /// How many of the applications sent in this run Mav has offered a follow-up for.
     followed_up: usize,
@@ -111,6 +118,7 @@ impl MainView {
         let answers = browser.read(cx).answers_file();
         let outreach = cx.new(|cx| OutreachView::new(browser.clone(), answers, window, cx));
         let board = cx.new(|cx| Board::new(browser.clone(), outreach.clone(), board, database.clone(), window, cx));
+        let fitness = cx.new(|cx| Fitness::new(database.clone(), window, cx));
         let mav = cx.new(|cx| Mav::new(background, database, window, cx));
         let connections = cx.new(|cx| Connections::new(browser.clone(), window, cx));
         let activity = cx.new(|cx| ActivityView::new(browser.clone(), window, cx));
@@ -207,6 +215,7 @@ impl MainView {
             outreach,
             connections,
             activity,
+            fitness,
             setup,
             followed_up: 0,
             band: Band::new(cells),
@@ -251,6 +260,7 @@ impl MainView {
             }),
             Showing::Setup => self.setup.update(cx, |setup, cx| setup.start(window, cx)),
             Showing::Activity => self.activity.update(cx, |activity, cx| activity.focus(window, cx)),
+            Showing::Life => self.fitness.update(cx, |fitness, cx| fitness.open(window, cx)),
         }
         cx.notify();
     }
@@ -372,7 +382,7 @@ impl MainView {
     }
 
     /// The bar: the wordmark, the views, and the link to Chrome.
-    fn bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn bar(&self, width: Pixels, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let showing_now = self.showing;
         let tab = |id: &'static str,
                    name: String,
@@ -405,11 +415,15 @@ impl MainView {
                 .into_any_element()
         };
         let sep = || div().flex_none().w(px(1.)).h(px(16.)).bg(palette.line);
-        TitleBar::new()
-            .h(px(BAR_HEIGHT))
-            .pr(px(14.))
+        // The title bar never shrinks what it holds, so the bar takes a set width: in a narrow
+        // window the status and the link to Chrome give way, and Settings stays in reach.
+        let bar = h_flex()
+            .w(width - px(TRAFFIC_LIGHTS + BAR_END))
+            .gap_3()
+            .justify_between()
             .child(
                 h_flex()
+                    .flex_none()
                     .gap_4()
                     .items_center()
                     .child(
@@ -464,11 +478,14 @@ impl MainView {
                                 None,
                                 Showing::Activity,
                                 cx,
-                            )),
+                            ))
+                            .child(tab("show-life", "Life".to_owned(), "life", None, Showing::Life, cx)),
                     ),
             )
             .child(
                 h_flex()
+                    .flex_1()
+                    .justify_end()
                     .gap_3()
                     .items_center()
                     .min_w_0()
@@ -500,7 +517,7 @@ impl MainView {
                             let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
                         })
                     }))
-                    .child(self.link(palette, cx))
+                    .child(div().min_w_0().overflow_hidden().child(self.link(palette, cx)))
                     .child(sep())
                     .child(tab(
                         "show-settings",
@@ -510,7 +527,8 @@ impl MainView {
                         Showing::Settings,
                         cx,
                     )),
-            )
+            );
+        TitleBar::new().h(px(BAR_HEIGHT)).pr(px(BAR_END)).child(bar)
     }
 
     /// Starts the funnel and outreach schedules, or holds them until first-run Setup finishes.
@@ -794,7 +812,7 @@ fn grid(color: gpui_kit::Hsla) -> impl IntoElement {
 }
 
 impl Render for MainView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         v_flex()
             .relative()
@@ -805,7 +823,7 @@ impl Render for MainView {
             .text_size(px(12.))
             .line_height(px(16.))
             .child(grid(palette.grid))
-            .child(self.bar(&palette, cx))
+            .child(self.bar(window.viewport_size().width, &palette, cx))
             .children(self.notices(&palette, cx))
             // The band tracks jobs, so the Mav view leaves it out.
             .children((self.showing == Showing::Jobs).then(|| self.band(&palette, cx)))
@@ -815,6 +833,7 @@ impl Render for MainView {
                 Showing::Mav => self.mav.clone().into_any_element(),
                 Showing::Posts => self.outreach.clone().into_any_element(),
                 Showing::Activity => self.activity.clone().into_any_element(),
+                Showing::Life => self.fitness.clone().into_any_element(),
                 Showing::Settings => self.connections.clone().into_any_element(),
                 Showing::Setup => self.setup.clone().into_any_element(),
             }))

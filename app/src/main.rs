@@ -9,6 +9,7 @@ mod countdown;
 mod day;
 mod editing;
 mod figure;
+mod fitness;
 mod icon;
 mod main_view;
 mod mav;
