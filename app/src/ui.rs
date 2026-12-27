@@ -192,7 +192,7 @@ pub const SCORE_LANDS: f32 = 1.2;
 /// A score that came in `age` seconds ago. Its figures run for a moment and stop from the left.
 pub fn score_landing(score: Option<u8>, size: f32, age: Option<f32>) -> Div {
     let figures = match (score, age) {
-        (Some(score), Some(age)) => landing_figures(score, age),
+        (Some(score), Some(age)) => landing_figures(&score.to_string(), age),
         (Some(score), None) => score.to_string(),
         (None, _) => "--".to_owned(),
     };
@@ -205,16 +205,15 @@ pub fn score_landing(score: Option<u8>, size: f32, age: Option<f32>) -> Div {
         .child(SharedString::from(figures))
 }
 
-/// The figures a score shows `age` seconds after it came in.
-fn landing_figures(score: u8, age: f32) -> String {
-    let settled = score.to_string();
+/// What a number that settles on `settled` shows `age` seconds after it came in.
+pub fn landing_figures(settled: &str, age: f32) -> String {
     let last = settled.len().saturating_sub(1).max(1) as f32;
     settled
         .chars()
         .enumerate()
         .map(|(place, figure)| {
             let stops = SCORE_LANDS * (0.55 + 0.45 * place as f32 / last);
-            if age >= stops {
+            if age >= stops || !figure.is_ascii_digit() {
                 return figure;
             }
             // The figure changes sixteen times a second.
@@ -485,12 +484,12 @@ mod tests {
 
     #[test]
     fn a_new_score_runs_then_stops_from_the_left_on_its_own_figures() {
-        assert_eq!(landing_figures(86, SCORE_LANDS), "86");
-        assert_eq!(landing_figures(100, SCORE_LANDS + 1.0), "100");
+        assert_eq!(landing_figures("86", SCORE_LANDS), "86");
+        assert_eq!(landing_figures("100", SCORE_LANDS + 1.0), "100");
         // The first figure has stopped while the last one still runs.
         let late = SCORE_LANDS * 0.8;
         let seen: std::collections::HashSet<String> = (0..12)
-            .map(|step| landing_figures(86, late + step as f32 * 0.01))
+            .map(|step| landing_figures("86", late + step as f32 * 0.01))
             .collect();
         assert!(
             seen.iter()

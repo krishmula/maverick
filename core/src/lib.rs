@@ -14,6 +14,7 @@ pub mod description;
 pub mod eightfold;
 pub mod email;
 pub mod extension;
+pub mod fitness;
 pub mod funnel;
 pub mod generic;
 pub mod google;
