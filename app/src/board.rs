@@ -20,6 +20,7 @@ use crate::report;
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
 use crate::verdict::Verdict;
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::{IndexPath, h_flex, v_flex};
@@ -669,9 +670,17 @@ impl ListDelegate for Rows {
                             .failures
                             .get(&entry.link)
                             .map(|(failure, _)| ui::chip(Signal::Failed, failure.label(), &palette)),
-                        (Some(run), Some(Decision::Approved)) => Some(step_chip(&run.step, &palette)),
+                        // The open button says it is the user's turn.
+                        (Some(run), Some(Decision::Approved)) => {
+                            (!matches!(run.step, Step::NeedsYou(_))).then(|| step_chip(&run.step, &palette))
+                        }
                         (_, decision) => decision.map(|decision| decision_chip(decision, &palette)),
                     })
+                    .children(
+                        run.as_ref()
+                            .filter(|_| entry.decision == Some(Decision::Approved))
+                            .and_then(|run| tab_button(run, ix, &palette, cx)),
+                    )
             }
             Section::Submitted => {
                 let sent = self.submitted.get(ix.row)?;
@@ -850,13 +859,7 @@ impl Board {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&list, window, |this, _, event: &ListEvent, _, cx| {
-                // Enter on a posting with an open tab brings the tab forward.
-                if let ListEvent::Confirm(_) = event {
-                    this.show_tab(cx);
-                }
-                cx.notify();
-            }),
+            cx.subscribe(&list, |_, _, _: &ListEvent, cx| cx.notify()),
             cx.observe_in(&browser, window, |this, _, window, cx| {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
@@ -2532,39 +2535,10 @@ impl Board {
             && run
                 .as_ref()
                 .is_some_and(|run| run.tab.is_some() && matches!(run.step, Step::NeedsYou(_) | Step::Ready));
-        let reopen = marked == 0
-            && run
-                .as_ref()
-                .is_some_and(|run| run.tab.is_none() && matches!(run.step, Step::NeedsYou(_)));
-        let primary = if reviewable || reopen {
-            Some(
-                ui::button(
-                    "review-run",
-                    if reopen {
-                        "Reopen application"
-                    } else {
-                        "Review in Chrome"
-                    },
-                    ui::primary_face(
-                        if reopen {
-                            "reopen application"
-                        } else {
-                            "review in chrome"
-                        },
-                        Some("enter"),
-                        palette,
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_tab(cx)))
-                .into_any_element(),
-            )
-        } else {
-            (!word.is_empty()).then(|| {
-                ui::button("approve", name, ui::primary_face(word, Some("a"), palette))
-                    .on_click(cx.listener(|this, _, window, cx| this.decide(Decision::Approved, window, cx)))
-                    .into_any_element()
-            })
-        };
+        let primary = (!word.is_empty()).then(|| {
+            ui::button("approve", name, ui::primary_face(word, Some("a"), palette))
+                .on_click(cx.listener(|this, _, window, cx| this.decide(Decision::Approved, window, cx)))
+        });
         let link_bar = self.link_bar(&entry.address, palette, cx);
         let company_actions = h_flex()
             .gap_2()
@@ -3165,6 +3139,36 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The button on a posting's row that leads to the run's tab, when there is a tab to show or a form
+/// to reopen. It also selects the posting, so the side pane matches the tab.
+fn tab_button(run: &Run, ix: IndexPath, palette: &Palette, cx: &mut Context<ListState<Rows>>) -> Option<AnyElement> {
+    let waits = matches!(run.step, Step::NeedsYou(_) | Step::Ready);
+    let (name, word) = match (&run.tab, waits) {
+        (Some(_), true) => ("Open application", "open application"),
+        (None, true) => ("Reopen application", "reopen application"),
+        (Some(_), false) => ("Show tab", "show tab"),
+        (None, false) => return None,
+    };
+    // Loud only on the user's turn. While Maverick works, the tab is there to look at.
+    let face = if waits {
+        ui::primary_face(word, None, palette)
+    } else {
+        ui::quiet_face(word, palette)
+    };
+    let address = run.address.clone();
+    Some(
+        ui::button(("show-tab", ix.row), name, face.px(px(12.)).py(px(9.)))
+            .on_click(cx.listener(move |list, _, window, cx| {
+                list.set_selected_index(Some(ix), window, cx);
+                cx.emit(ListEvent::Select(ix));
+                let browser = list.delegate().browser.clone();
+                browser.update(cx, |browser, cx| browser.show_run(&address, cx));
+                cx.notify();
+            }))
+            .into_any_element(),
+    )
+}
+
 fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
     let (signal, text) = match &run.step {
         Step::Queued => (None, "Queued. It starts when a slot is free.".to_owned()),
@@ -3272,7 +3276,17 @@ impl Render for Board {
                                     ),
                             )
                             .child(self.add_box(&palette, cx))
-                            .child(div().flex_1().min_h_0().child(List::new(&self.list))),
+                            .child(
+                                div()
+                                    .id("board-list")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_h_0()
+                                    // The list reports a click and Enter as the same event. Only Enter comes as this
+                                    // action, so a click selects the posting and leaves Chrome alone.
+                                    .capture_action(cx.listener(|this, _: &Confirm, _, cx| this.show_tab(cx)))
+                                    .child(List::new(&self.list)),
+                            ),
                     )
                     .child(
                         div()
@@ -4713,6 +4727,70 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    /// Opening a tab for a form that lost its own turns the run to `Opening`, so the step says
+    /// whether the user was taken to Chrome.
+    #[gpui_kit::test]
+    fn a_click_on_a_posting_shows_it_and_only_the_button_or_enter_opens_its_tab(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, browser, _) = ranked_board(cx, scratch.path());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            board.update(cx, |board, cx| board.focus(window, cx));
+            window.press("a", cx);
+            window.press("a", cx);
+        })
+        .unwrap();
+        let wait_on_the_user = |cx: &mut TestAppContext| {
+            browser.update(cx, |browser, cx| {
+                for index in 0..2 {
+                    browser.set_run_step(index, Step::NeedsYou("Sign in".into()), cx);
+                }
+            });
+            cx.run_until_parked();
+        };
+        let opened = |cx: &mut TestAppContext| {
+            browser.read_with(cx, |browser, _| {
+                let runs = browser.queue().runs().iter();
+                runs.filter(|run| run.step == Step::Opening)
+                    .map(|run| run.title.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        wait_on_the_user(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("board-needs-you", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // The button selects its own posting. Chrome is not connected yet, so the posting stays here
+        // instead of moving to the queue.
+        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
+            .unwrap();
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P88"));
+
+        browser.update(cx, |browser, _| browser.connect());
+        cx.update_window(window, |_, window, cx| {
+            window.click_at("board-list", gpui_kit::point(px(100.), px(20.)), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(("show-tab", 0usize)).label(), Some("Reopen application"));
+        })
+        .unwrap();
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P90"));
+        assert!(opened(cx).is_empty(), "{:?}", opened(cx));
+
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        assert_eq!(opened(cx), ["P90 at Example Co"]);
+
+        // The button opens its own posting, not the selected one.
+        wait_on_the_user(cx);
+        select_and_draw(cx, window, &board, 0);
+        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
+            .unwrap();
+        assert_eq!(opened(cx), ["P88 at Example Co"]);
     }
 
     #[gpui_kit::test]
