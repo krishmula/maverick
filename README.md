@@ -57,6 +57,6 @@ cargo test --workspace
 
 ## Layout
 
-- `core/`: `maverick-core` library (Chrome bridge, form fillers, scoring, outreach, Mav, SQLite store).
+- `core/`: `maverick-core` library (Chrome bridge, apply queue, form fillers, scoring, outreach, Mav, SQLite store).
 - `app/`: `maverick` GPUI desktop app and CLI.
 - `extension/`: Manifest V3 Chrome extension (**Maverick Bridge**).

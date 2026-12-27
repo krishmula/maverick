@@ -15,7 +15,6 @@ use crate::main_view::header;
 use crate::motion;
 use crate::outreach::{OutreachView, draft_state, person_line, verdict_signal};
 use crate::progress;
-use crate::queue::{Run, Step};
 use crate::report;
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
@@ -39,6 +38,7 @@ use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
 use maverick_core::paste::{self, Added};
 use maverick_core::platform::{Platform, address_of, application_key};
+use maverick_core::queue::{Run, Step};
 use maverick_core::resumes::{self, Reason};
 use maverick_core::score::{self, APPLY_READY, Breakdown, Profile, REVIEW_SCORE, RequirementItem};
 use maverick_core::store::Store;
@@ -1444,7 +1444,7 @@ impl Board {
         // The posting leaves the queue first, so it cannot start, or submit, while the record is saved.
         self.browser.update(cx, |browser, cx| {
             browser.withdraw(&entry.address, cx);
-            browser.record_submitted(entry.role(), entry.address, false, cx)
+            browser.mark_submitted(entry.role(), entry.address)
         });
     }
 
@@ -1770,8 +1770,7 @@ impl Board {
     /// Brings the selected posting's tab forward, when the queue opened one.
     fn finish_run(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.list.read(cx).delegate().selected_entry().cloned() {
-            self.browser
-                .update(cx, |browser, cx| browser.finish(&entry.address, cx));
+            self.browser.update(cx, |browser, _| browser.finish(&entry.address));
         }
     }
 
@@ -2622,7 +2621,7 @@ impl Board {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(entry) = this.selected_entry(cx).cloned() {
                                     this.browser
-                                        .update(cx, |browser, cx| browser.restore_tab(&entry.address, cx));
+                                        .update(cx, |browser, _| browser.restore_tab(&entry.address));
                                 }
                             }))
                         }),
@@ -3180,7 +3179,7 @@ fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
         ),
         Step::NeedsYou(why) => (Some(Signal::Yours), why.clone()),
         // The report says why Maverick would not submit this form itself, such as an unavailable model.
-        Step::Ready => (Some(Signal::Yours), crate::queue::ready(run.report.as_ref())),
+        Step::Ready => (Some(Signal::Yours), maverick_core::queue::ready(run.report.as_ref())),
         Step::Applied => (Some(Signal::Done), "Submitted and recorded.".to_owned()),
         Step::Failed(_, why) => (Some(Signal::Failed), why.clone()),
     };
@@ -3811,6 +3810,10 @@ mod tests {
             shown(cx),
             ("High but not ready, Ready".into(), Some("High but not ready".into()), 2)
         );
+        wait_until("the runner has caught up", || {
+            browser.read_with(cx, |browser, _| browser.is_caught_up())
+        });
+        cx.run_until_parked();
         browser.update(cx, |browser, cx| {
             browser.set_run_step(0, Step::Ready, cx);
             browser.set_run_step(1, Step::NeedsYou("Sign in".into()), cx);
@@ -3860,7 +3863,7 @@ mod tests {
         let (postings, _) = sample();
         Store::open(&database).unwrap().add_found(&postings).unwrap();
         let address = format!("{READY_ASHBY}?utm_source=mail");
-        crate::browser::record_applied(Some(&database), "Ready at Example Co", &address).unwrap();
+        maverick_core::runner::record_applied(Some(&database), "Ready at Example Co", &address).unwrap();
         let store = Store::open(&database).unwrap();
         let ready = store
             .postings()

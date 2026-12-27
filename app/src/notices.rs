@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use maverick_core::answers::{Kind, Question};
 
-use crate::queue::{Run, Step};
+use maverick_core::queue::{Run, Step};
 
 /// The least time between two waiting forms that ring. The forms between them show silently.
 const RING_GAP: Duration = Duration::from_secs(5 * 60);
@@ -525,7 +525,7 @@ mod tests {
 
     fn asking(kinds: &[(&str, Kind)]) -> Run {
         let mut run = run("A", needs("required fields need your answer."));
-        run.asked = Some(crate::queue::Asked {
+        run.asked = Some(maverick_core::queue::Asked {
             open: kinds
                 .iter()
                 .map(|(title, kind)| Question {
