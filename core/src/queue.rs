@@ -1,9 +1,9 @@
 //! The apply queue: approved postings, filled several at once, each in its own Chrome tab.
 
-use maverick_core::answers::{Given, Question};
-use maverick_core::apply::{End, Report, Sent, System};
-use maverick_core::bridge::Tab;
-use maverick_core::jobs::{ActivityKind, Failure};
+use crate::answers::{Given, Question};
+use crate::apply::{End, FieldResult, Report, Sent, Source, System};
+use crate::bridge::Tab;
+use crate::jobs::{ActivityKind, Failure};
 
 /// How many forms fill at once unless the user picks another number.
 pub const DEFAULT_PARALLEL: usize = 3;
@@ -65,8 +65,18 @@ pub fn after_fill(report: &Report, sent: Option<&Sent>) -> Step {
         // The form's own checks let every page through.
         End::Review => return report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
         End::Sent => return Step::Submitting,
-        End::Stopped(why) | End::MaybeSent(why) => return Step::NeedsYou(why.clone()),
+        End::MaybeSent(why) => return Step::NeedsYou(why.clone()),
+        End::Stopped(why) => {
+            return Step::NeedsYou(match report.without_the_model() {
+                Some(away) => format!("{why} {away}"),
+                None => why.clone(),
+            });
+        }
         End::Page => {}
+    }
+    // The count of open fields alone would read as if the user had no answer to them.
+    if let Some(away) = report.without_the_model() {
+        return Step::NeedsYou(away);
     }
     match report.outcomes.iter().filter(|outcome| outcome.is_open()).count() {
         0 => report.held_for_the_user().map_or(Step::Ready, Step::NeedsYou),
@@ -88,6 +98,109 @@ pub fn logged(step: &Step, report: Option<&Report>) -> Option<(ActivityKind, Str
         Step::NeedsYou(why) => Some((ActivityKind::Waits, why.clone())),
         Step::Ready => Some((ActivityKind::Waits, ready(report))),
         Step::Failed(_, why) => Some((ActivityKind::Failed, why.clone())),
+    }
+}
+
+/// The activity log's entry for a filled form: one sentence with the counts, and one line per
+/// field on how it was answered.
+pub(crate) fn filled(report: &Report) -> (String, String) {
+    let count =
+        |holds: fn(&FieldResult) -> bool| report.outcomes.iter().filter(|outcome| holds(&outcome.result)).count();
+    let parts = [
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::StandardAnswer,
+                        ..
+                    }
+                )
+            }),
+            "from your answers",
+        ),
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::Model { .. },
+                        ..
+                    }
+                )
+            }),
+            "from the model",
+        ),
+        (
+            count(|result| {
+                matches!(
+                    result,
+                    FieldResult::Filled {
+                        by: Source::Draft { .. },
+                        ..
+                    }
+                )
+            }),
+            "drafted",
+        ),
+        (count(|result| matches!(result, FieldResult::Left(_))), "left for you"),
+        (
+            count(|result| matches!(result, FieldResult::Failed(_))),
+            "could not be entered",
+        ),
+    ];
+    let said: Vec<String> = parts
+        .iter()
+        .filter(|(number, _)| *number > 0)
+        .map(|(number, how)| format!("{number} {how}"))
+        .collect();
+    let fields = report.outcomes.len();
+    let what = match said.is_empty() {
+        true => "Filled the form. It had no fields Maverick could read.".to_owned(),
+        false => format!(
+            "Filled the form's {fields} {}: {}.",
+            if fields == 1 { "field" } else { "fields" },
+            said.join(", ")
+        ),
+    };
+    let detail = report
+        .outcomes
+        .iter()
+        .map(|outcome| {
+            let title = outcome.title.lines().next().unwrap_or_default().trim();
+            let how = match &outcome.result {
+                FieldResult::Filled {
+                    shown,
+                    by: Source::StandardAnswer,
+                } => format!("{}, from your answers", short(shown)),
+                FieldResult::Filled {
+                    shown,
+                    by: Source::Model { basis },
+                } => {
+                    format!("{}, from the model, based on: {}", short(shown), short(basis))
+                }
+                FieldResult::Filled {
+                    by: Source::Draft { .. },
+                    ..
+                } => "drafted by the model".to_owned(),
+                FieldResult::Left(why) if outcome.required => format!("left for you (required): {why}"),
+                FieldResult::Left(why) => format!("left for you: {why}"),
+                FieldResult::Failed(why) => format!("could not be entered: {why}"),
+            };
+            format!("{title}: {how}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (what, detail)
+}
+
+/// The start of a long text, on one line.
+fn short(text: &str) -> String {
+    const MOST: usize = 90;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line,
     }
 }
 
@@ -147,7 +260,7 @@ impl Run {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Queue {
     runs: Vec<Run>,
     parallel: usize,
@@ -275,13 +388,41 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use maverick_core::answers::Unanswered;
-    use maverick_core::apply::{FieldResult, Outcome, Source};
+    use crate::answers::Unanswered;
+    use crate::apply::{FieldResult, Outcome, Source};
 
     use super::*;
 
     fn after_fill_alone(report: &Report) -> Step {
         after_fill(report, None)
+    }
+
+    /// The open fields alone would read as if the user had no saved answer to them.
+    #[test]
+    fn a_form_filled_without_the_model_says_so() {
+        for end in [
+            End::Page,
+            End::Stopped("Workday did not take \"My Information\".".into()),
+        ] {
+            let report = Report {
+                outcomes: vec![Outcome {
+                    title: "Will you need sponsorship?".into(),
+                    question: None,
+                    required: true,
+                    result: FieldResult::Left(Unanswered::NoRule),
+                }],
+                model_problem: Some("You've hit your 5-hour limit".into()),
+                note: None,
+                end,
+            };
+            let Step::NeedsYou(why) = after_fill_alone(&report) else {
+                panic!("the form waits");
+            };
+            assert!(
+                why.contains("5-hour limit") && why.contains("Let Maverick finish"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
@@ -403,7 +544,7 @@ mod tests {
             outcomes,
             model_problem: None,
             note: None,
-            end: maverick_core::apply::End::Page,
+            end: crate::apply::End::Page,
         };
         assert_eq!(
             after_fill_alone(&report(vec![outcome(true, filled()), outcome(false, left())])),

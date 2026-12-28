@@ -810,4 +810,37 @@ mod tests {
             Err(FillError::UnexpectedForm(_))
         ));
     }
+
+    #[test]
+    fn another_persons_email_and_phone_are_not_the_users() {
+        let answers: Answers = serde_json::from_str(
+            r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100", "resume": "/tmp/ada.pdf",
+                 "rules": [{ "any": ["Manager's email address"], "answer": "boss@example.com" }] }"#,
+        )
+        .unwrap();
+        let fields = form(&reply(vec![
+            entry("_systemfield_email", "Email", "Email", true),
+            entry("a1", "Referrer's email address", "Email", false),
+            entry("a2", "Emergency contact phone number", "Phone", false),
+            entry("a3", "Manager's email address", "Email", false),
+            entry("a4", "Contact phone number", "Phone", false),
+        ]))
+        .unwrap()
+        .fields;
+        let got: Vec<_> = fields
+            .iter()
+            .map(|field| answers.answer(&field.question).ok())
+            .collect();
+        let text = |text: &str| Some(Answer::Text(text.into()));
+        assert_eq!(
+            got,
+            [
+                text("ada@example.com"),
+                None,
+                None,
+                text("boss@example.com"),
+                text("+1 555 0100")
+            ]
+        );
+    }
 }

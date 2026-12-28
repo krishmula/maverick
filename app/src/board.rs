@@ -15,11 +15,11 @@ use crate::main_view::header;
 use crate::motion;
 use crate::outreach::{OutreachView, draft_state, person_line, verdict_signal};
 use crate::progress;
-use crate::queue::{Run, Step};
 use crate::report;
 use crate::resumes::Library;
 use crate::ui::{self, Palette, Signal};
 use crate::verdict::Verdict;
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::{IndexPath, h_flex, v_flex};
@@ -38,6 +38,7 @@ use maverick_core::linkedin::Person;
 use maverick_core::outreach::Check;
 use maverick_core::paste::{self, Added};
 use maverick_core::platform::{Platform, address_of, application_key};
+use maverick_core::queue::{Run, Step};
 use maverick_core::resumes::{self, Reason};
 use maverick_core::score::{self, APPLY_READY, Breakdown, Profile, REVIEW_SCORE, RequirementItem};
 use maverick_core::store::Store;
@@ -467,6 +468,25 @@ impl Rows {
             .then(|| self.submitted.get(self.selected?.row))
             .flatten()
     }
+
+    /// The link of the selected posting or application.
+    fn selected_link(&self) -> Option<String> {
+        match self.section {
+            Section::Submitted => self.selected_application()?.link.clone(),
+            _ => Some(self.selected_entry()?.link.clone()),
+        }
+    }
+
+    /// The row that shows the posting or application at `link`.
+    fn row_of(&self, link: &str) -> Option<usize> {
+        match self.section {
+            Section::Submitted => self
+                .submitted
+                .iter()
+                .position(|sent| sent.link.as_deref() == Some(link)),
+            _ => self.entries.iter().position(|entry| entry.link == link),
+        }
+    }
 }
 
 pub(crate) fn board_row_id(row: usize) -> ElementId {
@@ -650,9 +670,17 @@ impl ListDelegate for Rows {
                             .failures
                             .get(&entry.link)
                             .map(|(failure, _)| ui::chip(Signal::Failed, failure.label(), &palette)),
-                        (Some(run), Some(Decision::Approved)) => Some(step_chip(&run.step, &palette)),
+                        // The open button says it is the user's turn.
+                        (Some(run), Some(Decision::Approved)) => {
+                            (!matches!(run.step, Step::NeedsYou(_))).then(|| step_chip(&run.step, &palette))
+                        }
                         (_, decision) => decision.map(|decision| decision_chip(decision, &palette)),
                     })
+                    .children(
+                        run.as_ref()
+                            .filter(|_| entry.decision == Some(Decision::Approved))
+                            .and_then(|run| tab_button(run, ix, &palette, cx)),
+                    )
             }
             Section::Submitted => {
                 let sent = self.submitted.get(ix.row)?;
@@ -831,13 +859,7 @@ impl Board {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&list, window, |this, _, event: &ListEvent, _, cx| {
-                // Enter on a posting with an open tab brings the tab forward.
-                if let ListEvent::Confirm(_) = event {
-                    this.show_tab(cx);
-                }
-                cx.notify();
-            }),
+            cx.subscribe(&list, |_, _, _: &ListEvent, cx| cx.notify()),
             cx.observe_in(&browser, window, |this, _, window, cx| {
                 this.move_applied(window, cx);
                 this.follow_runs(window, cx);
@@ -1025,6 +1047,7 @@ impl Board {
         let filter = self.filter.clone();
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             rows.note_new_scores(&data.entries);
             rows.entries = data.entries;
@@ -1035,7 +1058,7 @@ impl Board {
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
             sort_submitted(&mut rows.submitted, submitted_order);
-            select_row(list, 0, window, cx);
+            select_link(list, kept.as_deref(), 0, window, cx);
         });
         self.auto_approve(window, cx);
         cx.notify();
@@ -1421,7 +1444,7 @@ impl Board {
         // The posting leaves the queue first, so it cannot start, or submit, while the record is saved.
         self.browser.update(cx, |browser, cx| {
             browser.withdraw(&entry.address, cx);
-            browser.record_submitted(entry.role(), entry.address, false, cx)
+            browser.mark_submitted(entry.role(), entry.address)
         });
     }
 
@@ -1508,16 +1531,18 @@ impl Board {
         }
     }
 
-    /// Sorts the postings into the lists again, keeping the selection's place.
+    /// Sorts the postings into the lists again. The selected posting stays selected, and when it
+    /// left the list the selection keeps its place.
     fn regroup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (order, filter) = (self.order, self.filter.clone());
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
             let row = list.selected_index().map_or(0, |ix| ix.row);
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
-            select_row(list, row, window, cx);
+            select_link(list, kept.as_deref(), row, window, cx);
         });
         cx.notify();
     }
@@ -1745,8 +1770,7 @@ impl Board {
     /// Brings the selected posting's tab forward, when the queue opened one.
     fn finish_run(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.list.read(cx).delegate().selected_entry().cloned() {
-            self.browser
-                .update(cx, |browser, cx| browser.finish(&entry.address, cx));
+            self.browser.update(cx, |browser, _| browser.finish(&entry.address));
         }
     }
 
@@ -1769,6 +1793,7 @@ impl Board {
         let (submitted_order, filter) = (self.submitted_order, self.filter.clone());
         self.list.update(cx, |list, cx| {
             let row = list.selected_index().map_or(0, |ix| ix.row);
+            let kept = list.delegate().selected_link();
             let rows = list.delegate_mut();
             for sent in new {
                 rows.entries.retain(|entry| entry.address != sent.address);
@@ -1778,7 +1803,7 @@ impl Board {
             }
             rows.refilter(&filter);
             sort_submitted(&mut rows.submitted, submitted_order);
-            select_row(list, row, window, cx);
+            select_link(list, kept.as_deref(), row, window, cx);
         });
         cx.notify();
     }
@@ -2509,39 +2534,10 @@ impl Board {
             && run
                 .as_ref()
                 .is_some_and(|run| run.tab.is_some() && matches!(run.step, Step::NeedsYou(_) | Step::Ready));
-        let reopen = marked == 0
-            && run
-                .as_ref()
-                .is_some_and(|run| run.tab.is_none() && matches!(run.step, Step::NeedsYou(_)));
-        let primary = if reviewable || reopen {
-            Some(
-                ui::button(
-                    "review-run",
-                    if reopen {
-                        "Reopen application"
-                    } else {
-                        "Review in Chrome"
-                    },
-                    ui::primary_face(
-                        if reopen {
-                            "reopen application"
-                        } else {
-                            "review in chrome"
-                        },
-                        Some("enter"),
-                        palette,
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_tab(cx)))
-                .into_any_element(),
-            )
-        } else {
-            (!word.is_empty()).then(|| {
-                ui::button("approve", name, ui::primary_face(word, Some("a"), palette))
-                    .on_click(cx.listener(|this, _, window, cx| this.decide(Decision::Approved, window, cx)))
-                    .into_any_element()
-            })
-        };
+        let primary = (!word.is_empty()).then(|| {
+            ui::button("approve", name, ui::primary_face(word, Some("a"), palette))
+                .on_click(cx.listener(|this, _, window, cx| this.decide(Decision::Approved, window, cx)))
+        });
         let link_bar = self.link_bar(&entry.address, palette, cx);
         let company_actions = h_flex()
             .gap_2()
@@ -2625,7 +2621,7 @@ impl Board {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(entry) = this.selected_entry(cx).cloned() {
                                     this.browser
-                                        .update(cx, |browser, cx| browser.restore_tab(&entry.address, cx));
+                                        .update(cx, |browser, _| browser.restore_tab(&entry.address));
                                 }
                             }))
                         }),
@@ -3142,6 +3138,36 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The button on a posting's row that leads to the run's tab, when there is a tab to show or a form
+/// to reopen. It also selects the posting, so the side pane matches the tab.
+fn tab_button(run: &Run, ix: IndexPath, palette: &Palette, cx: &mut Context<ListState<Rows>>) -> Option<AnyElement> {
+    let waits = matches!(run.step, Step::NeedsYou(_) | Step::Ready);
+    let (name, word) = match (&run.tab, waits) {
+        (Some(_), true) => ("Open application", "open application"),
+        (None, true) => ("Reopen application", "reopen application"),
+        (Some(_), false) => ("Show tab", "show tab"),
+        (None, false) => return None,
+    };
+    // Loud only on the user's turn. While Maverick works, the tab is there to look at.
+    let face = if waits {
+        ui::primary_face(word, None, palette)
+    } else {
+        ui::quiet_face(word, palette)
+    };
+    let address = run.address.clone();
+    Some(
+        ui::button(("show-tab", ix.row), name, face.px(px(12.)).py(px(9.)))
+            .on_click(cx.listener(move |list, _, window, cx| {
+                list.set_selected_index(Some(ix), window, cx);
+                cx.emit(ListEvent::Select(ix));
+                let browser = list.delegate().browser.clone();
+                browser.update(cx, |browser, cx| browser.show_run(&address, cx));
+                cx.notify();
+            }))
+            .into_any_element(),
+    )
+}
+
 fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
     let (signal, text) = match &run.step {
         Step::Queued => (None, "Queued. It starts when a slot is free.".to_owned()),
@@ -3153,7 +3179,7 @@ fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
         ),
         Step::NeedsYou(why) => (Some(Signal::Yours), why.clone()),
         // The report says why Maverick would not submit this form itself, such as an unavailable model.
-        Step::Ready => (Some(Signal::Yours), crate::queue::ready(run.report.as_ref())),
+        Step::Ready => (Some(Signal::Yours), maverick_core::queue::ready(run.report.as_ref())),
         Step::Applied => (Some(Signal::Done), "Submitted and recorded.".to_owned()),
         Step::Failed(_, why) => (Some(Signal::Failed), why.clone()),
     };
@@ -3185,6 +3211,19 @@ fn select_row(list: &mut ListState<Rows>, row: usize, window: &mut Window, cx: &
     list.set_selected_index(selected, window, cx);
     list.scroll_to_selected_item(window, cx);
     cx.notify();
+}
+
+/// Selects the posting or application at `link` wherever it is now, or `row` when the list no longer
+/// shows it. A change in the background must not put a decision on another posting.
+fn select_link(
+    list: &mut ListState<Rows>,
+    link: Option<&str>,
+    row: usize,
+    window: &mut Window,
+    cx: &mut Context<ListState<Rows>>,
+) {
+    let row = link.and_then(|link| list.delegate().row_of(link)).unwrap_or(row);
+    select_row(list, row, window, cx);
 }
 
 impl Render for Board {
@@ -3236,7 +3275,17 @@ impl Render for Board {
                                     ),
                             )
                             .child(self.add_box(&palette, cx))
-                            .child(div().flex_1().min_h_0().child(List::new(&self.list))),
+                            .child(
+                                div()
+                                    .id("board-list")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_h_0()
+                                    // The list reports a click and Enter as the same event. Only Enter comes as this
+                                    // action, so a click selects the posting and leaves Chrome alone.
+                                    .capture_action(cx.listener(|this, _: &Confirm, _, cx| this.show_tab(cx)))
+                                    .child(List::new(&self.list)),
+                            ),
                     )
                     .child(
                         div()
@@ -3761,6 +3810,10 @@ mod tests {
             shown(cx),
             ("High but not ready, Ready".into(), Some("High but not ready".into()), 2)
         );
+        wait_until("the runner has caught up", || {
+            browser.read_with(cx, |browser, _| browser.is_caught_up())
+        });
+        cx.run_until_parked();
         browser.update(cx, |browser, cx| {
             browser.set_run_step(0, Step::Ready, cx);
             browser.set_run_step(1, Step::NeedsYou("Sign in".into()), cx);
@@ -3810,7 +3863,7 @@ mod tests {
         let (postings, _) = sample();
         Store::open(&database).unwrap().add_found(&postings).unwrap();
         let address = format!("{READY_ASHBY}?utm_source=mail");
-        crate::browser::record_applied(Some(&database), "Ready at Example Co", &address).unwrap();
+        maverick_core::runner::record_applied(Some(&database), "Ready at Example Co", &address).unwrap();
         let store = Store::open(&database).unwrap();
         let ready = store
             .postings()
@@ -4599,5 +4652,188 @@ mod tests {
         assert_eq!(host_of("chrome://extensions/"), "extensions");
         assert_eq!(host_of("about:blank"), "about:blank");
         assert_eq!(host_of("file:///Users/me/a.html"), "file:///Users/me/a.html");
+    }
+
+    /// Pending postings P90, P88, P70, P65 and P60, in that order, on lever.co.
+    fn ranked_board(
+        cx: &mut TestAppContext,
+        scratch: &std::path::Path,
+    ) -> (
+        tokio::runtime::Runtime,
+        gpui_kit::AnyWindowHandle,
+        Entity<Board>,
+        Entity<Browser>,
+        Vec<Posting>,
+    ) {
+        cx.executor().allow_parking();
+        let database = scratch.join("maverick.db");
+        let found = Timestamp::now() + jiff::SignedDuration::from_mins(1);
+        let postings: Vec<Posting> = [90u8, 88, 70, 65, 60]
+            .into_iter()
+            .map(|score| Posting {
+                found_at: found,
+                notes: Some(format!("Review - {score}, Backend/Infra: fits")),
+                ..posting(
+                    &format!("https://jobs.lever.co/example/{score}"),
+                    &format!("P{score}"),
+                    Stage::Review,
+                    Some(score),
+                    "10",
+                )
+            })
+            .collect();
+        Store::open(&database).unwrap().add_found(&postings).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::install(cx);
+        });
+        let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+        let background = runtime.handle().clone();
+        let browser = cx.update(|cx| {
+            cx.new(|cx| {
+                let bridge = maverick_core::bridge::Bridge::new();
+                Browser::new(bridge, background, Err("none".into()), None, Some(database.clone()), cx)
+            })
+        });
+        let (window, board) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(900.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let outreach = cx.new(|cx| OutreachView::new(browser.clone(), None, window, cx));
+                cx.new(|cx| Board::new(browser.clone(), outreach, data, Some(database.clone()), window, cx))
+            })
+            .expect("the test window opens")
+        });
+        (runtime, window, board, browser, postings)
+    }
+
+    fn selected_title(cx: &mut TestAppContext, board: &Entity<Board>) -> Option<String> {
+        board.read_with(cx, |board, cx| {
+            board.selected_entry(cx).map(|entry| entry.title.clone())
+        })
+    }
+
+    fn select_and_draw(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, board: &Entity<Board>, row: usize) {
+        cx.update_window(window, |_, window, cx| {
+            let list = board.read(cx).list.clone();
+            list.update(cx, |list, cx| select_row(list, row, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_posting_shows_it_and_only_the_button_or_enter_opens_its_tab(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, browser, _) = ranked_board(cx, scratch.path());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            board.update(cx, |board, cx| board.focus(window, cx));
+            window.press("a", cx);
+            window.press("a", cx);
+        })
+        .unwrap();
+        wait_until("the runner has caught up", || {
+            browser.read_with(cx, |browser, _| browser.is_caught_up())
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            for index in 0..2 {
+                browser.set_run_step(index, Step::NeedsYou("Sign in".into()), cx);
+            }
+        });
+        cx.run_until_parked();
+        let taken_to = |cx: &mut TestAppContext| browser.read_with(cx, |browser, _| browser.taken_to.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("board-needs-you", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        select_and_draw(cx, window, &board, 1);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P88"));
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_at("board-list", gpui_kit::point(px(100.), px(20.)), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(("show-tab", 0usize)).label(), Some("Reopen application"));
+        })
+        .unwrap();
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P90"));
+        assert!(taken_to(cx).is_empty(), "{:?}", taken_to(cx));
+
+        // The button opens and selects its own posting, not the one selected before.
+        cx.update_window(window, |_, window, cx| window.click(("show-tab", 1usize), cx))
+            .unwrap();
+        assert_eq!(taken_to(cx), ["https://jobs.lever.co/example/88"]);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P88"));
+
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        assert_eq!(
+            taken_to(cx),
+            ["https://jobs.lever.co/example/88", "https://jobs.lever.co/example/88"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_keeps_the_selected_posting(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, _browser, postings) = ranked_board(cx, scratch.path());
+        select_and_draw(cx, window, &board, 2);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P70"));
+        cx.update_window(window, |_, window, cx| {
+            let data = BoardData::new(&postings, Vec::new(), &HashMap::new());
+            board.update(cx, |board, cx| board.replace(data, window, cx));
+            window.render_frame(cx);
+            board.update(cx, |board, cx| board.focus(window, cx));
+            window.press("s", cx);
+        })
+        .unwrap();
+        let database = scratch.path().join("maverick.db");
+        let decisions = || Store::open(&database).unwrap().decisions().unwrap();
+        wait_until("the decision is saved", || !decisions().is_empty());
+        assert_eq!(
+            decisions(),
+            HashMap::from([("https://jobs.lever.co/example/70".to_owned(), Decision::Skipped)])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn auto_apply_keeps_the_posting_the_user_reads_selected(cx: &mut TestAppContext) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_runtime, window, board, browser, _) = ranked_board(cx, scratch.path());
+        let database = scratch.path().join("maverick.db");
+        select_and_draw(cx, window, &board, 2);
+        assert_eq!(selected_title(cx, &board).as_deref(), Some("P70"));
+        let scope = auto::Scope {
+            min_score: 80,
+            ..Default::default()
+        };
+        scope.save(&database).unwrap();
+        auto::set_on(&database, true).unwrap();
+        // Chrome connects, so the browser has room and tells the board.
+        browser.update(cx, |browser, cx| {
+            browser.connect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let approved = browser.read_with(cx, |browser, _| browser.queue().runs().len());
+        assert!(approved > 0, "Auto-apply approved a posting above the selected one");
+        assert_eq!(
+            selected_title(cx, &board).as_deref(),
+            Some("P70"),
+            "{approved} approved"
+        );
     }
 }

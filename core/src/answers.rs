@@ -1095,14 +1095,7 @@ impl Answers {
         let decision = question.decision();
         let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
         if decision.is_some() || unshared && question.kind != Kind::File || question.needs_the_whole_question() {
-            // A rule that holds the whole question is the user's own decision on it.
-            let title = normalized(own_words(&question.title));
-            let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
-                self.rules.iter().any(|rule| {
-                    rule.any.iter().any(|phrase| normalized(phrase) == title)
-                        && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
-                })
-            });
+            let decided = self.whole_question_rule(own_words(&question.title));
             let Some(decision) = decision else {
                 let open = match unshared {
                     true => Unanswered::NeedsUser,
@@ -1137,8 +1130,20 @@ impl Answers {
                 }
                 return Ok(Answer::File(transcript));
             }
-            (Kind::Email, _) => return Ok(Answer::Text(self.email.clone())),
-            (Kind::Phone, _) => return Ok(Answer::Text(self.phone.clone())),
+            (Kind::Email | Kind::Phone, _) => {
+                let title = own_words(&question.title);
+                if let Some(answer) = self.whole_question_rule(title) {
+                    return question.kind.answer_from(answer);
+                }
+                if asks_about_another_person(title) {
+                    return Err(Unanswered::NoRule);
+                }
+                let own = match question.kind {
+                    Kind::Email => &self.email,
+                    _ => &self.phone,
+                };
+                return Ok(Answer::Text(own.clone()));
+            }
             (Kind::Unsupported(kind), _) => return Err(Unanswered::Unsupported(kind.clone())),
             // A rule about the phone number must not answer these two.
             (kind, Some(Role::PhoneKind)) => return phone_kind(kind),
@@ -1416,6 +1421,17 @@ impl Answers {
         }
     }
 
+    /// The answer of a rule that holds the whole of `title`, which is the user's own decision on it.
+    fn whole_question_rule(&self, title: &str) -> Option<&str> {
+        let title = normalized(title);
+        self.rule_answer(&title).ok().flatten().filter(|_| {
+            self.rules.iter().any(|rule| {
+                rule.any.iter().any(|phrase| normalized(phrase) == title)
+                    && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
+            })
+        })
+    }
+
     /// The answer of each rule that covers `title`.
     pub(crate) fn rule_answers(&self, title: &str) -> Vec<&str> {
         let title = normalized(title);
@@ -1426,6 +1442,40 @@ impl Answers {
             .map(|rule| rule.answer.as_str())
             .collect()
     }
+}
+
+/// True when an email or phone question names someone other than the user, such as "Referrer's
+/// email address" or "Emergency contact phone".
+fn asks_about_another_person(title: &str) -> bool {
+    const OTHERS: [&str; 24] = [
+        "referrer",
+        "referrers",
+        "referral",
+        "referred",
+        "referring",
+        "referee",
+        "reference",
+        "references",
+        "emergency",
+        "manager",
+        "supervisor",
+        "employer",
+        "employee",
+        "recruiter",
+        "colleague",
+        "coworker",
+        "friend",
+        "relative",
+        "guardian",
+        "parent",
+        "spouse",
+        "kin",
+        "professor",
+        "advisor",
+    ];
+    normalized(title)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| OTHERS.contains(&word))
 }
 
 /// True when `answer` says no to a question about the user's transcript.
