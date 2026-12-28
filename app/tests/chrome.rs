@@ -896,11 +896,15 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
         .collect();
     assert_eq!(saved.len(), 1);
     assert!(note.contains(&saved[0].display().to_string()), "{note}");
-    let capture = fs::read_to_string(&saved[0]).unwrap();
+    let capture: serde_json::Value = serde_json::from_str(&fs::read_to_string(&saved[0]).unwrap()).unwrap();
+    // The time and the test server's port hold any digits.
+    let mut held = capture.clone();
+    held["captured_at"].take();
+    held["address"].take();
+    let held = held.to_string();
     for private in ["Prefilled Person", "(+1)", "Ada", "415", "Nothing to add"] {
-        assert!(!capture.contains(private), "the capture holds {private:?}");
+        assert!(!held.contains(private), "the capture holds {private:?}");
     }
-    let capture: serde_json::Value = serde_json::from_str(&capture).unwrap();
     assert_eq!(capture["page"], "applyFlowMyInfoPage");
     assert_eq!(capture["step"], "My Information");
     assert_eq!(capture["structure"]["fields"].as_array().unwrap().len(), 18);
@@ -3851,6 +3855,54 @@ async fn a_scan_sees_radio_buttons_hidden_behind_their_labels() {
         page.evaluate("document.getElementById('v1').checked").await.unwrap(),
         true
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_press_never_lands_on_what_moved_under_the_mouse() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    // The mouse arriving moves the wanted row down, and puts another one in its place.
+    let url = serve(
+        r#"<title>Moving</title><style>button { display: block; height: 40px; width: 200px }</style>
+        <div id="list"><button id="wanted">Wanted</button></div>
+        <script>
+        window.heard = [];
+        for (const kind of ['pointerdown', 'mousedown', 'mouseup', 'click'])
+            document.addEventListener(kind, (event) => heard.push(kind + ' ' + event.target.id));
+        document.getElementById('wanted').addEventListener('mousemove', () => {
+            const other = document.createElement('button');
+            other.id = 'other';
+            document.getElementById('list').prepend(other);
+        }, {once: true});
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    page.click(&Locator::css("#wanted")).await.unwrap();
+    assert_eq!(
+        page.evaluate("[!!document.getElementById('other'), heard]")
+            .await
+            .unwrap(),
+        json!([
+            true,
+            [
+                "pointerdown wanted",
+                "mousedown wanted",
+                "mouseup wanted",
+                "click wanted"
+            ]
+        ])
+    );
+    // A press meant for something else later is heard as usual.
+    page.click(&Locator::css("#other")).await.unwrap();
+    assert_eq!(page.evaluate("heard.at(-1)").await.unwrap(), "click other");
 }
 
 #[tokio::test(flavor = "multi_thread")]
