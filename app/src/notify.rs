@@ -186,6 +186,15 @@ pub fn quiet_source(source: &str, since: &str) -> Notice {
     )
 }
 
+/// The notice for a question whose saved answer keeps failing at the first try.
+pub fn failing_question(title: &str, system: &str, forms: u32) -> Notice {
+    news(
+        format!("{title} failed at the first try on {forms} {system} forms"),
+        "This may be a fault in Maverick. Check the answer on those forms. Settings shows it under Stats.",
+        Opens::Settings,
+    )
+}
+
 /// The notice for a hiring-post sweep that drafted notes.
 pub fn post_drafts(count: usize) -> Option<Notice> {
     let title = match count {

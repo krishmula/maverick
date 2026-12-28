@@ -19,7 +19,7 @@ use maverick_core::email::{self, EnrichmentProvider, ProviderStatus};
 use maverick_core::google::{self, Account, Client, MOST_ACCOUNTS};
 use maverick_core::limits::Limits;
 use maverick_core::platform::Platform;
-use maverick_core::stats::{DayStats, QuietSource};
+use maverick_core::stats::{DayStats, FailingQuestion, QuietSource};
 use maverick_core::store::Store;
 use maverick_core::ticktick::{self, Project, Settings};
 use maverick_core::workday;
@@ -167,6 +167,8 @@ pub struct Connections {
     stats: Option<Result<DayStats, String>>,
     /// Sources that have sent no posting for longer than they usually go.
     quiet: Vec<QuietSource>,
+    /// The questions whose saved answer keeps failing at the first try.
+    failing: Vec<FailingQuestion>,
     /// How many postings Maverick applied to on each of the last days, oldest first.
     month: Vec<u32>,
     /// When the counts last came in, so the strip of days shows from the left once.
@@ -306,6 +308,7 @@ impl Connections {
             scope_companies: Vec::new(),
             stats: None,
             quiet: Vec::new(),
+            failing: Vec::new(),
             month: Vec::new(),
             counted: std::time::Instant::now(),
             models,
@@ -494,6 +497,7 @@ impl Connections {
                     Ok((
                         stats,
                         store.quiet_sources(now)?,
+                        store.failing_questions(now)?,
                         store.applied_by_day(today, DAYS_SHOWN)?,
                     ))
                 })
@@ -502,8 +506,9 @@ impl Connections {
         cx.spawn(async move |this, cx| {
             let read = read.await.map_err(|error| error.to_string()).and_then(|read| read);
             this.update(cx, |this, cx| {
-                this.stats = Some(read.map(|(stats, quiet, month)| {
+                this.stats = Some(read.map(|(stats, quiet, failing, month)| {
                     this.quiet = quiet;
+                    this.failing = failing;
                     if this.month != month {
                         this.counted = std::time::Instant::now();
                     }
@@ -1831,8 +1836,18 @@ impl Connections {
                 quiet.source,
                 ui::pacific_time(quiet.last)
             );
+            (("quiet-source", index), words)
+        });
+        let failing = self.failing.iter().enumerate().map(|(index, failing)| {
+            let words = format!(
+                "{} failed at the first try on {} {} forms this week. This may be a fault in Maverick.",
+                failing.title, failing.forms, failing.system
+            );
+            (("failing-question", index), words)
+        });
+        let warnings = quiet.chain(failing).map(|(id, words)| {
             h_flex()
-                .id(("quiet-source", index))
+                .id(id)
                 .test_support()
                 .aria_label(words.clone())
                 .gap(px(10.))
@@ -1843,7 +1858,7 @@ impl Connections {
                 .child(ui::square(palette.signal(Signal::Failed)))
                 .child(ui::serif(words).text_color(palette.ink))
         });
-        let panel = panel.children(quiet);
+        let panel = panel.children(warnings);
         let sources: Vec<(String, u32)> = if stats.jobs_by_source.is_empty() {
             vec![("none yet".into(), 0)]
         } else {
@@ -2556,12 +2571,23 @@ mod tests {
                     source: "Notify.careers".into(),
                     last: "2026-11-29T18:10:18Z".parse().unwrap(),
                 }];
+                view.failing = vec![maverick_core::stats::FailingQuestion {
+                    title: "Degree".into(),
+                    system: "Greenhouse".into(),
+                    forms: 4,
+                }];
             });
             window.render_frame(cx);
             assert!(window.try_find("google-count").is_none());
             assert_eq!(
                 window.find(("quiet-source", 0usize)).label(),
                 Some("No new postings from Notify.careers since Nov 29, 10:10 AM.")
+            );
+            assert_eq!(
+                window.find(("failing-question", 0usize)).label(),
+                Some(
+                    "Degree failed at the first try on 4 Greenhouse forms this week. This may be a fault in Maverick."
+                )
             );
             assert_eq!(window.find("stats-jobs").label(), Some("jobs found 15"));
             assert_eq!(

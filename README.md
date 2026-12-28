@@ -54,7 +54,16 @@ Requires Xcode and Rust (edition 2024).
 ```sh
 cargo run --release -p maverick
 cargo test --workspace
+scripts/chrome-tests.sh   # fills the test pages in a real Chrome
 ```
+
+## Release
+
+1. Merge the version bump into `main`, and check out that commit.
+2. Run `scripts/compare/compare.py --record`. It fills the same live forms with the released version and with this commit, submits none of them, and records the result on GitHub.
+3. Push the tag. The release stops unless the comparison and the macOS checks passed for that commit.
+
+A question that changed on purpose can be let through with `--accept "Question"`.
 
 ## Layout
 

@@ -1150,6 +1150,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Review,
     };
@@ -1184,6 +1185,7 @@ async fn fill_pages(page: &Page, answers: &Answers, job: &Job, captures: Option<
             let before = done.len();
             let report = fill_one(page, answers, job, captures, &mut done).await?;
             whole.model_problem = whole.model_problem.or(report.model_problem);
+            whole.add_first_try_failures(report.first_try_failures);
             if report.outcomes.is_empty() {
                 break;
             }

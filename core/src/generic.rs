@@ -292,6 +292,7 @@ async fn fill_steps(
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Page,
     };
@@ -955,6 +956,7 @@ fn only_beside_a_posting(snapshot: &Snapshot) -> bool {
 
 pub(crate) fn merge_report(whole: &mut Report, step: Report) {
     whole.model_problem = whole.model_problem.take().or(step.model_problem);
+    whole.add_first_try_failures(step.first_try_failures);
     whole.outcomes.extend(step.outcomes);
 }
 
@@ -1123,20 +1125,29 @@ pub(crate) async fn probe_comboboxes(
     Ok(())
 }
 
+/// How long an open list must show the same options before they count as all of them. A slow page
+/// draws them a few at a time, and a list read too early may leave out the user's answer.
+const OPTIONS_SETTLE: Duration = Duration::from_millis(450);
+
+/// The longest a list that is still drawing its options is watched.
+const OPTIONS_DRAWN: Duration = Duration::from_secs(6);
+
 /// The options an opened list shows once they stop changing, without those in `before`.
 async fn options_shown(page: &Page, offered: &str, before: &[String]) -> Vec<String> {
-    let deadline = Instant::now() + OPTIONS_WAIT;
+    let opened = Instant::now();
     let mut found: Vec<String> = Vec::new();
-    while Instant::now() < deadline {
+    let mut since = Instant::now();
+    // An empty list is given up soon. One that is still drawing gets more time.
+    while opened.elapsed() < if found.is_empty() { OPTIONS_WAIT } else { OPTIONS_DRAWN } {
         tokio::time::sleep(Duration::from_millis(80)).await;
         if let Ok(value) = page.evaluate(offered).await
             && let Ok(mut options) = serde_json::from_value::<Vec<String>>(value)
         {
             options.retain(|option| !before.contains(option));
-            // A list can draw its options a few at a time.
-            let settled = !options.is_empty() && options == found;
-            found = options;
-            if settled {
+            if options != found {
+                found = options;
+                since = Instant::now();
+            } else if !found.is_empty() && since.elapsed() >= OPTIONS_SETTLE {
                 break;
             }
         }
@@ -2933,6 +2944,7 @@ mod tests {
                 },
             }],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: End::Page,
         };

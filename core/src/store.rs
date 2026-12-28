@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
+use crate::apply::FirstTryFailure;
 use crate::jobs::{
     Activity, ActivityKind, Application, ApplicationStatus, Decision, Failure, Outreach, Posting, Sponsorship, Stage,
 };
@@ -323,6 +324,7 @@ const MIGRATIONS: &[&str] = &[
 ",
     include_str!("application_answers.sql"),
     include_str!("fitness.sql"),
+    include_str!("first_tries.sql"),
 ];
 
 pub struct Store {
@@ -582,6 +584,32 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Keeps the answers that did not go in at the first try on one form.
+    pub fn record_first_try_failures(
+        &mut self,
+        at: Timestamp,
+        address: &str,
+        system: &str,
+        failures: &[FirstTryFailure],
+    ) -> Result<(), StoreError> {
+        let write = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for failure in failures {
+            write.execute(
+                "INSERT INTO first_try_failures (at, address, system, title, problem, app_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    at.to_string(),
+                    address,
+                    system,
+                    failure.title.trim(),
+                    failure.problem,
+                    env!("CARGO_PKG_VERSION")
+                ],
+            )?;
+        }
+        write.commit()
     }
 
     /// The latest `limit` entries of the activity log, the newest first.

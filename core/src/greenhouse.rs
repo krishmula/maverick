@@ -738,6 +738,11 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     if !posting(&address).is_some_and(|posting| posting.on_form) {
         return Err(FillError::NotAPosting(address));
     }
+    fill_open(page, answers).await
+}
+
+/// Fills the form the tab shows, whatever its address.
+pub async fn fill_open(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     let described = page
         .evaluate(FORM_DATA)
         .await

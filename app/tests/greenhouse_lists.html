@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- Copies how Greenhouse's lists behaved on live forms on 2026-12-28:
+     - A click or the down arrow opens a list. Typed text does not.
+     - A list that was opened before does not search for text typed while it is closed. It shows
+       "No options" when it opens. -->
+<title>Engineer at Example Co</title>
+<form id="application-form">
+  <div><label for="first_name">First Name</label><input id="first_name" type="text" required></div>
+  <div><label for="email">Email</label><input id="email" type="email" required></div>
+  <div class="application--submit"><button type="submit">Submit application</button></div>
+</form>
+<script>
+  const question = (name, label, type) => ({ label, required: true, fields: [{ name, type, values: [] }] });
+  window.__remixContext = { state: { loaderData: { posting: { jobPost: {
+    title: "Engineer", job_post_location: "Remote", content: "", eeoc_sections: [],
+    questions: [question("first_name", "First Name", "input_text"), question("email", "Email", "input_text")],
+    education_config: { school_name: "required", degree: "required", discipline: "required" },
+  } } } } };
+  fetch("/uncacheable_attributes/presigned_fields");
+
+  const LISTS = {
+    school: ["School", ["Example State University", "Example Technical College"]],
+    degree: ["Degree", ["Bachelor's Degree", "Master's Degree", "Other"]],
+    discipline: ["Discipline", ["Biology", "Computer Science"]],
+  };
+  const form = document.forms[0];
+  form.onsubmit = (event) => { event.preventDefault(); window.sent = true; };
+  for (const [name, [label, options]] of Object.entries(LISTS)) {
+    const box = document.createElement("div");
+    box.className = "select__container";
+    box.innerHTML = `<label for="${name}--0">${label}</label>
+      <div class="select__control"><div class="select__value"></div>
+      <input id="${name}--0" type="text" role="combobox" aria-expanded="false" aria-haspopup="true"
+        aria-controls="${name}-list" autocomplete="off" aria-required="true"></div>`;
+    form.lastElementChild.before(box);
+    const input = box.querySelector("input");
+    let menu = null, openedBefore = false, missed = false;
+    const draw = () => {
+      const found = missed ? [] : options.filter((text) => text.toLowerCase().includes(input.value.toLowerCase()));
+      menu.replaceChildren(...found.map((text) => {
+        const option = document.createElement("div");
+        option.className = "select__option";
+        option.setAttribute("role", "option");
+        option.textContent = text;
+        option.onclick = (event) => {
+          event.stopPropagation();
+          box.querySelector(".select__value").innerHTML = `<div class="select__single-value"></div>`;
+          box.querySelector(".select__single-value").textContent = text;
+          input.value = "";
+          close();
+        };
+        return option;
+      }));
+      if (!found.length) menu.textContent = "No options";
+    };
+    const open = () => {
+      if (menu) return;
+      menu = document.createElement("div");
+      menu.className = "select__menu";
+      menu.id = `${name}-list`;
+      menu.setAttribute("role", "listbox");
+      box.append(menu);
+      input.setAttribute("aria-expanded", "true");
+      openedBefore = true;
+      draw();
+    };
+    const close = () => {
+      menu?.remove();
+      menu = null;
+      missed = false;
+      input.setAttribute("aria-expanded", "false");
+    };
+    input.addEventListener("input", () => {
+      missed = !menu && openedBefore && input.value !== "";
+      if (menu) draw();
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") open();
+      if (event.key === "Escape") close();
+    });
+    box.querySelector(".select__control").addEventListener("click", open);
+  }
+</script>

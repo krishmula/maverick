@@ -86,6 +86,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Review,
     };
@@ -240,6 +241,7 @@ pub async fn fill_with(page: &Page, answers: &Answers, sign_ins: &impl SignIns) 
                     }
                     let report = fill_step(page, answers, &job, &key).await?;
                     whole.model_problem = whole.model_problem.or(report.model_problem);
+                    whole.add_first_try_failures(report.first_try_failures);
                     let count =
                         |holds: fn(&Outcome) -> bool| report.outcomes.iter().filter(|outcome| holds(outcome)).count();
                     let failed = count(|outcome| matches!(outcome.result, FieldResult::Failed(_)));

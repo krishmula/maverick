@@ -1,0 +1,37 @@
+{
+  "name": "Ada Example",
+  "email": "ada@example.com",
+  "phone": "+1 415 555 0100",
+  "location": "Springfield, Illinois",
+  "address": {
+    "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+    "postal_code": "62701", "country": "United States of America"
+  },
+  "work": [
+    { "title": "Software Engineer", "company": "Example Robotics", "location": "Springfield, Illinois",
+      "from": "2023-06", "description": "Built a job queue in Rust." },
+    { "title": "Software Intern", "company": "Example Labs", "location": "Springfield, Illinois",
+      "from": "2022-05", "to": "2022-08", "description": "Wrote tests." }
+  ],
+  "education": [
+    { "school": "San Jose State University", "degree": "Master of Science", "field": "Computer Science",
+      "from": "2021", "to": "2023", "grade": "3.8" },
+    { "school": "University of Illinois", "degree": "Bachelor of Science", "field": "Computer Science",
+      "from": "2017", "to": "2021" }
+  ],
+  "rules": [
+    { "any": ["linkedin"], "answer": "https://www.linkedin.com/in/ada-example" },
+    { "any": ["github"], "answer": "https://github.com/ada-example" },
+    { "any": ["website", "portfolio"], "answer": "https://ada.example.com" },
+    { "any": ["start date", "when can you start"], "answer": "2027-02-01" },
+    { "any": ["how did you hear"], "answer": "LinkedIn" },
+    { "any": ["authorized to work", "legally authorized"], "answer": "yes" },
+    { "any": ["sponsorship"], "answer": "no" },
+    { "any": ["relocat"], "answer": "yes" },
+    { "any": ["gender"], "not": ["transgender"], "answer": "Woman" },
+    { "any": ["hispanic"], "answer": "No" },
+    { "any": ["veteran"], "answer": "I am not a protected veteran" },
+    { "any": ["disability"], "answer": "No, I do not have a disability and have not had one in the past" }
+  ],
+  "disclosures": ["The applicant chooses to disclose gender: woman. Not a veteran. No disability."]
+}

@@ -818,12 +818,21 @@ pub struct Outcome {
     pub result: FieldResult,
 }
 
+/// A saved answer that did not go in at the first try, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FirstTryFailure {
+    pub title: String,
+    pub problem: String,
+}
+
 /// What a fill did, field by field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub outcomes: Vec<Outcome>,
     /// Why the model could not be asked, when it could not. The standard answers still went in.
     pub model_problem: Option<String>,
+    /// The saved answers that did not go in at the first try, also those a later try entered.
+    pub first_try_failures: Vec<FirstTryFailure>,
     /// What else the user should know about this fill, when an application system has something to say.
     pub note: Option<String>,
     pub end: End,
@@ -850,8 +859,18 @@ impl Report {
         Self {
             outcomes: Vec::new(),
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: End::Page,
+        }
+    }
+
+    /// Adds the first tries that failed on one step of the form. A field that failed on two looks counts once.
+    pub(crate) fn add_first_try_failures(&mut self, failures: Vec<FirstTryFailure>) {
+        for failure in failures {
+            if !self.first_try_failures.iter().any(|known| known.title == failure.title) {
+                self.first_try_failures.push(failure);
+            }
         }
     }
 
@@ -1153,6 +1172,18 @@ where
     let mut model_problem = None;
     let mut previous = vec![String::new(); fields.len()];
     let mut snapshot = inspect(page, fields, &mut results, answers.handed_back).await?;
+    // The model may get these in on a second try, which would hide that the first one never works.
+    // A list that words the answer another way is the model's to match, so it is no failure.
+    let first_try_failures: Vec<FirstTryFailure> = (0..fields.len())
+        .filter(|&i| planned[i].is_ok() && offered[i].is_empty())
+        .filter_map(|i| match &results[i] {
+            FieldResult::Failed(problem) => Some(FirstTryFailure {
+                title: fields[i].question.title.clone(),
+                problem: problem.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
     // Ashby and Greenhouse describe questions via API without the selections
     // already in the tab. On handback, verify those against the live controls.
     if answers.handed_back {
@@ -1391,6 +1422,7 @@ where
     Ok(Report {
         outcomes,
         model_problem,
+        first_try_failures,
         note: None,
         end: End::Page,
     })
@@ -1808,6 +1840,7 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
     Report {
         outcomes,
         model_problem,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Page,
     }
@@ -2033,6 +2066,7 @@ mod tests {
         Report {
             outcomes,
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end,
         }
