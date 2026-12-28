@@ -388,6 +388,8 @@ pub enum Unanswered {
     Held,
     /// Another answer makes this field go away, as the last month of a job the user holds now.
     NotNeeded,
+    /// The form tells people not to write here. It is there to catch programs.
+    LeftBlank,
 }
 
 impl fmt::Display for Unanswered {
@@ -404,6 +406,7 @@ impl fmt::Display for Unanswered {
             Self::Unsupported(kind) => write!(f, "Maverick cannot fill a {kind} field yet"),
             Self::Held => f.write_str("the form already held an answer, and Maverick kept it"),
             Self::NotNeeded => f.write_str("another answer on this page makes this one unnecessary"),
+            Self::LeftBlank => f.write_str("the form asks people to leave this one blank"),
         }
     }
 }
@@ -1080,6 +1083,9 @@ impl Answers {
             let given = answers.iter().find(|given| normalized(&given.question) == title)?;
             question.kind.answer_from(&given.answer).ok()
         };
+        if asks_to_stay_blank(&question.title) {
+            return from(&self.given).ok_or(Unanswered::LeftBlank);
+        }
         // A question that takes the user's own decision is never answered away from the form.
         if !question.takes_a_short_answer() {
             return self.standard_answer(question);
@@ -1095,14 +1101,7 @@ impl Answers {
         let decision = question.decision();
         let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
         if decision.is_some() || unshared && question.kind != Kind::File || question.needs_the_whole_question() {
-            // A rule that holds the whole question is the user's own decision on it.
-            let title = normalized(own_words(&question.title));
-            let decided = self.rule_answer(&title).ok().flatten().filter(|_| {
-                self.rules.iter().any(|rule| {
-                    rule.any.iter().any(|phrase| normalized(phrase) == title)
-                        && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
-                })
-            });
+            let decided = self.whole_question_rule(own_words(&question.title));
             let Some(decision) = decision else {
                 let open = match unshared {
                     true => Unanswered::NeedsUser,
@@ -1137,8 +1136,20 @@ impl Answers {
                 }
                 return Ok(Answer::File(transcript));
             }
-            (Kind::Email, _) => return Ok(Answer::Text(self.email.clone())),
-            (Kind::Phone, _) => return Ok(Answer::Text(self.phone.clone())),
+            (Kind::Email | Kind::Phone, _) => {
+                let title = own_words(&question.title);
+                if let Some(answer) = self.whole_question_rule(title) {
+                    return question.kind.answer_from(answer);
+                }
+                if asks_about_another_person(title) {
+                    return Err(Unanswered::NoRule);
+                }
+                let own = match question.kind {
+                    Kind::Email => &self.email,
+                    _ => &self.phone,
+                };
+                return Ok(Answer::Text(own.clone()));
+            }
             (Kind::Unsupported(kind), _) => return Err(Unanswered::Unsupported(kind.clone())),
             // A rule about the phone number must not answer these two.
             (kind, Some(Role::PhoneKind)) => return phone_kind(kind),
@@ -1416,6 +1427,17 @@ impl Answers {
         }
     }
 
+    /// The answer of a rule that holds the whole of `title`, which is the user's own decision on it.
+    fn whole_question_rule(&self, title: &str) -> Option<&str> {
+        let title = normalized(title);
+        self.rule_answer(&title).ok().flatten().filter(|_| {
+            self.rules.iter().any(|rule| {
+                rule.any.iter().any(|phrase| normalized(phrase) == title)
+                    && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
+            })
+        })
+    }
+
     /// The answer of each rule that covers `title`.
     pub(crate) fn rule_answers(&self, title: &str) -> Vec<&str> {
         let title = normalized(title);
@@ -1426,6 +1448,40 @@ impl Answers {
             .map(|rule| rule.answer.as_str())
             .collect()
     }
+}
+
+/// True when an email or phone question names someone other than the user, such as "Referrer's
+/// email address" or "Emergency contact phone".
+fn asks_about_another_person(title: &str) -> bool {
+    const OTHERS: [&str; 24] = [
+        "referrer",
+        "referrers",
+        "referral",
+        "referred",
+        "referring",
+        "referee",
+        "reference",
+        "references",
+        "emergency",
+        "manager",
+        "supervisor",
+        "employer",
+        "employee",
+        "recruiter",
+        "colleague",
+        "coworker",
+        "friend",
+        "relative",
+        "guardian",
+        "parent",
+        "spouse",
+        "kin",
+        "professor",
+        "advisor",
+    ];
+    normalized(title)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| OTHERS.contains(&word))
 }
 
 /// True when `answer` says no to a question about the user's transcript.
@@ -1443,6 +1499,39 @@ fn today() -> String {
         .to_string()
 }
 
+/// Whether a field tells every person to leave it empty, such as "If you're a human, leave this
+/// line blank". One to leave empty only in some cases, such as "Leave blank if none", does not.
+fn asks_to_stay_blank(title: &str) -> bool {
+    let title = normalized(title).replace('\u{2019}', "'");
+    title.split(['.', '?', '!', ';', '(', ')']).any(|sentence| {
+        let words: Vec<&str> = sentence
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|word| !word.is_empty())
+            .collect();
+        let has = |any: &[&str]| words.iter().any(|word| any.contains(word));
+        let told = words.iter().position(|word| *word == "leave").is_some_and(|at| {
+            words[at + 1..]
+                .iter()
+                .take(4)
+                .any(|word| ["blank", "empty"].contains(word))
+        });
+        let refused = [
+            "not leave",
+            "don't leave",
+            "never leave",
+            "cannot leave",
+            "can't leave",
+            "may leave",
+            "can leave",
+        ]
+        .iter()
+        .any(|words| sentence.contains(words));
+        told && !refused
+            && (has(&["human", "humans"]) && !sentence.contains("human resource")
+                || !has(&["if", "unless", "when", "where", "otherwise", "should", "to", "or"]))
+    })
+}
+
 /// A month written `YYYY-MM`, or a year written `YYYY`, as an answer to a date field.
 fn month(kind: &Kind, stated: &str) -> Result<Answer, Unanswered> {
     let day = match stated.trim().len() {
@@ -1452,6 +1541,12 @@ fn month(kind: &Kind, stated: &str) -> Result<Answer, Unanswered> {
     };
     match kind {
         Kind::Date => kind.answer_from(&day),
+        // A list of months takes the month's name.
+        Kind::Choice { options } if stated.trim().len() == 7 => day
+            .parse::<Date>()
+            .ok()
+            .and_then(|day| option(options, &day.strftime("%B").to_string()).ok())
+            .map_or_else(|| kind.answer_from(stated), |month| Ok(Answer::Choice(month))),
         // A form that takes the month as text gets it as the user wrote it.
         _ => kind.answer_from(stated),
     }
@@ -1822,16 +1917,23 @@ pub(crate) fn name_follow_ups(titles: Vec<&mut String>) {
     ];
     let follows = |title: &str| {
         let title = title.trim().to_lowercase();
-        title.len() < 80 && STARTS.iter().any(|start| title.starts_with(start))
+        title.len() < 80
+            && !title.contains(&FOLLOWS.to_lowercase())
+            && STARTS.iter().any(|start| title.starts_with(start))
     };
     let mut before: Option<String> = None;
     for title in titles {
         if !follows(title) {
             before = Some(title.clone());
         } else if let Some(before) = &before {
-            *title = format!("{}{FOLLOWS}{before})", title.trim());
+            follow(title, before);
         }
     }
+}
+
+/// Adds the question that `title` follows to it.
+pub(crate) fn follow(title: &mut String, before: &str) {
+    *title = format!("{}{FOLLOWS}{before})", title.trim());
 }
 
 /// The ways forms spell an answer, the user's own spelling first. Forms list the United States
@@ -1893,6 +1995,14 @@ mod tests {
         );
         assert_eq!(ask(Kind::Date, Role::Work(0, WorkPart::From)), day(2023, 6));
         assert_eq!(ask(Kind::Date, Role::Work(1, WorkPart::To)), day(2022, 8));
+        let months = Kind::Choice {
+            options: options(&["June", "July", "August"]),
+        };
+        assert_eq!(
+            ask(months.clone(), Role::Work(0, WorkPart::From)),
+            Ok(Answer::Choice("June".into()))
+        );
+        assert_eq!(ask(months, Role::Work(0, WorkPart::To)), Err(Unanswered::NotNeeded));
         // The job the user holds now has no last month, and the form drops that field.
         assert_eq!(ask(Kind::Date, Role::Work(0, WorkPart::To)), Err(Unanswered::NotNeeded));
         assert_eq!(ask(Kind::Text, Role::Work(2, WorkPart::Title)), Err(Unanswered::NoRule));
@@ -1932,6 +2042,35 @@ mod tests {
         assert_eq!(ask(Kind::Search, Role::PhoneCode), Err(Unanswered::NoRule));
         // A resume without a skills section gives no skills.
         assert_eq!(ask(Kind::Search, Role::Skills), Err(Unanswered::NoRule));
+    }
+
+    #[test]
+    fn a_line_people_are_told_to_leave_blank_stays_blank() {
+        let mut answers = answers();
+        let trap = "Describe what Example does in one sentence. If you're a human, leave this line blank.";
+        let ask = |answers: &Answers, title: &str| {
+            answers.answer(&Question {
+                title: title.into(),
+                kind: Kind::Text,
+                role: None,
+            })
+        };
+        for title in [trap, "Please leave this field empty", "Website (leave blank)"] {
+            assert_eq!(ask(&answers, title), Err(Unanswered::LeftBlank), "{title}");
+        }
+        for title in [
+            "Middle name. Leave blank if none.",
+            "If not applicable, leave this blank",
+            "Do not leave this field blank",
+            "When can you leave your job?",
+        ] {
+            assert_ne!(ask(&answers, title), Err(Unanswered::LeftBlank), "{title}");
+        }
+        answers.given.push(Given {
+            question: trap.into(),
+            answer: "Mine".into(),
+        });
+        assert_eq!(ask(&answers, trap), Ok(Answer::Text("Mine".into())));
     }
 
     #[test]

@@ -51,6 +51,10 @@ _Avoid_: waiting, queue (for the section)
 A hiring post or post draft the user took out of Found or Drafted for good. It sits in its own section and can be restored.
 _Avoid_: skipped (for hiring posts)
 
+**Life tab**:
+The view where the user tracks their life outside the job search. Fitness is its first part: weight, measurements, and the weekly workout schedule.
+_Avoid_: fitness tab, health tab
+
 **Settings**:
 The tab where the user connects Google, TickTick, the models and Chrome, says what goes on applications and how they write, keeps their resumes, turns auto-apply on, and sees today's stats. Its panels are Connections, Models, Answers, Voice, Resumes, Auto-apply and Stats.
 _Avoid_: Connections tab

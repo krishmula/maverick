@@ -322,6 +322,7 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
 ",
     include_str!("application_answers.sql"),
+    include_str!("fitness.sql"),
 ];
 
 pub struct Store {

@@ -24,5 +24,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@v2
+        with:
+          # PRs restore the main cache. Uploading a new cache only benefits that PR.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the workspace
         run: cargo test --workspace --locked

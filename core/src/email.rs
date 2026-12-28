@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_email_uses_learned_company_pattern_for_new_teammate() {
+    async fn pattern_fallback_uses_learned_company_pattern_for_new_teammate() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("maverick.db");
         let now: Timestamp = "2026-12-03T12:00:00Z".parse().unwrap();
@@ -1681,8 +1681,6 @@ mod tests {
                 })
                 .unwrap();
         }
-        // Only run when neither Apollo nor Hunter keys exist in test environment?
-        // Instead, test pattern_fallback directly so the unit test never touches the network or Keychain.
         let target = LookupTarget {
             name: "Grace Hopper".into(),
             company: "Acme Corp".into(),

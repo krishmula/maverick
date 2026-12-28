@@ -19,6 +19,7 @@ fn arbitration_uses_the_option_offered_for_each_step() {
     .unwrap();
     let answers = Answers::default();
     // A model reads the option that says more.
+    assert_eq!(form.fields.len(), 3);
     for (field, expected) in form.fields.iter().zip([Some(read), Some(agree), None]) {
         assert_eq!(
             answers.answer(&field.question),
@@ -38,6 +39,7 @@ fn a_statement_with_an_option_of_its_own_words_waits_for_a_model_and_not_for_the
         entry("I further certify that I have personally completed this application.","I confirm I have read the above.")
     ]}]}}}}))
     .unwrap();
+    assert_eq!(form.fields.len(), 2);
     for field in form.fields {
         assert_eq!(Answers::default().answer(&field.question), Err(Unanswered::NoRule));
     }

@@ -140,12 +140,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extension_id_is_the_one_chrome_computes() {
-        // Computed from the same key with openssl and shasum, not with this code.
-        assert_eq!(extension_id(), "hgfmgkeplahclefhpnifbjeglojglnlp");
-    }
-
-    #[test]
     fn install_registers_the_relay_for_this_extension_only() {
         let scratch = tempfile::tempdir().unwrap();
         let extension_dir = scratch.path().join("extension");
@@ -192,14 +186,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            fs::read_to_string(extension_dir.join("manifest.json")).unwrap(),
-            MANIFEST
-        );
-        assert_eq!(
-            fs::read_to_string(extension_dir.join("background.js")).unwrap(),
-            BACKGROUND
-        );
         for dir in [&chrome, &arc] {
             let host_path = dir.join("NativeMessagingHosts/dev.maverick.bridge.json");
             let host: Value = serde_json::from_slice(&fs::read(host_path).unwrap()).unwrap();

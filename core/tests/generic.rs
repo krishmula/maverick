@@ -29,6 +29,23 @@ fn receive(from: &mut impl Read) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
+/// Makes the test's clock go many times as fast as a real one, so the pauses a fill makes for a
+/// real page do not hold the tests up. The mock browser answers over a real socket, so the clock
+/// moves in small steps, each after a real pause. On a busy computer it slows down too.
+/// It needs a test on one thread.
+fn speed_up_the_clock() {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            // A paused clock jumps to the next time limit while the runtime is idle, but not while
+            // a blocking task runs.
+            let pause = tokio::task::spawn_blocking(|| thread::sleep(Duration::from_millis(1)));
+            pause.await.unwrap();
+            tokio::time::advance(Duration::from_millis(25)).await;
+        }
+    });
+}
+
 struct ScriptedDecider(Mutex<Vec<ScreenAction>>);
 
 impl ScreenDecider for ScriptedDecider {
@@ -109,8 +126,9 @@ fn sample_answers() -> Answers {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
+    speed_up_the_clock();
     #[derive(Default)]
     struct State {
         screen: usize,
@@ -280,8 +298,9 @@ async fn multi_page_generic_flow_clicks_apply_fills_fields_and_blocks_submit() {
     assert!(!final_state.clicked_submit, "Filling alone must never press Submit");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn generic_stops_immediately_on_closed_sign_in_and_captcha_screens() {
+    speed_up_the_clock();
     for (flag, expect_closed, needle) in [
         ("closed", true, ""),
         ("signIn", false, "sign in"),
@@ -330,8 +349,9 @@ async fn generic_stops_immediately_on_closed_sign_in_and_captcha_screens() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn generic_follows_target_blank_apply_and_embedded_form_iframe_and_conditional_fields() {
+    speed_up_the_clock();
     #[derive(Default)]
     struct State {
         url: String,
@@ -610,8 +630,9 @@ async fn run_one_form(button: &'static str, captcha: bool) -> (End, Vec<String>,
     (report.end, state.pressed.clone(), state.first_name.clone())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_button_that_could_send_the_application_is_never_pressed() {
+    speed_up_the_clock();
     for button in ["Finish", "Confirm", "Apply for this position", "Done"] {
         let (end, pressed, first_name) = run_one_form(button, false).await;
         assert_eq!(first_name.as_deref(), Some("Ada"), "{button} form was filled");
@@ -639,16 +660,18 @@ async fn a_button_that_could_send_the_application_is_never_pressed() {
     assert_eq!(pressed, ["Review application"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_captcha_box_on_the_form_does_not_stop_the_fill() {
+    speed_up_the_clock();
     let (end, pressed, first_name) = run_one_form("Submit", true).await;
     assert_eq!(first_name.as_deref(), Some("Ada"));
     assert_eq!(end, End::Page);
     assert_eq!(pressed, Vec::<String>::new());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_fields() {
+    speed_up_the_clock();
     use maverick_core::answers::Answer;
     use maverick_core::apply::{self, Enter, Field, Problem};
     use maverick_core::greenhouse;
@@ -669,7 +692,7 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     let (_bridge, mut page, scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let text =
         |name: &str, label: &str| json!({"label":label, "required":true, "fields":[{"name":name,"type":"input_text"}]});
-    let form = greenhouse::form(&json!({
+    let mut form = greenhouse::form(&json!({
         "title":"Example engineer",
         "questions":[
             text("phone","Phone"),
@@ -681,6 +704,7 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
             {"label":"Signature", "required":true, "fields":[{"name":"sig","type":"signature"}]}
         ]
     })).unwrap();
+    form.fields.retain(|field| field.path != "country");
     let controls = Controls(Mutex::new(Vec::new()));
     let calls = AtomicUsize::new(0);
     let answers = Answers {
@@ -758,11 +782,17 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     assert!(report.held_for_the_user().is_some());
 
     // A fresh fill for review replays the validated essay and every selected option.
-    // The unresolved fields must not cause a new model request.
+    // The model is asked once more, and only for the required fields still open.
     page.draft = Some(Draft::load(&database, "example", &mut answers, true).unwrap());
     let restored = Controls(Mutex::new(Vec::new()));
-    let report = apply::fill_form_with(&page, &answers, original, &restored, |_, _, _| {
-        std::future::ready(Err("unexpected model call during restore".into()))
+    let report = apply::fill_form_with(&page, &answers, original, &restored, |_, request, count| {
+        let (_, asked) = request.split_once("\nQuestions:\n").unwrap();
+        assert!(
+            asked.contains("Only digits allowed") && asked.contains("Employee ID"),
+            "{asked}"
+        );
+        assert_eq!(count, 2, "{asked}");
+        std::future::ready(Ok(vec![ModelAnswer::default(); count]))
     })
     .await
     .unwrap();
@@ -773,8 +803,9 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     assert!(report.held_for_the_user().is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_company_site_handing_off_to_icims_cannot_grant_permission_to_send() {
+    speed_up_the_clock();
     let (_bridge, page, _scratch) = attach_mock(|command, params| match command {
         "Page.getFrameTree" => {
             json!({"frameTree":{"frame":{"id":"1","url":"https://careers-example.icims.com/jobs/123/example/job"}}})
@@ -810,8 +841,9 @@ async fn a_company_site_handing_off_to_icims_cannot_grant_permission_to_send() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinking() {
+    speed_up_the_clock();
     use maverick_core::answers::Answer;
     use maverick_core::apply::{self, Enter, Field, Problem};
     use maverick_core::model::ModelAnswer;
@@ -856,8 +888,9 @@ async fn a_model_answer_never_goes_into_a_field_that_changed_while_it_was_thinki
     assert!(matches!(result, Err(FillError::Changed(why)) if why.contains("changed")));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn statements_and_signatures_are_made_without_the_user() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -931,8 +964,9 @@ async fn statements_and_signatures_are_made_without_the_user() {
 }
 
 /// A model that answers beyond what the user saved is held, once, and nothing goes on the form.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question, Rule};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -1014,8 +1048,9 @@ async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question, Rule};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -1105,8 +1140,9 @@ async fn residence_and_relocation_reach_the_model_but_saved_consent_does_not() {
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_consent_the_form_holds_is_not_given_again_and_a_no_the_user_did_not_pick_becomes_a_yes() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     struct OnlyB;
@@ -1159,8 +1195,9 @@ async fn a_consent_the_form_holds_is_not_given_again_and_a_no_the_user_did_not_p
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn handback_checks_live_selections_missing_from_the_form_api() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     struct OnlyB;
@@ -1212,8 +1249,9 @@ async fn handback_checks_live_selections_missing_from_the_form_api() {
     assert_eq!(report.held_for_the_user(), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn only_a_required_cover_letter_waits_for_the_user() {
+    speed_up_the_clock();
     use maverick_core::answers::{Answer, Kind, Question};
     use maverick_core::apply::{self, Enter, Field, Form, Problem};
     use maverick_core::model::ModelAnswer;
@@ -1269,6 +1307,466 @@ async fn only_a_required_cover_letter_waits_for_the_user() {
             report.held_for_the_user().is_some(),
             waits,
             "{title}, required: {required}: {report:?}"
+        );
+    }
+}
+
+/// Takes every answer, and remembers which field got what.
+struct Takes(Mutex<Vec<(String, maverick_core::answers::Answer)>>);
+
+impl maverick_core::apply::Enter for Takes {
+    async fn enter(
+        &self,
+        _: &Page,
+        field: &maverick_core::apply::Field,
+        answer: &maverick_core::answers::Answer,
+    ) -> Result<String, maverick_core::apply::Problem> {
+        self.0.lock().unwrap().push((field.path.clone(), answer.clone()));
+        Ok("entered".into())
+    }
+}
+
+fn required(path: &str, title: &str, kind: maverick_core::answers::Kind) -> maverick_core::apply::Field {
+    maverick_core::apply::Field {
+        path: path.into(),
+        required: true,
+        held: false,
+        question: maverick_core::answers::Question {
+            title: title.into(),
+            kind,
+            role: None,
+        },
+    }
+}
+
+fn form_of(fields: Vec<maverick_core::apply::Field>) -> maverick_core::apply::Form {
+    maverick_core::apply::Form {
+        job: "Engineer".into(),
+        description: String::new(),
+        fields,
+    }
+}
+
+/// On 2026-12-25 five forms were filled while the model was at its usage limit. Each time one was
+/// opened again, the model was not asked, so its questions stayed open for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_the_model_missed_is_answered_when_it_opens_again() {
+    use maverick_core::answers::{Answer, Kind};
+    use maverick_core::application_answers::{Draft, Edit};
+    use maverick_core::apply;
+    use maverick_core::model::ModelAnswer;
+    let (_bridge, mut page, scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let database = scratch.path().join("applications.db");
+    let mut answers = sample_answers();
+    answers.facts.push("Will need sponsorship.".into());
+    let form = form_of(vec![
+        required(
+            "visa",
+            "In the future will you require sponsorship by Example Co?",
+            Kind::YesNo,
+        ),
+        required("why", "Why Example Co?", Kind::Text),
+    ]);
+
+    page.draft = Some(Draft::load(&database, "example", &mut answers, false).unwrap());
+    let nothing = Takes(Mutex::new(Vec::new()));
+    let missed = apply::fill_form_with(&page, &answers, form.clone(), &nothing, |_, _, _| {
+        std::future::ready(Err("You've hit your 5-hour limit".into()))
+    })
+    .await
+    .unwrap();
+    assert!(missed.is_unfinished());
+    assert!(missed.held_for_the_user().unwrap().contains("5-hour limit"));
+
+    // The user typed one answer in the tab since then. It goes back in after the fill.
+    let mut draft = Draft::load(&database, "example", &mut answers, true).unwrap();
+    draft.edits.push(Edit {
+        field: "dom".into(),
+        question: "Why Example Co?*".into(),
+        value: json!("I use it."),
+        edited: false,
+    });
+    page.draft = Some(draft);
+    let entered = Takes(Mutex::new(Vec::new()));
+    apply::fill_form_with(&page, &answers, form, &entered, |_, request, count| {
+        assert_eq!(count, 1, "{request}");
+        std::future::ready(Ok(vec![ModelAnswer {
+            answer: Some("yes".into()),
+            uses: vec!["F1".into()],
+            ..Default::default()
+        }]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(*entered.0.lock().unwrap(), [("visa".into(), Answer::YesNo(true))]);
+}
+
+/// Workday puts the country it guesses into a new form. A form opened again kept that guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_that_opens_again_gets_the_users_country() {
+    use maverick_core::answers::{Answer, Kind, Role};
+    use maverick_core::application_answers::Draft;
+    use maverick_core::apply;
+    let (_bridge, mut page, scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let database = scratch.path().join("applications.db");
+    let mut answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100",
+        "address": { "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+                     "postal_code": "62701", "country": "United States of America" },
+    }))
+    .unwrap();
+    let options = vec!["India".into(), "United States of America".into()];
+    let mut country = required("country--country", "Country", Kind::Choice { options });
+    country.held = true;
+    country.question.role = Some(Role::Country);
+    let mut city = required("city", "City", Kind::Text);
+    city.held = true;
+    city.question.role = Some(Role::City);
+    Draft::load(&database, "example", &mut answers, false).unwrap();
+    page.draft = Some(Draft::load(&database, "example", &mut answers, true).unwrap());
+    let entered = Takes(Mutex::new(Vec::new()));
+    apply::fill_form_with(&page, &answers, form_of(vec![country, city]), &entered, |_, _, _| {
+        std::future::ready(Err("nothing is left to ask".into()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *entered.0.lock().unwrap(),
+        [(
+            "country--country".into(),
+            Answer::Choice("United States of America".into())
+        )]
+    );
+}
+
+/// The state a refused submit leaves on Greenhouse: the user answered one field, its old message
+/// still shows, and another field is empty. Handed back, Maverick keeps the first and fills the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_handed_back_after_a_refused_submit_gets_what_is_missing() {
+    use maverick_core::answers::{Answer, Kind};
+    use maverick_core::apply;
+    use maverick_core::model::ModelAnswer;
+    let missing = "This field is required.";
+    let (_bridge, page, _scratch) = attach_mock(move |_, _| {
+        json!({"result":{"value":{"fields":[
+            {"id":"visa","name":"visa","widget":"select","value":"Yes","held":true,"validation":missing},
+            {"id":"commute","name":"commute","widget":"select","value":"","held":false,"validation":missing}
+        ]}}})
+    })
+    .await;
+    let mut answers = sample_answers();
+    answers.facts.push("Can work on site in San Francisco.".into());
+    answers.handed_back = true;
+    let form = form_of(vec![
+        required("visa", "Will you require sponsorship by Example Co?", Kind::YesNo),
+        required("commute", "Are you able to commute two days a week?", Kind::YesNo),
+    ]);
+    answers.settled = form.fields.iter().map(|field| field.question.title.clone()).collect();
+    let entered = Takes(Mutex::new(Vec::new()));
+    let report = apply::fill_form_with(&page, &answers, form, &entered, |_, _, count| {
+        let answer = ModelAnswer {
+            answer: Some("yes".into()),
+            uses: vec!["F1".into()],
+            ..Default::default()
+        };
+        std::future::ready(Ok(vec![answer; count]))
+    })
+    .await
+    .unwrap();
+    let entries = entered.0.lock().unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|entry| *entry == ("commute".into(), Answer::YesNo(true))),
+        "{entries:?}"
+    );
+    assert!(!entries.is_empty());
+    assert!(!report.outcomes[0].is_open());
+}
+
+/// Workday's list of sources spells "LinkedIn" its own way. The model picks one of its rows, and
+/// nothing outside them goes in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_picks_a_row_when_a_search_list_spells_the_answer_another_way() {
+    use maverick_core::answers::{Answer, Kind};
+    use maverick_core::apply::{self, Enter, Field, Problem};
+    use maverick_core::model::ModelAnswer;
+    struct Sources(Mutex<Vec<Answer>>);
+    impl Enter for Sources {
+        async fn enter(&self, _: &Page, _: &Field, answer: &Answer) -> Result<String, Problem> {
+            self.0.lock().unwrap().push(answer.clone());
+            match answer {
+                Answer::Text(text) if text == "Job Board - LinkedIn" => Ok(text.clone()),
+                _ => Err(Problem::OtherRows(vec![
+                    "Job Board - LinkedIn".into(),
+                    "LinkedIn Course".into(),
+                ])),
+            }
+        }
+    }
+    let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
+    let mut answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100",
+        "rules": [{ "any": ["how did you hear"], "answer": "LinkedIn" }],
+    }))
+    .unwrap();
+    answers.facts.push("Found this job on LinkedIn.".into());
+    for (picks, filled) in [("Job Board - LinkedIn", true), ("Employee Referral", false)] {
+        let sources = Sources(Mutex::new(Vec::new()));
+        let form = form_of(vec![required("source", "How Did You Hear About Us?", Kind::Search)]);
+        let report = apply::fill_form_with(&page, &answers, form, &sources, |_, _, _| {
+            std::future::ready(Ok(vec![ModelAnswer {
+                answer: Some(picks.into()),
+                uses: vec!["F1".into()],
+                ..Default::default()
+            }]))
+        })
+        .await
+        .unwrap();
+        let tried = sources.0.lock().unwrap();
+        assert_eq!(tried[0], Answer::Text("LinkedIn".into()));
+        assert_eq!(
+            matches!(report.outcomes[0].result, FieldResult::Filled { .. }),
+            filled,
+            "{report:?}"
+        );
+        assert_eq!(tried.len(), if filled { 2 } else { 1 }, "{tried:?}");
+    }
+}
+
+fn made_up_answers() -> Answers {
+    serde_json::from_str(
+        r#"{ "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 010 0100", "resume": "/tmp/ada.pdf",
+             "rules": [{ "any": ["linkedin"], "answer": "https://linkedin.example.com/ada" }],
+             "standing": { "share_transcript": true } }"#,
+    )
+    .unwrap()
+}
+
+/// An Eightfold form whose optional transcript box never takes a file.
+async fn fill_eightfold(with_extension: bool) -> maverick_core::apply::Report {
+    let transcript = tempfile::NamedTempFile::new().unwrap();
+    let values = Mutex::new((String::new(), HashMap::<String, String>::new()));
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut state = values.lock().unwrap();
+        let ids = ["c_phone", "c_ext", "q_linkedin", "q_transcript"];
+        if command == "Input.insertText" {
+            let id = state.0.clone();
+            state.1.insert(id, params["text"].as_str().unwrap().to_owned());
+        }
+        if command != "Runtime.evaluate" {
+            return json!({});
+        }
+        let expr = params["expression"].as_str().unwrap();
+        let named = ids.iter().find(|id| expr.contains(&format!("\"{id}\"")));
+        let held = |id: &str| state.1.contains_key(id);
+        let value = if expr == "location.href" {
+            json!("https://acme.eightfold.ai/careers/apply?pid=137484449509")
+        } else if expr.contains("need to be logged") {
+            json!("form")
+        } else if expr.contains("__maverickNoFilePreviews") {
+            Value::Null
+        } else if expr.contains("/api/application/v2/questions") {
+            json!({ "status": 200, "message": "", "job": "Engineer, Austin", "description": "Build things." })
+        } else if expr.contains("const questionOf") || expr.contains("window.__maverickQuestions ?? []") {
+            let mut seen = vec![
+                json!({ "path": "c_phone", "id": "phone", "control": "phone", "title": "Phone", "required": true, "held": held("c_phone") }),
+                json!({ "path": "c_ext", "id": "ext", "control": "phone", "title": "Phone Extension", "required": false, "held": false }),
+                json!({ "path": "q_linkedin", "id": "l", "control": "text", "title": "LinkedIn profile", "required": false, "held": held("q_linkedin") }),
+                json!({ "path": "q_transcript", "id": "t", "control": "file", "title": "Transcript", "required": false, "held": false }),
+            ];
+            if !with_extension {
+                seen.remove(1);
+            }
+            json!(seen)
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://acme.eightfold.ai/careers/apply?pid=137484449509", "fields": [
+                { "id": "c_phone", "widget": "tel", "label": "Phone", "required": true, "held": held("c_phone") },
+                { "id": "q_linkedin", "widget": "text", "label": "LinkedIn profile", "held": held("q_linkedin") },
+                { "id": "q_transcript", "widget": "file", "label": "Transcript", "held": false },
+            ] })
+        } else if expr.contains("confirmUploadResume") {
+            json!(false)
+        } else if expr.contains("element.focus()") {
+            state.0 = (*named.unwrap()).to_owned();
+            json!("focused")
+        } else if expr.contains(".endsWith(") || expr.contains("===") {
+            json!(true)
+        } else if expr.contains("type=\"file\"") {
+            // The file input is gone, so the upload fails.
+            Value::Null
+        } else {
+            json!(named.and_then(|id| state.1.get(*id)).cloned().unwrap_or_default())
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let mut answers = made_up_answers();
+    answers.transcript = Some(transcript.path().to_owned());
+    System::Eightfold.fill(&page, &answers).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_answer_is_reported_beside_a_dropped_phone_extension() {
+    for with_extension in [false, true] {
+        let report = fill_eightfold(with_extension).await;
+        let failed: Vec<_> = report
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome.result, FieldResult::Failed(_)))
+            .map(|outcome| outcome.title.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            ["Transcript"],
+            "with an optional phone extension: {with_extension}; held: {:?}; report: {:?}",
+            report.held_for_the_user(),
+            report
+                .outcomes
+                .iter()
+                .map(|o| (&o.title, &o.result))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_note_does_not_ask_for_a_second_submit() {
+    use maverick_core::apply::Sent;
+    use maverick_core::credentials::SignIn;
+
+    let screen = Arc::new(Mutex::new(0));
+    let at = screen.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut at = at.lock().unwrap();
+        if command == "Input.dispatchMouseEvent" && params["type"] == "mouseReleased" {
+            *at += 1;
+        }
+        if command != "Runtime.evaluate" {
+            return json!({});
+        }
+        let expr = params["expression"].as_str().unwrap();
+        let value = if expr == "location.href" {
+            json!("https://example.wd5.myworkdayjobs.com/en-US/External/job/Austin-TX/Engineer_R-1/apply/applyManually")
+        } else if expr.contains("jobPostingInfo") {
+            json!({ "status": 200, "posted": true, "title": "Engineer", "location": "Austin", "description": "" })
+        } else if expr.contains("Job_Application_ID") {
+            // Workday goes back to its job list with an application number and shows no confirmation.
+            assert_eq!(*at, 2, "Submit was pressed");
+            json!("left")
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://example.wd5.myworkdayjobs.com/apply", "fields": [] })
+        } else if expr.contains("errorHeading") {
+            match *at {
+                0 => json!({ "step": "My Information", "next": "Save and Continue", "errors": [] }),
+                _ => json!({ "step": "Review", "next": "Submit", "errors": [] }),
+            }
+        } else if expr.contains("const structure = {") {
+            json!({ "page": "applyFlowMyInfoPage", "step": "My Information", "fields": [] })
+        } else if expr.contains("signInContent") {
+            json!({ "screen": "page", "fields": *at })
+        } else if expr.contains(".join(\"|\")") {
+            json!(format!("page {at}"))
+        } else if expr.contains("elementFromPoint") {
+            json!({ "x": 5.0, "y": 5.0 })
+        } else if expr.starts_with("!!(") && expr.contains("pageFooterNextButton") {
+            json!(true)
+        } else {
+            Value::Null
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let answers = made_up_answers();
+    let mut report = maverick_core::workday::fill_with(&page, &answers, None, &None::<SignIn>)
+        .await
+        .unwrap();
+    assert_eq!(report.end, End::Review);
+    let sent = System::Workday
+        .submit_completed(&page, &answers, &mut report, &std::sync::atomic::AtomicBool::new(true))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sent, Sent::Unconfirmed(why) if why.contains("probably went through")),
+        "{sent:?}"
+    );
+    let note = report.note.unwrap_or_default();
+    assert!(!note.contains("click Submit yourself"), "the note after Submit: {note}");
+}
+
+/// Uploads `Resume.pdf` to a Workday field that holds the file `already`, and returns what the field
+/// holds then. A file the upload put there is marked as new.
+async fn upload_over(already: &str) -> (FieldResult, Vec<String>) {
+    let folder = tempfile::tempdir().unwrap();
+    let resume = folder.path().join("Resume.pdf");
+    std::fs::write(&resume, b"%PDF").unwrap();
+    let files = Arc::new(Mutex::new(vec![already.to_owned()]));
+    let on_page = files.clone();
+    let (_bridge, page, _scratch) = attach_mock(move |command, params| {
+        let mut files = on_page.lock().unwrap();
+        match command {
+            "Input.dispatchMouseEvent" if params["type"] == "mouseReleased" => {
+                files.remove(0);
+                return json!({});
+            }
+            "DOM.setFileInputFiles" => {
+                let path = std::path::Path::new(params["files"][0].as_str().unwrap());
+                files.push(format!("{} (new)", path.file_name().unwrap().to_str().unwrap()));
+                return json!({});
+            }
+            "Runtime.evaluate" => {}
+            _ => return json!({}),
+        }
+        let expr = params["expression"].as_str().unwrap();
+        if params["returnByValue"] != true {
+            return json!({ "result": { "objectId": "input" } });
+        }
+        let value = if expr.contains("const structure = {") {
+            json!({ "page": "applyFlowMyExpPage", "step": "My Experience", "fields": [{
+                "id": "resumeAttachments--attachments", "entry": null, "held": !files.is_empty(), "unique": true,
+                "title": "Upload a file", "required": true, "control": "file", "input": "file", "options": []
+            }] })
+        } else if expr.contains("window.__maverickElements = registry") {
+            json!({ "url": "https://example.wd5.myworkdayjobs.com/apply", "fields": [
+                { "id": "f1", "widget": "file", "label": "Upload a file", "required": true, "held": !files.is_empty() }
+            ] })
+        } else if expr.contains("elementFromPoint") {
+            json!({ "x": 5.0, "y": 5.0 })
+        } else if expr.contains("element.textContent") {
+            json!(files.iter().any(|name| name.contains("Resume.pdf")))
+        } else if let Some((_, before)) = expr.split_once(".length !== ") {
+            json!(files.len() != before.trim_end_matches(')').parse::<usize>().unwrap())
+        } else if expr.contains(".length") {
+            json!(files.len())
+        } else if expr.contains("file-upload-item") {
+            json!(!files.is_empty())
+        } else {
+            Value::Null
+        };
+        json!({ "result": { "value": value } })
+    })
+    .await;
+    let mut answers = made_up_answers();
+    answers.resume = resume;
+    let job = maverick_core::workday::Job {
+        job: "Engineer".into(),
+        description: String::new(),
+    };
+    let report = maverick_core::workday::fill_page(&page, &answers, job, None)
+        .await
+        .unwrap();
+    let files = files.lock().unwrap().clone();
+    (report.outcomes[0].result.clone(), files)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_workday_already_holds_is_replaced_whatever_its_name() {
+    for already in ["Old.pdf", "Infra Resume.pdf", "Resume.pdf"] {
+        let (result, files) = upload_over(already).await;
+        assert_eq!(
+            files,
+            ["Resume.pdf (new)"],
+            "{already} was attached before; the report says {result:?}"
         );
     }
 }

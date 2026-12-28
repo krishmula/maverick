@@ -11,12 +11,15 @@ Maverick is built in Rust with [GPUI](https://www.gpui.rs) and connects to the C
 - **Dashboard.** After Setup, Maverick opens here. Ask Mav to plan your day, check upcoming calendar blocks and TickTick tasks, and jump to work that needs your attention. The agenda uses local time. Application and LinkedIn counts use Pacific time.
 - **Jobs tab.** Discover, score, and auto-fill job applications in Chrome.
 - **Posts tab.** Find hiring posts on LinkedIn and draft outreach in your voice.
+- **Life tab.** Type your weight, click a pixel body to measure it, and plan and tick off your training week.
 - **Mav.** Plan your day with TickTick tasks and Google Calendar **Blocks**.
 - **Bring your own model.** Use local coding CLIs or your own API keys from Anthropic, OpenAI, Gemini, Mistral, or OpenRouter.
 
 ## Needs You
 
 Applications that need input or review move here immediately. The queue keeps working.
+
+Click a posting in **Needs You** or **Queue** to read it in the side pane. **Open application** on the posting, or Enter, brings its tab forward.
 
 In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds and unloads those nobody used for that long, so they stop using memory. The tab stays in the tab strip. These tabs stay loaded:
 
@@ -55,6 +58,6 @@ cargo test --workspace
 
 ## Layout
 
-- `core/`: `maverick-core` library (Chrome bridge, form fillers, scoring, outreach, Mav, SQLite store).
+- `core/`: `maverick-core` library (Chrome bridge, apply queue, form fillers, scoring, outreach, Mav, SQLite store).
 - `app/`: `maverick` GPUI desktop app and CLI.
 - `extension/`: Manifest V3 Chrome extension (**Maverick Bridge**).

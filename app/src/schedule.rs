@@ -101,12 +101,9 @@ fn left_for_the_user(pass: &funnel::Pass, database: &Path) -> usize {
 }
 
 impl Funnel {
-    /// One pass, on the tokio runtime, if it is daytime in Pacific time. `None` outside those hours.
-    pub async fn pass(&self) -> Option<Refreshed> {
+    /// One pass, on the tokio runtime.
+    pub async fn pass(&self) -> Refreshed {
         let now = Timestamp::now();
-        if !funnel::in_hours(now) {
-            return None;
-        }
         let (database, answers) = (self.database.clone(), self.answers.clone());
         let ran = self
             .background
@@ -134,7 +131,7 @@ impl Funnel {
             .in_tz("America/Los_Angeles")
             .expect("the time zone database has Pacific time")
             .strftime("%-I:%M %p");
-        Some(match ran {
+        match ran {
             Ok(Ok(Some((summary, lists)))) => Refreshed {
                 status: format!("Checked at {at}: {summary}"),
                 lists: Some(lists),
@@ -145,7 +142,7 @@ impl Funnel {
             },
             Ok(Err(error)) => failed(format!("The {at} check failed: {error}")),
             Err(stopped) => failed(format!("The {at} check stopped: {stopped}")),
-        })
+        }
     }
 }
 

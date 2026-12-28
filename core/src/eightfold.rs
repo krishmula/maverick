@@ -159,7 +159,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         let seen = page.evaluate(READ).await.map_err(during("reading the form"))?;
         let seen: Vec<Seen> = Vec::deserialize(seen)
             .map_err(|error| FillError::UnexpectedForm(format!("the form's fields could not be read: {error}")))?;
-        let new: Vec<Seen> = seen.into_iter().filter(|seen| !done.contains(&seen.path)).collect();
+        let new = to_fill(seen, &done);
         if new.is_empty() {
             break;
         }
@@ -455,10 +455,17 @@ const READ: &str = r#"(() => {
     return out;
 })()"#;
 
+/// The controls to fill that are not in `done`. An optional box for a phone extension stays empty:
+/// the user has a phone number without one, and the phone number would fill it.
+fn to_fill(seen: Vec<Seen>, done: &HashSet<String>) -> Vec<Seen> {
+    seen.into_iter()
+        .filter(|seen| !done.contains(&seen.path) && (seen.required || !asks_for_extension(&seen.title)))
+        .collect()
+}
+
+/// One field for each control, in the same order, so that each outcome belongs to its control.
 fn fields(seen: &[Seen]) -> Vec<Field> {
     seen.iter()
-        // The user has a phone number without an extension, and the phone number would fill it.
-        .filter(|seen| seen.required || !asks_for_extension(&seen.title))
         .map(|seen| {
             let (kind, role) = question_of(seen);
             Field {
@@ -971,15 +978,18 @@ mod tests {
             required: false,
             ..seen(path, "", "phone", title, &[])
         };
-        let asked = fields(&[
-            optional("Contact_Information_phone", "Phone Number"),
-            optional("Contact_Information_ext", "Phone Extension"),
-        ]);
-        let paths: Vec<_> = asked.iter().map(|field| field.path.as_str()).collect();
+        let asked = to_fill(
+            vec![
+                optional("Contact_Information_phone", "Phone Number"),
+                optional("Contact_Information_ext", "Phone Extension"),
+            ],
+            &HashSet::new(),
+        );
+        let paths: Vec<_> = asked.iter().map(|seen| seen.path.as_str()).collect();
         assert_eq!(paths, ["Contact_Information_phone"]);
         // A required one stays, so that the form's own check does not surprise the user.
         let required = seen("Contact_Information_ext", "", "phone", "Phone Extension", &[]);
-        assert_eq!(fields(&[required]).len(), 1);
+        assert_eq!(to_fill(vec![required], &HashSet::new()).len(), 1);
     }
 
     #[test]

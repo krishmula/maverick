@@ -5,8 +5,8 @@ use gpui_kit::{App, BorderStyle, Bounds, Hsla, IntoElement, Styled as _, canvas,
 use maverick_core::apply::{FieldResult, Outcome, Source};
 
 use crate::motion::{self, ease};
-use crate::queue::{Run, Step};
 use crate::ui::{Palette, Signal};
+use maverick_core::queue::{Run, Step};
 
 /// What one field of a filled form is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,6 +192,7 @@ mod tests {
 
     fn outcome(required: bool, result: FieldResult) -> Outcome {
         Outcome {
+            path: String::new(),
             title: "Work authorization".into(),
             question: None,
             required,

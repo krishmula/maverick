@@ -1200,7 +1200,7 @@ impl OutreachView {
         );
     }
 
-    /// Runs outreach a few minutes after launch and then hourly in daytime hours, sweeping every second time.
+    /// Runs outreach a few minutes after launch and then hourly, sweeping every second time.
     pub fn start_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.next_sweep = Some(countdown::Wait::lasting(FIRST_RUN));
         self._schedule = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1208,11 +1208,9 @@ impl OutreachView {
             let mut run = 0u32;
             loop {
                 let looked = this.update_in(cx, |this, window, cx| {
-                    if maverick_core::funnel::in_hours(Timestamp::now()) {
-                        let sweep = run.is_multiple_of(SWEEP_EVERY);
-                        run += 1;
-                        this.run_now(sweep, window, cx);
-                    }
+                    let sweep = run.is_multiple_of(SWEEP_EVERY);
+                    run += 1;
+                    this.run_now(sweep, window, cx);
                     this.next_sweep = Some(countdown::Wait::lasting(BETWEEN_RUNS * runs_until_sweep(run)));
                 });
                 if looked.is_err() {

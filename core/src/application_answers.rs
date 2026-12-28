@@ -103,6 +103,15 @@ impl Store {
 }
 
 impl Draft {
+    /// Makes `resume` the one the application to `address` sends, when it has a draft already.
+    pub fn use_resume(database: &Path, address: &str, resume: &Path) -> Result<(), StoreError> {
+        Store::open(database)?.db.execute(
+            "UPDATE application_drafts SET resume = ?2 WHERE address = ?1",
+            params![address, resume.to_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn load(database: &Path, address: &str, answers: &mut Answers, restoring: bool) -> Result<Self, StoreError> {
         let store = Store::open(database)?;
         if !restoring {
@@ -168,6 +177,29 @@ impl Draft {
             stated,
             if essay { "draft" } else { "model" },
         )
+    }
+
+    /// The user's edits to a field, found by its question.
+    fn edits_to(&self, field: &Field) -> impl Iterator<Item = &Edit> {
+        let words = |text: &str| {
+            let text = text.trim().trim_end_matches(['*', ' ']).to_lowercase();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let title = words(&field.question.title);
+        self.edits.iter().filter(move |edit| words(&edit.question) == title)
+    }
+
+    /// Whether the user emptied a field Maverick had filled.
+    pub(crate) fn cleared(&self, field: &Field) -> bool {
+        self.edits_to(field).any(|edit| edit.edited && edit.value == "")
+    }
+
+    /// Whether the user's own edit settles a field, so the model is not asked about it.
+    pub(crate) fn answered(&self, field: &Field) -> bool {
+        self.cleared(field)
+            || self
+                .edits_to(field)
+                .any(|edit| edit.value.as_str().is_some_and(|value| !value.trim().is_empty()))
     }
 
     pub(crate) fn previous(&self, field: &Field) -> Option<(Answer, Source)> {
@@ -251,6 +283,24 @@ mod tests {
         let second = Draft::load(&file, "job-b", &mut next, false).unwrap();
         assert_eq!(second.previous(&essay()), None);
         assert!(second.edits.is_empty());
+    }
+
+    #[test]
+    fn a_draft_keeps_its_resume_until_another_one_is_chosen_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jobs.db");
+        let load = |resume: &str| {
+            let mut answers = Answers {
+                resume: resume.into(),
+                ..Default::default()
+            };
+            Draft::load(&file, "job-a", &mut answers, false).unwrap();
+            answers.resume
+        };
+        assert_eq!(load("first.pdf"), Path::new("first.pdf"));
+        assert_eq!(load("second.pdf"), Path::new("first.pdf"));
+        Draft::use_resume(&file, "job-a", Path::new("second.pdf")).unwrap();
+        assert_eq!(load("first.pdf"), Path::new("second.pdf"));
     }
 
     #[test]

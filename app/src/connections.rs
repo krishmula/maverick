@@ -1776,7 +1776,7 @@ impl Connections {
         }
         let minutes = self.browser.read(cx).idle_minutes;
         let mut choices = h_flex().gap_2();
-        for value in crate::browser::IDLE_MINUTES {
+        for value in maverick_core::runner::IDLE_MINUTES {
             let label = if value == 0 {
                 "Never".to_owned()
             } else {
@@ -2551,16 +2551,6 @@ mod tests {
             assert!(window.try_find("stats-jobs").is_none());
             assert!(window.try_find("google-count").is_some());
             window.click("settings-stats", cx);
-            view.update(cx, |view, _| {
-                view.stats = Some(Ok(maverick_core::stats::DayStats {
-                    jobs_by_source: vec![("Notify.careers".into(), 12), ("Simplify".into(), 3)],
-                    approved: 2,
-                    posts_found: 9,
-                    posts_in_found: 4,
-                    posts_poster_elsewhere: 5,
-                    ..Default::default()
-                }));
-            });
             view.update(cx, |view, _| {
                 view.quiet = vec![maverick_core::stats::QuietSource {
                     source: "Notify.careers".into(),

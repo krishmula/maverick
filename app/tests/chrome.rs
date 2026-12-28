@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use base64::Engine as _;
 use maverick_core::answers::{Answers, Given, Kind};
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
@@ -23,7 +24,7 @@ use maverick_core::page::{Locator, Page, PageError};
 use maverick_core::workday;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -116,7 +117,7 @@ fn launch_with_args(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>, ar
     )
     .unwrap();
 
-    let mut extensions = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../extension")];
+    let mut extensions = vec![quick_extension(scratch.path())];
     extensions.extend(others(scratch.path()));
     let extensions: Vec<String> = extensions.iter().map(|folder| folder.display().to_string()).collect();
     let browser = Browser(
@@ -144,6 +145,31 @@ fn launch_with_args(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>, ar
         scratch,
         _browser: browser,
     }
+}
+
+/// Maverick's extension with its long waits made short: the pause it makes for Helium when a
+/// browser session starts, the time an unused tab stays loaded, and how often it looks for one.
+fn quick_extension(under: &Path) -> PathBuf {
+    const WAITS: [(&str, &str); 3] = [
+        ("const STARTUP_GRACE_MS = 4000;", "const STARTUP_GRACE_MS = 0;"),
+        (">= entry.minutes * 60000", ">= entry.minutes * 1000"),
+        ("{ periodInMinutes: 0.5 }", "{ periodInMinutes: 0.02 }"),
+    ];
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../extension");
+    let folder = under.join("extension");
+    fs::create_dir(&folder).unwrap();
+    for file in fs::read_dir(source).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), folder.join(file.file_name())).unwrap();
+    }
+    let worker = folder.join("background.js");
+    let mut script = fs::read_to_string(&worker).unwrap();
+    for (long, short) in WAITS {
+        assert_eq!(script.matches(long).count(), 1, "the extension no longer says {long}");
+        script = script.replace(long, short);
+    }
+    fs::write(&worker, script).unwrap();
+    folder
 }
 
 /// True when `MAVERICK_E2E_HEADED` asks for a Chrome with a window, as the user runs it.
@@ -215,16 +241,6 @@ async fn chrome_lists_tabs_and_switches_them_through_the_app_binary() {
         titled(tabs, "Third").is_some_and(|held| held.tab.active && opened["id"] == held.tab.id)
     })
     .await;
-
-    let mut samples = Vec::new();
-    for _ in 0..200 {
-        samples.push(bridge.ping(background.connection).await.unwrap());
-    }
-    samples.sort();
-    println!(
-        "ping round trip: median {:?}, p95 {:?}, max {:?}",
-        samples[100], samples[190], samples[199]
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -959,7 +975,7 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
     assert_eq!(told(&whole.outcomes), expected);
     let note = whole.note.unwrap();
     assert!(note.contains("It filled: My Information."), "{note}");
-    assert!(note.contains("click Submit yourself"), "{note}");
+    assert!(note.contains("It reached the last page."), "{note}");
     assert_eq!(
         page.evaluate("[window.advanced === true, window.submitted === true]")
             .await
@@ -1007,6 +1023,52 @@ async fn workday_checks_only_the_terms_box() {
     );
 }
 
+/// A search list with no row spelled like the saved answer goes to the model, which picks a row.
+/// The applicant is made up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME set to a Chrome for Testing binary, and asks the model for real"]
+async fn the_model_picks_from_a_workday_search_list_that_spells_the_answer_another_way() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let listed = "LinkedIn|LinkedIn Jobs|Employee Referral";
+    assert!(WORKDAY_PAGE.contains(listed));
+    let other = WORKDAY_PAGE.replace(
+        listed,
+        "Job Board - LinkedIn|LinkedIn Learning Course|Employee Referral",
+    );
+    let form = serve(Box::leak(other.into_boxed_str())).await;
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    page.navigate(&form).await.unwrap();
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "rules": [{ "any": ["how did you hear"], "answer": "LinkedIn" }],
+        "facts": ["Found this job on the LinkedIn job board."],
+    }))
+    .unwrap();
+    let job = workday::Job {
+        job: "Backend Engineer, Springfield".into(),
+        description: String::new(),
+    };
+    let report = workday::fill_page(&page, &answers, job, None).await.unwrap();
+    let heard = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.title == "How Did You Hear About Us?")
+        .unwrap();
+    assert!(
+        matches!(&heard.result, FieldResult::Filled { shown, .. } if shown == "Job Board - LinkedIn"),
+        "{heard:?} {:?}",
+        report.model_problem
+    );
+}
+
 /// A reconstruction of the country fields of Workday's "My Information": see the comment at its
 /// top.
 const WORKDAY_COUNTRY: &str = include_str!("workday_country.html");
@@ -1025,7 +1087,7 @@ async fn a_reconstructed_workday_page_is_left_only_with_the_users_country() {
     } = launch("data:text/html,<title>First</title>");
     let form = serve(WORKDAY_COUNTRY).await;
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
-    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let connection = tabs[0].connection;
     let answers: Answers = serde_json::from_value(json!({
         "name": "Ada Example",
         "email": "ada@example.com",
@@ -1040,15 +1102,25 @@ async fn a_reconstructed_workday_page_is_left_only_with_the_users_country() {
         job: "Backend Engineer, Springfield".into(),
         description: String::new(),
     };
+    let fill = async |query: String| {
+        let page = open_page(&bridge, connection, &format!("{form}?{query}")).await;
+        let report = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
+            .await
+            .unwrap();
+        (page, report)
+    };
     const SHOWN: &str = "[window.left, window.picks, window.redrawn > 0, window.submitted === true]";
     let (usa, code) = ("United States of America", "United States of America (+1)");
 
+    let start = usa.replace(' ', "%20");
+    let ((page, picked), (kept_page, kept), (reverted_page, reverted)) = tokio::join!(
+        fill("start=India&redraw".into()),
+        fill(format!("start={start}&redraw")),
+        fill("start=India&revert".into()),
+    );
+
     // The page shows another country, and draws each list anew right after it opens, which
     // takes the keyboard focus from the list. The pick still goes in, once.
-    page.navigate(&format!("{form}?start=India&redraw")).await.unwrap();
-    let picked = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
-        .await
-        .unwrap();
     assert_eq!(picked.end, End::Review, "{:?}", picked.outcomes);
     assert_eq!(
         page.evaluate(SHOWN).await.unwrap(),
@@ -1056,22 +1128,13 @@ async fn a_reconstructed_workday_page_is_left_only_with_the_users_country() {
     );
 
     // The page shows the user's country from the start. Nothing is picked, and the page goes on.
-    let start = usa.replace(' ', "%20");
-    page.navigate(&format!("{form}?start={start}&redraw")).await.unwrap();
-    let kept = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
-        .await
-        .unwrap();
     assert_eq!(kept.end, End::Review, "{:?}", kept.outcomes);
     assert_eq!(
-        page.evaluate(SHOWN).await.unwrap(),
+        kept_page.evaluate(SHOWN).await.unwrap(),
         json!([[usa, code, "415 555 0100"], 0, true, false])
     );
 
     // The page puts its first country back after the pick. The fill does not leave the page.
-    page.navigate(&format!("{form}?start=India&revert")).await.unwrap();
-    let reverted = workday::fill_application(&page, &answers, job(), None, &NO_SIGN_IN)
-        .await
-        .unwrap();
     let End::Stopped(why) = &reverted.end else {
         panic!("the fill ended with {:?}", reverted.end);
     };
@@ -1079,7 +1142,7 @@ async fn a_reconstructed_workday_page_is_left_only_with_the_users_country() {
         why.contains("Country shows \"India\", and your answer is \"United States of America\"."),
         "{why}"
     );
-    assert_eq!(page.evaluate("window.left === undefined").await.unwrap(), true);
+    assert_eq!(reverted_page.evaluate("window.left === undefined").await.unwrap(), true);
 }
 
 /// Proves the part of Workday that needs no account, on a live posting: the job is read, the
@@ -1165,12 +1228,13 @@ const WORKDAY_WALL: &str = include_str!("workday_wall.html");
 /// Opens the reconstructed wall, with what it should do in `outcome`, and runs a fill against it.
 /// Returns the fill's result and what the page saw: each press of a submit button, in order.
 async fn fill_behind_the_reconstructed_wall(
-    page: &Page,
+    bridge: &Arc<Bridge>,
+    connection: bridge::ConnectionId,
     wall: &str,
     outcome: &str,
     sign_in: &Option<SignIn>,
 ) -> (Result<Report, FillError>, serde_json::Value) {
-    page.navigate(&format!("{wall}?{outcome}")).await.unwrap();
+    let page = open_page(bridge, connection, &format!("{wall}?{outcome}")).await;
     let answers: Answers = serde_json::from_value(json!({
         "name": "Ada Example",
         "email": "ada@example.com",
@@ -1183,7 +1247,7 @@ async fn fill_behind_the_reconstructed_wall(
         job: "Backend Engineer, Springfield".into(),
         description: "Build things.".into(),
     };
-    let result = workday::fill_application(page, &answers, job, None, sign_in).await;
+    let result = workday::fill_application(&page, &answers, job, None, sign_in).await;
     let seen = page
         .evaluate(
             r#"({
@@ -1234,11 +1298,17 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
     } = launch("data:text/html,<title>First</title>");
     let wall = serve(WORKDAY_WALL).await;
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
-    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let connection = tabs[0].connection;
     let sign_in = made_up_sign_in();
+    let fill = |outcome| fill_behind_the_reconstructed_wall(&bridge, connection, &wall, outcome, &sign_in);
+    let (signed_in, created, without_consent) = tokio::join!(
+        fill("signin=ok"),
+        fill("start=chooser&consent=1&signin=wrong&create=greets"),
+        fill("signin=wrong&create=ok"),
+    );
 
     // The wall opens on the create-account form, as most live walls do. The sign-in goes through.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=ok", &sign_in).await;
+    let (result, seen) = signed_in;
     let report = result.unwrap();
     let note = report.note.unwrap();
     assert!(
@@ -1251,8 +1321,7 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
 
     // The wall opens on the chooser. Workday refuses the sign-in, so the account is created, with
     // the consent box ticked. A notice that shows for a moment is not taken for a stop.
-    let outcome = "start=chooser&consent=1&signin=wrong&create=greets";
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
+    let (result, seen) = created;
     let note = result.unwrap().note.unwrap();
     assert!(
         note.starts_with(
@@ -1269,7 +1338,7 @@ async fn a_reconstructed_workday_wall_is_passed_by_signing_in_or_by_creating_the
     assert_eq!(seen["first"], "Ada");
 
     // A form without a consent box.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=wrong&create=ok", &sign_in).await;
+    let (result, seen) = without_consent;
     let note = result.unwrap().note.unwrap();
     assert!(note.starts_with("Created your Workday account at this employer with the sign-in in your Keychain. "));
     assert_eq!(
@@ -1292,8 +1361,19 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     } = launch("data:text/html,<title>First</title>");
     let wall = serve(WORKDAY_WALL).await;
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
-    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let connection = tabs[0].connection;
     let sign_in = made_up_sign_in();
+    let fill = |outcome| fill_behind_the_reconstructed_wall(&bridge, connection, &wall, outcome, &sign_in);
+    let (no_sign_in, verify, unverified, refused, weak, invalid, echo, other) = tokio::join!(
+        fill_behind_the_reconstructed_wall(&bridge, connection, &wall, "signin=ok", &NO_SIGN_IN),
+        fill("signin=wrong&create=verify"),
+        fill("signin=unverified"),
+        fill("signin=wrong&create=exists"),
+        fill("consent=1&signin=wrong&create=weak"),
+        fill("signin=invalid"),
+        fill("signin=echo&create=exists"),
+        fill("start=other"),
+    );
     let forms = |seen: &serde_json::Value| -> Vec<(String, bool)> {
         let press = |press: &serde_json::Value| (press["form"].as_str().unwrap().to_owned(), press["sent"] == true);
         seen["presses"].as_array().unwrap().iter().map(press).collect()
@@ -1311,7 +1391,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     };
 
     // With no stored sign-in the fill stops as it always did, types nothing, and says how to store one.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=ok", &NO_SIGN_IN).await;
+    let (result, seen) = no_sign_in;
     let needed = result.unwrap_err();
     assert_eq!(
         needed,
@@ -1329,7 +1409,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!((forms(&seen), &seen["typed"]), (vec![], &json!("")));
 
     // Workday wants the new account's email address verified, and moves to its sign-in page.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=wrong&create=verify", &sign_in).await;
+    let (result, seen) = verify;
     let told = stopped(result);
     assert!(told.contains("sent an email to ada@example.com"), "{told}");
     assert!(told.contains("Open the email from Workday and verify"), "{told}");
@@ -1337,7 +1417,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(seen["path"], "/login");
 
     // The account exists and its email address is unverified. No account is created.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=unverified", &sign_in).await;
+    let (result, seen) = unverified;
     let told = stopped(result);
     assert!(told.contains("sent an email to ada@example.com"), "{told}");
     assert!(told.contains("Open the email from Workday and verify"), "{told}");
@@ -1347,7 +1427,7 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     );
 
     // Both are refused: a wrong password for an account that exists. Each was tried once.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=wrong&create=exists", &sign_in).await;
+    let (result, seen) = refused;
     let told = stopped(result);
     assert!(told.contains("Wrong email address or password."), "{told}");
     assert!(
@@ -1358,14 +1438,13 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(forms(&seen), [signed_in.clone(), created.clone()]);
 
     // The employer's rules refuse the password before anything is sent.
-    let outcome = "consent=1&signin=wrong&create=weak";
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, outcome, &sign_in).await;
+    let (result, seen) = weak;
     let told = stopped(result);
     assert!(told.contains("The password must hold a made-up thing."), "{told}");
     assert_eq!(forms(&seen), [signed_in.clone(), ("create".to_owned(), false)]);
 
     // The sign-in form itself refuses what was typed. That says nothing about an account, so none is created.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=invalid", &sign_in).await;
+    let (result, seen) = invalid;
     let told = stopped(result);
     assert!(
         told.contains("Enter a valid email address.") && told.contains("created no account"),
@@ -1374,13 +1453,13 @@ async fn a_reconstructed_workday_wall_stops_the_fill_after_one_try_of_each_kind(
     assert_eq!(forms(&seen), [("sign-in".to_owned(), false)]);
 
     // Should Workday ever repeat the password in its own message, the message is dropped.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "signin=echo&create=exists", &sign_in).await;
+    let (result, seen) = echo;
     let told = stopped(result);
     assert!(told.contains("held the password, so it is left out"), "{told}");
     assert_eq!(forms(&seen), [signed_in, created]);
 
     // A form Maverick does not know gets no typing and no press.
-    let (result, seen) = fill_behind_the_reconstructed_wall(&page, &wall, "start=other", &sign_in).await;
+    let (result, seen) = other;
     let told = stopped(result);
     assert!(told.contains("a sign-in page that Maverick does not know"), "{told}");
     assert_eq!((forms(&seen), &seen["typed"]), (vec![], &json!("")));
@@ -1663,7 +1742,7 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
     assert_eq!(has(system.submitted()).await, false, "the form was not submitted");
 }
 
-/// Takes over a minute, the shortest time the extension takes.
+/// The extension waits a minute here. `quick_extension` makes that a second.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
 async fn a_waiting_form_is_unloaded_and_loads_again_when_maverick_drives_it() {
@@ -1709,6 +1788,14 @@ async fn a_waiting_form_is_unloaded_and_loads_again_when_maverick_drives_it() {
         .expect("the tab is back")
         .unwrap();
     page.detach().await.unwrap();
+}
+
+/// Opens `url` in a new background tab, so that cases in one Chrome can run at the same time.
+async fn open_page(bridge: &Arc<Bridge>, connection: bridge::ConnectionId, url: &str) -> Page {
+    let tab = background_tab(bridge, connection).await;
+    let page = Page::attach(bridge.clone(), &tab).await.unwrap();
+    page.navigate(url).await.unwrap();
+    page
 }
 
 /// Opens an empty tab behind the one on screen, as the app does for an approved posting.
@@ -2017,11 +2104,13 @@ async fn fill_stepped_site(query: &str) -> (End, Vec<String>, bool) {
 #[ignore = "needs MAVERICK_E2E_CHROME"]
 async fn a_rejected_continue_repairs_only_the_lost_answer_and_retries_once() {
     let query = "steps=Details|Review&listed=1&button=Next&reject";
-    let (end, pressed, sent) = fill_stepped_site(query).await;
+    let always = format!("{query}&always");
+    let (once, always) = tokio::join!(fill_stepped_site(query), fill_stepped_site(&always));
+    let (end, pressed, sent) = once;
     assert!(matches!(end, End::Stopped(why) if why.contains("last step")));
     assert_eq!(pressed, ["go0", "go0"]);
     assert!(!sent);
-    let (end, pressed, sent) = fill_stepped_site(&format!("{query}&always")).await;
+    let (end, pressed, sent) = always;
     assert!(matches!(end, End::Stopped(_)));
     assert_eq!(pressed, ["go0", "go0"]);
     assert!(!sent);
@@ -2058,12 +2147,12 @@ async fn next_is_pressed_up_to_the_review_the_steps_name_and_not_on_it() {
 #[ignore = "needs MAVERICK_E2E_CHROME"]
 async fn next_is_not_pressed_when_the_page_names_no_review_later() {
     // No list of steps at all, and a list whose later step is not a review.
-    for query in [
+    let queries = [
         "steps=Your%20details%7CQuestions&listed=0&button=Next",
         "steps=Your%20details%7CQuestions&listed=1&button=Next",
-    ] {
-        let (end, pressed, sent) = fill_stepped_site(query).await;
-
+    ];
+    let (first, second) = tokio::join!(fill_stepped_site(queries[0]), fill_stepped_site(queries[1]));
+    for (query, (end, pressed, sent)) in queries.into_iter().zip([first, second]) {
         assert!(!sent, "the application was sent: {query}");
         assert_eq!(pressed, Vec::<String>::new(), "{query}");
         assert!(
@@ -2144,8 +2233,8 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
 }
 
 /// Fills each live posting in a list and writes one JSON line per posting: the system, how long
-/// the page took to open, how long the fill took, and what happened to every field. It never
-/// submits, and it closes each tab it opened.
+/// the page took to open, how long the fill took, and what happened to every field.
+/// Setting MAVERICK_E2E_SURVEY_SUBMIT to any value enables real submissions.
 ///
 /// `MAVERICK_E2E_SURVEY` names a file with one posting address per line.
 /// `MAVERICK_E2E_SURVEY_OUT` names the file to append to.
@@ -2153,6 +2242,7 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
 /// `MAVERICK_E2E_SURVEY_RESUME` names the resume to send in place of the one the store picks.
 /// `MAVERICK_E2E_SURVEY_MOST` stops the run after that many postings that were not closed.
 /// `MAVERICK_E2E_SURVEY_AT_ONCE` is how many postings are filled at the same time, 1 when unset.
+/// `MAVERICK_E2E_SURVEY_SHOTS` names a folder for pictures of each form as the fill left it.
 /// `MAVERICK_E2E_SURVEY_REAL`, when set, drives the user's own browser through the app's socket
 /// instead of a Chrome for Testing. The app must not be running, and the answers must be the
 /// user's own, because a site may be signed in as the user.
@@ -2173,6 +2263,10 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
     let number = |name: &str| std::env::var(name).ok().and_then(|number| number.parse::<usize>().ok());
     let most = number("MAVERICK_E2E_SURVEY_MOST").unwrap_or(usize::MAX);
     let at_once = number("MAVERICK_E2E_SURVEY_AT_ONCE").unwrap_or(1);
+    assert!(
+        at_once > 0 && most > 0 && !list.trim().is_empty(),
+        "no postings to survey"
+    );
 
     let (bridge, _running) = if std::env::var_os("MAVERICK_E2E_SURVEY_REAL").is_some() {
         let socket = maverick_core::socket_path().unwrap();
@@ -2227,6 +2321,9 @@ async fn a_list_of_live_postings_is_filled_and_timed_and_not_submitted() {
                 // The extension reconnects at times, so each posting takes the connection of now.
                 let connection = connected(&bridge).await;
                 let line = survey_one(&bridge, connection, &posting, &answers).await;
+                if std::env::var_os("MAVERICK_E2E_SURVEY_SUBMIT").is_none() {
+                    assert!(line.get("sent").is_none(), "unexpected submission on {posting}");
+                }
                 if line["sent"] == "confirmed"
                     && let Some(database) = &database
                 {
@@ -2317,6 +2414,36 @@ async fn survey_one(
             return line;
         }
     };
+    // `MAVERICK_E2E_SURVEY_ADD` puts a question with an unfamiliar control into the live form, which
+    // must stop the fill by name, and afterwards an ordinary one, which must be found missing.
+    let add = std::env::var_os("MAVERICK_E2E_SURVEY_ADD").is_some();
+    if add {
+        let kinds = [
+            "<canvas width=300 height=80></canvas>",
+            "<span style='cursor:pointer'>★</span><span style='cursor:pointer'>★</span>",
+            "<img width=20 height=20 alt='' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='>",
+            "<div role=slider tabindex=0 style='width:200px;height:12px'></div>",
+        ];
+        let kind = kinds[posting.bytes().map(usize::from).sum::<usize>() % kinds.len()];
+        line["added"] = json!(kind);
+        let script = format!(
+            r#"setInterval(() => {{
+                const send = [...document.querySelectorAll("button")].filter((button) =>
+                    /^submit/i.test(button.textContent.trim()) && button.getClientRects().length).at(-1);
+                if (!send || document.getElementById("zebra")) return;
+                const added = document.createElement("div");
+                added.id = "zebra";
+                added.style.lineHeight = "normal";
+                added.innerHTML = `<div>How do you rate zebras?</div><div>{kind}</div>`;
+                send.before(added);
+            }}, 200)"#
+        );
+        page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }))
+            .await
+            .unwrap();
+        // The answers never reach the site: nothing here may press Submit.
+        assert!(!approved.load(Ordering::SeqCst));
+    }
     let began = Instant::now();
     let opened = timeout(wait, page.navigate(&start)).await;
     line["open_seconds"] = json!(began.elapsed().as_secs_f64());
@@ -2349,8 +2476,16 @@ async fn survey_one(
                         FieldResult::Left(why) => ("left", "", why.to_string()),
                         FieldResult::Failed(problem) => ("failed", "", problem.to_string()),
                     };
+                    let (kind, options) = match outcome.question.as_ref().map(|question| &question.kind) {
+                        Some(Kind::Choice { options }) => ("choice".to_owned(), options.clone()),
+                        Some(Kind::Choices { options }) => ("choices".to_owned(), options.clone()),
+                        Some(kind) => (format!("{kind:?}"), Vec::new()),
+                        None => (String::new(), Vec::new()),
+                    };
                     json!({
-                        "title": outcome.title.chars().take(160).collect::<String>(),
+                        "title": outcome.title.chars().take(300).collect::<String>(),
+                        "kind": kind,
+                        "options": options,
                         "required": outcome.required,
                         "open": outcome.is_open(),
                         "result": result,
@@ -2364,6 +2499,16 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
+            line["unlisted"] = match resolved.unlisted_questions(&page, &report).await {
+                Ok(names) => json!(names),
+                Err(error) => json!({ "error": error.to_string() }),
+            };
+            if add {
+                let late = "document.getElementById('zebra')?.insertAdjacentHTML('afterend', \
+                    '<div><label for=zebra2>Have you met a zebra?</label><input id=zebra2></div>')";
+                page.evaluate(late).await.unwrap();
+                line["unlisted_late"] = json!(resolved.unlisted_questions(&page, &report).await.unwrap());
+            }
             if report.end == End::Sent {
                 line["sent"] = json!("confirmed");
             } else if resolved.auto_submits() && report.held_for_the_user().is_none() && approved.load(Ordering::SeqCst)
@@ -2371,6 +2516,15 @@ async fn survey_one(
                 submit = Some((resolved, report));
             }
         }
+    }
+    if let Ok(folder) = std::env::var("MAVERICK_E2E_SURVEY_SHOTS")
+        && submit.is_none()
+    {
+        line["shots"] = match timeout(Duration::from_secs(60), photograph(&page, Path::new(&folder), posting)).await {
+            Ok(Ok(shots)) => json!(shots),
+            Ok(Err(error)) => json!({ "error": error.to_string() }),
+            Err(_) => json!({ "error": "timed out" }),
+        };
     }
     // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
     // posting: only a form with nothing held for the user, with the tab in front.
@@ -2425,6 +2579,50 @@ async fn survey_one(
     line
 }
 
+/// Takes pictures of the whole form from top to bottom and gives their paths. What floats over the
+/// page, such as a cookie banner, is hidden first, so that no question sits behind it.
+async fn photograph(page: &Page, folder: &Path, posting: &str) -> Result<Vec<PathBuf>, PageError> {
+    const STEP: f64 = 1300.0;
+    let size = json!({ "width": 1000, "height": 1100, "deviceScaleFactor": 1, "mobile": false });
+    page.send("Emulation.setDeviceMetricsOverride", size).await?;
+    let ends = page
+        .evaluate(
+            r##"(() => {
+                for (const el of document.querySelectorAll("body *")) {
+                    const floats = ["fixed", "sticky"].includes(getComputedStyle(el).position);
+                    if (floats && !el.querySelector("input[type=file]")) el.style.display = "none";
+                }
+                const form = document.querySelector("#application-form, #application_form, .ashby-job-posting-right-pane, form:has(input[type=file]), form:has(input[type=email])") ?? document.body;
+                const box = form.getBoundingClientRect();
+                return [Math.max(0, box.top + scrollY - 120), Math.min(document.documentElement.scrollHeight, box.bottom + scrollY + 80)];
+            })()"##,
+        )
+        .await?;
+    let (mut top, bottom) = (
+        ends[0].as_f64().unwrap_or_default(),
+        ends[1].as_f64().unwrap_or_default(),
+    );
+    let name: String = posting
+        .chars()
+        .map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '-' })
+        .collect();
+    let mut shots = Vec::new();
+    while top < bottom {
+        // The pictures overlap, so that no question is cut in both.
+        let clip = json!({ "x": 0, "y": top, "width": 1000, "height": (STEP + 150.0).min(bottom - top), "scale": 1 });
+        let asked = json!({ "format": "png", "captureBeyondViewport": true, "clip": clip });
+        let shot = page.send("Page.captureScreenshot", asked).await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .unwrap_or_default();
+        let path = folder.join(format!("{name}-{}.png", shots.len()));
+        fs::write(&path, bytes).unwrap();
+        shots.push(path);
+        top += STEP;
+    }
+    Ok(shots)
+}
+
 fn print_outcomes(outcomes: &[Outcome]) {
     for outcome in outcomes {
         let required = if outcome.required { "required" } else { "optional" };
@@ -2441,6 +2639,130 @@ fn print_outcomes(outcomes: &[Outcome]) {
             FieldResult::Failed(problem) => println!("FAILED  ({required}) {}: {problem}", outcome.title),
         }
     }
+}
+
+/// Drives a browser step by step from a shell, so that looking at a site needs no throwaway test
+/// and no guess at how long a page takes. `MAVERICK_PROBE` is the Unix socket it listens on:
+///
+/// ```sh
+/// MAVERICK_PROBE=/tmp/probe.sock cargo test -p maverick --test chrome probe -- --ignored --nocapture &
+/// echo '{"op":"open","url":"https://example.com"}' | nc -U /tmp/probe.sock
+/// ```
+///
+/// Each line is one step, and its reply comes when the step is done:
+/// - `open` and `nav` take a `url`, in a new background tab or in this one, and wait until the page stops changing.
+/// - `eval`, `click` and `fill` take `js`. For the last two it gives the element, and `fill` also takes `text`.
+/// - `wait` waits until `js` is true, for at most `seconds` (30 unless given).
+/// - `quit` closes the tabs it opened and ends the probe.
+///
+/// It starts a Chrome for Testing. With `MAVERICK_PROBE_LIVE` set it drives the user's own browser
+/// instead, and Maverick must not be running. A click there is real: never press a button that
+/// could send an application.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a tool: needs MAVERICK_PROBE, and MAVERICK_E2E_CHROME or MAVERICK_PROBE_LIVE"]
+async fn probe() {
+    let Some(path) = std::env::var_os("MAVERICK_PROBE") else {
+        return;
+    };
+    let live = std::env::var_os("MAVERICK_PROBE_LIVE").is_some();
+    let running = (!live).then(|| launch("data:text/html,<title>First</title>"));
+    let bridge = match &running {
+        Some(running) => running.bridge.clone(),
+        None => {
+            let bridge = Bridge::new();
+            let socket = bridge::bind(&maverick_core::socket_path().unwrap()).unwrap();
+            tokio::spawn(bridge.clone().serve(socket));
+            bridge
+        }
+    };
+    let connection = connected(&bridge).await;
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    println!("ready");
+    let mut pages: Vec<Page> = Vec::new();
+    'steps: loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (from, mut to) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(from).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let step: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let quit = step["op"] == "quit";
+            let reply = match probe_step(&bridge, connection, &mut pages, &step).await {
+                Ok(value) => json!({ "ok": value }),
+                Err(problem) => json!({ "error": problem }),
+            };
+            let _ = to.write_all(format!("{reply}\n").as_bytes()).await;
+            if quit {
+                break 'steps;
+            }
+        }
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+async fn probe_step(
+    bridge: &Arc<Bridge>,
+    connection: bridge::ConnectionId,
+    pages: &mut Vec<Page>,
+    step: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let text = |key: &str| step[key].as_str().ok_or(format!("the step has no {key}"));
+    let said = |error: PageError| error.to_string();
+    let op = text("op")?;
+    if op == "open" {
+        let url = text("url")?;
+        let tab = background_tab(bridge, connection).await;
+        pages.push(Page::attach(bridge.clone(), &tab).await.map_err(said)?);
+        let page = pages.last().expect("a page was just added");
+        page.navigate(url).await.map_err(said)?;
+        return settled_page(page).await.map_err(said);
+    }
+    if op == "quit" {
+        for page in pages.drain(..) {
+            let _ = page.send("Page.close", json!({})).await;
+        }
+        return Ok(json!("bye"));
+    }
+    let page = pages.last().ok_or("open a page first")?;
+    let element = || text("js").map(|js| Locator::script("the element", js));
+    match op {
+        "nav" => {
+            page.navigate(text("url")?).await.map_err(said)?;
+            settled_page(page).await.map_err(said)
+        }
+        "eval" => page.evaluate(text("js")?).await.map_err(said),
+        "click" => page.click(&element()?).await.map(|()| json!("clicked")).map_err(said),
+        "fill" => {
+            let filled = page.fill(&element()?, text("text")?).await;
+            filled.map(|()| json!("filled")).map_err(said)
+        }
+        "wait" => {
+            let limit = Duration::from_secs(step["seconds"].as_u64().unwrap_or(30));
+            let shown = page.wait_for(&element()?, limit).await;
+            shown.map(|()| json!("true")).map_err(said)
+        }
+        other => Err(format!("there is no step {other}")),
+    }
+}
+
+/// Waits until the page has something on it and has not changed for half a second, or for ten
+/// seconds at most. Gives its address, its title and whether it settled.
+async fn settled_page(page: &Page) -> Result<serde_json::Value, PageError> {
+    const LOOK: &str = "[document.querySelectorAll('*').length, document.body?.innerText.trim().length ?? 0]";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (mut last, mut steady) = (json!(null), 0);
+    while steady < 5 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The page can be between two documents.
+        let now = match page.evaluate(LOOK).await {
+            Err(error) if error.ends_the_work() => return Err(error),
+            now => now.unwrap_or_default(),
+        };
+        steady = if now == last && now[1] != 0 { steady + 1 } else { 0 };
+        last = now;
+    }
+    let mut shown = page.evaluate("({ url: location.href, title: document.title })").await?;
+    shown["settled"] = json!(steady >= 5);
+    Ok(shown)
 }
 
 /// A one-page PDF with nothing on it.
@@ -2556,78 +2878,99 @@ async fn a_complete_form_is_submitted_with_one_press_and_the_page_decides_the_ou
     } = launch("data:text/html,<title>First</title>");
     let form = serve(SUBMIT_FORM).await;
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
-    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
-        .await
-        .unwrap();
+    let connection = tabs[0].connection;
+    let open = async |query: &str| open_page(&bridge, connection, &format!("{form}{query}")).await;
     let presses = async |page: &Page| page.evaluate("window.presses").await.unwrap();
 
-    page.navigate(&form).await.unwrap();
-    assert!(System::Ashby.shows_submit(&page).await.unwrap());
-    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
-
-    page.navigate(&format!("{form}?saving")).await.unwrap();
-    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
-    assert_eq!(presses(&page).await, 3);
-
-    page.navigate(&format!("{form}?stuck")).await.unwrap();
-    assert!(
-        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("was not sent"))
-    );
-    assert_eq!(presses(&page).await, 4);
-
-    page.navigate(&format!("{form}?moves")).await.unwrap();
-    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
-    assert_eq!(presses(&page).await, 1);
-
-    page.navigate(&format!("{form}?limit")).await.unwrap();
-    assert!(matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("six months")));
-    assert_eq!(presses(&page).await, 1);
-
-    page.navigate(&form).await.unwrap();
-    page.evaluate(
-        r#"document.forms[0].insertAdjacentHTML('afterbegin', `
-        <div data-field-path="status"><label>Immigration status</label><textarea required></textarea></div>
-        <fieldset><legend>Data Consent</legend><input type="radio" name="contact">Yes
-        <input type="radio" name="contact">No</fieldset>`)"#,
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Immigration status"))
-    );
-    page.evaluate("document.querySelector('textarea').value='Answered'")
+    let confirmed = async {
+        let page = open("").await;
+        assert!(System::Ashby.shows_submit(&page).await.unwrap());
+        assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+    };
+    let saving = async {
+        let page = open("?saving").await;
+        assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+        assert_eq!(presses(&page).await, 3);
+    };
+    let stuck = async {
+        let page = open("?stuck").await;
+        assert!(
+            matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("was not sent"))
+        );
+        assert_eq!(presses(&page).await, 4);
+    };
+    let moves = async {
+        let page = open("?moves").await;
+        assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+        assert_eq!(presses(&page).await, 1);
+    };
+    let limit = async {
+        let page = open("?limit").await;
+        assert!(
+            matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("six months"))
+        );
+        assert_eq!(presses(&page).await, 1);
+    };
+    let open_questions = async {
+        let page = open("").await;
+        page.evaluate(
+            r#"document.forms[0].insertAdjacentHTML('afterbegin', `
+            <div data-field-path="status"><label>Immigration status</label><textarea required></textarea></div>
+            <fieldset><legend>Data Consent</legend><input type="radio" name="contact">Yes
+            <input type="radio" name="contact">No</fieldset>`)"#,
+        )
         .await
         .unwrap();
-    assert!(
-        matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Data consent"))
-    );
-    assert_eq!(presses(&page).await, 0);
-    page.evaluate("document.querySelectorAll('input[type=radio]')[1].click()")
-        .await
-        .unwrap();
-    assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
-    assert_eq!(presses(&page).await, 1);
-
-    page.navigate(&format!("{form}?invalid")).await.unwrap();
-    assert!(matches!(System::Ashby.submit(&page).await.unwrap(),Sent::Unconfirmed(why) if why.contains("invalid")));
-    assert_eq!(presses(&page).await, 1);
-
+        assert!(
+            matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Immigration status"))
+        );
+        page.evaluate("document.querySelector('textarea').value='Answered'")
+            .await
+            .unwrap();
+        assert!(
+            matches!(System::Ashby.submit(&page).await.unwrap(), Sent::Unconfirmed(why) if why.contains("Data consent"))
+        );
+        assert_eq!(presses(&page).await, 0);
+        page.evaluate("document.querySelectorAll('input[type=radio]')[1].click()")
+            .await
+            .unwrap();
+        assert_eq!(System::Ashby.submit(&page).await.unwrap(), Sent::Confirmed);
+        assert_eq!(presses(&page).await, 1);
+    };
+    let invalid = async {
+        let page = open("?invalid").await;
+        assert!(matches!(System::Ashby.submit(&page).await.unwrap(),Sent::Unconfirmed(why) if why.contains("invalid")));
+        assert_eq!(presses(&page).await, 1);
+    };
     // A code sent by email is the user's to enter, and Maverick does not press again.
-    page.navigate(&format!("{form}?code")).await.unwrap();
-    match System::Greenhouse.submit(&page).await.unwrap() {
-        Sent::Unconfirmed(why) => assert!(why.contains("asks for a code"), "{why}"),
-        Sent::Confirmed => panic!("a page that asks for a code is not a confirmation"),
-    }
-
+    let code = async {
+        let page = open("?code").await;
+        match System::Greenhouse.submit(&page).await.unwrap() {
+            Sent::Unconfirmed(why) => assert!(why.contains("asks for a code"), "{why}"),
+            Sent::Confirmed => panic!("a page that asks for a code is not a confirmation"),
+        }
+    };
     // With two buttons that could submit, Maverick presses neither.
-    page.navigate(&format!("{form}?two")).await.unwrap();
-    assert!(!System::Ashby.shows_submit(&page).await.unwrap());
-    match System::Ashby.submit(&page).await.unwrap() {
-        Sent::Unconfirmed(why) => assert!(why.contains("did not find one Submit button"), "{why}"),
-        Sent::Confirmed => panic!("nothing was pressed"),
-    }
-    assert_eq!(presses(&page).await, 0);
-    page.detach().await.unwrap();
+    let two_buttons = async {
+        let page = open("?two").await;
+        assert!(!System::Ashby.shows_submit(&page).await.unwrap());
+        match System::Ashby.submit(&page).await.unwrap() {
+            Sent::Unconfirmed(why) => assert!(why.contains("did not find one Submit button"), "{why}"),
+            Sent::Confirmed => panic!("nothing was pressed"),
+        }
+        assert_eq!(presses(&page).await, 0);
+    };
+    tokio::join!(
+        confirmed,
+        saving,
+        stuck,
+        moves,
+        limit,
+        open_questions,
+        invalid,
+        code,
+        two_buttons
+    );
 }
 
 /// A platform reports a successful keystroke even though the page rejects the entry.
@@ -2903,9 +3246,7 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
         _browser,
     } = launch("data:text/html,<title>First</title>");
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
-    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
-        .await
-        .unwrap();
+    let connection = tabs[0].connection;
     let url = serve(r#"<title>Apply</title>
     <form><label for="email">Email</label><input id="email" type="email" required value="ada@example.com">
     <button type="submit" data-test-id="submitApplicationButton">Submit</button></form>
@@ -2935,19 +3276,11 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
         email: "ada@example.com".into(),
         ..Answers::default()
     };
-    let approved = AtomicBool::new(true);
-    for query in [
-        "",
-        "?always",
-        "?revoked",
-        "?manual",
-        "?eightfold",
-        "?general",
-        "?amazon",
-    ] {
-        page.navigate(&format!("{url}{query}")).await.unwrap();
+    let check = async |query: &str| {
+        let page = open_page(&bridge, connection, &format!("{url}{query}")).await;
         let mut report = Report {
             outcomes: vec![Outcome {
+                path: String::new(),
                 title: "Email".into(),
                 question: None,
                 required: true,
@@ -2963,7 +3296,7 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
         if query == "?manual" {
             report.outcomes.clear();
         }
-        approved.store(query != "?revoked", std::sync::atomic::Ordering::SeqCst);
+        let approved = AtomicBool::new(query != "?revoked");
         let system = if query == "?general" {
             System::Generic
         } else if query == "?amazon" {
@@ -2992,7 +3325,16 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
                 _ => json!([0, 0]),
             }
         );
-    }
+    };
+    tokio::join!(
+        check(""),
+        check("?always"),
+        check("?revoked"),
+        check("?manual"),
+        check("?eightfold"),
+        check("?general"),
+        check("?amazon"),
+    );
 }
 
 /// A reload during Helium startup used to erase the first form. Make the server
@@ -3398,6 +3740,119 @@ async fn ashby_fills_revealed_questions_once_and_gives_the_consent_beside_them()
     }
 }
 
+/// The markup of a live form: no `<form>` element, and real radio buttons and boxes hidden behind
+/// drawn ones. Ashby's description names only the email.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_questions_missing_from_the_description_are_answered_or_reported() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(
+        r#"<title>Application</title><style>[type=radio],[type=checkbox]{opacity:0}</style>
+        <div data-field-path="email"><label for="email">Email</label><div><input type="email" id="email" required></div></div>
+        <div data-field-path="office"><label class="_required_f7cvd_91" for="office">Can you work from the office?</label>
+            <div role="group"><button type="button" data-option="yes" aria-pressed="false">Yes</button>
+            <button type="button" data-option="no" aria-pressed="false">No</button><input type="checkbox" style="display:none"></div></div>
+        <div data-field-path="veteran"><fieldset><label for="veteran">Veteran Status</label>
+            <div><span><input type="radio" id="v0" name="v"></span><label for="v0">I am a protected veteran</label></div>
+            <div><span><input type="radio" id="v1" name="v"></span><label for="v1">I am not a protected veteran</label></div>
+        </fieldset></div>
+        <div data-field-path="odd"><label for="odd">Pick a color</label><canvas></canvas></div>
+        <script>for (const b of document.querySelectorAll('[data-option]')) b.onclick = () => {
+            b.setAttribute('aria-pressed', 'true');
+            document.body.insertAdjacentHTML('beforeend', '<div data-field-path="days"><label for="days">Which days?</label><div><input id="days"></div></div>');
+        };</script>"#,
+    )
+    .await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[
+            {"any":["office"],"answer":"yes"},
+            {"any":["veteran"],"answer":"I am not a protected veteran"},
+            {"any":["which days"],"answer":"Monday"}
+        ]
+    }))
+    .unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    page.navigate(&url).await.unwrap();
+    let report = ashby::fill_application(&page, &answers, described).await.unwrap();
+    let seen: Vec<_> = report.outcomes[..4]
+        .iter()
+        .map(|outcome| {
+            let filled = matches!(outcome.result, FieldResult::Filled { .. });
+            (outcome.path.as_str(), outcome.required, filled)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("email", true, true),
+            ("office", true, true),
+            ("veteran", false, true),
+            ("days", false, true),
+        ],
+        "{report:?}"
+    );
+    assert_eq!(report.outcomes[4].title, "Pick a color");
+    assert!(
+        report
+            .held_for_the_user()
+            .is_some_and(|why| why.contains("Pick a color"))
+    );
+    let state = page
+        .evaluate("[document.getElementById('v1').checked, days.value]")
+        .await
+        .unwrap();
+    assert_eq!(state, json!([true, "Monday"]));
+}
+
+/// A choice hidden behind a drawn one, in an optional section a system's description left out.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_scan_sees_radio_buttons_hidden_behind_their_labels() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(
+        r#"<title>Application</title><style>[type=radio]{opacity:0;position:absolute}</style>
+        <h1>Engineer</h1><form><label for="email">Email</label><input type="email" id="email" required>
+        <fieldset><label for="none">Veteran Status</label>
+            <div><input type="radio" id="v0" name="v"><label for="v0">I am a protected veteran</label></div>
+            <div><input type="radio" id="v1" name="v"><label for="v1">I am not a protected veteran</label></div></fieldset>
+        <div hidden><input type="radio" id="t0" name="t"><label for="t0">A trap no person sees</label></div>
+        <div style="display:none"><label><input type="checkbox" name="later">A survey not shown yet</label></div>
+        <button type="button">Submit application</button></form>"#,
+    )
+    .await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[{"any":["veteran"],"answer":"I am not a protected veteran"}]
+    }))
+    .unwrap();
+    page.navigate(&url).await.unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    let report = ashby::fill_application(&page, &answers, described).await.unwrap();
+    let titles: Vec<_> = report.outcomes.iter().map(|outcome| outcome.title.as_str()).collect();
+    assert_eq!(titles, ["Email", "Veteran Status"], "{report:?}");
+    assert_eq!(
+        page.evaluate("document.getElementById('v1').checked").await.unwrap(),
+        true
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
 async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
@@ -3791,8 +4246,7 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
 async fn an_oracle_submit_counts_once_the_site_lists_the_job() {
     let mut run = launch("data:text/html,<title>First</title>");
     let tabs = wait_for(&mut run.states, "first tab", |tabs| titled(tabs, "First").is_some()).await;
-    let tab = background_tab(&run.bridge, tabs[0].connection).await;
-    let page = Page::attach(run.bridge.clone(), &tab).await.unwrap();
+    let connection = tabs[0].connection;
     let url = serve(
         r#"<title>Apply</title><main id=main><h1>Example application, step 2 of 2</h1>
         <button>Next</button><button class="apply-flow-pagination__submit-button">Submit</button></main>
@@ -3812,10 +4266,11 @@ async fn an_oracle_submit_counts_once_the_site_lists_the_job() {
         </script>"#,
     )
     .await;
-    for (listed, confirmed) in [("42", true), ("41", false)] {
-        page.navigate(&format!("{url}?{listed}")).await.unwrap();
+    let check = async |listed: &str, confirmed: bool| {
+        let page = open_page(&run.bridge, connection, &format!("{url}?{listed}")).await;
         let sent = System::Generic.submit(&page).await.unwrap();
         assert_eq!(sent == Sent::Confirmed, confirmed, "{sent:?}");
         assert_eq!(page.evaluate("presses").await.unwrap(), 1);
-    }
+    };
+    tokio::join!(check("42", true), check("41", false));
 }
