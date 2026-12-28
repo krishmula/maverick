@@ -1840,7 +1840,9 @@ async fn a_waiting_form_is_unloaded_and_loads_again_when_maverick_drives_it() {
 
     let page = Page::attach(bridge.clone(), &tab).await.unwrap();
     page.navigate(&url).await.unwrap();
-    assert_eq!(page.evaluate("document.title").await.unwrap(), json!("Form"));
+    // The spinner may stand before the title while Maverick drives the tab.
+    let title = page.evaluate("document.title").await.unwrap();
+    assert!(title.as_str().unwrap().ends_with("Form"), "{title}");
     timeout(Duration::from_secs(5), states.wait_for(as_listed(None)))
         .await
         .expect("the tab is back")
@@ -3978,7 +3980,7 @@ async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
     } = launch("data:text/html,<title>First</title>");
     let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
     let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
-    // Each list draws its options a moment after it opens, the second one later still. The box above
+    // Each list draws its options a moment after it opens, and one at a time, as on a slow computer. The box above
     // the form is no list, though its name says
     // options. The first click on a list opens the one before it, as when the page moves.
     let url = serve(
@@ -4012,7 +4014,7 @@ async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
                         option.textContent = text;
                         option.onclick = () => { input.value = text; close(); };
                         menu.append(option);
-                    }, 300 + 60 * late));
+                    }, 300 + 150 * late));
                 };
                 input.onkeydown = (event) => { if (event.key === 'Escape') close(); };
             }
