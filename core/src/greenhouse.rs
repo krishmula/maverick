@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart};
+use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart};
 use crate::apply::{
-    self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles, text_of,
+    Enter, Field, FillError, Form, Problem, Report, during, expect_value, plain_text, quoted, settles, text_of,
 };
 use crate::page::{Key, Locator, Page, PageError};
+use crate::questions::{self, Describes};
 
 const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
@@ -30,8 +31,8 @@ pub const SUBMITTED: &str = ".confirmation__content";
 const FORM_DATA: &str = r#"(() => {
     const held = Object.values(window.__remixContext?.state?.loaderData ?? {}).find((data) => data?.jobPost);
     if (!held) return null;
-    const { title, job_post_location, content, questions, education_config, eeoc_sections } = held.jobPost;
-    return { title, job_post_location, content, questions, education_config, eeoc_sections };
+    const { title, job_post_location, content, questions, employment, education_config, eeoc_sections, demographic_questions } = held.jobPost;
+    return { title, job_post_location, content, questions, employment, education_config, eeoc_sections, demographic_questions };
 })()"#;
 
 /// The form, once it is ready for input. The server sends the form already drawn, and what is
@@ -81,6 +82,7 @@ const VOLUNTARY: [&str; 5] = [
 /// shows the race list only to one who answers no.
 const HISPANIC: &str = "hispanic_ethnicity";
 const HISPANIC_OR_LATINO: &str = "Hispanic or Latino";
+const PHONE_COUNTRY: &str = "country";
 
 const READY_FORM: &str = r#"(() => {
     const asked = performance
@@ -287,6 +289,7 @@ pub(crate) async fn verify_application(
     if email.is_empty() || before.document_id.is_empty() || !board.eq_ignore_ascii_case(&request.board) {
         return false;
     }
+    // Greenhouse draws one box for each character, and other forms draw one for the whole code.
     let target = format!(
         r#"(() => {{
         if (location.href !== {} || String(performance.timeOrigin) !== {}) return null;
@@ -295,14 +298,22 @@ pub(crate) async fn verify_application(
           shown(el) && ['text','tel','number'].includes(el.type) &&
           (el.autocomplete==='one-time-code' || /(?:security|verification)[ _-]*code/i.test(
           [el.id, el.name, el.placeholder, el.getAttribute('aria-label'), ...[...el.labels].map(l=>l.innerText)].join(' '))));
-        if(inputs.length!==1 || !/(security|verification) code/i.test(document.body.innerText)) return null;
-        return inputs[0];
+        if(!/(security|verification) code/i.test(document.body.innerText)) return null;
+        const boxes=[...document.querySelectorAll({CODE_BOXES})].filter(shown);
+        if(boxes.length) return inputs.every(el=>boxes.includes(el)) ? boxes : null;
+        return inputs.length===1 ? inputs : null;
     }})()"#,
         quoted(&before.url),
         quoted(&before.document_id)
     );
     let allowed = || approved.load(Ordering::SeqCst) && request.unique();
-    if !allowed() || page.evaluate(&format!("({target})?.value === ''")).await.ok() != Some(Value::Bool(true)) {
+    if !allowed()
+        || page
+            .evaluate(&format!("({target})?.every(el => el.value === '') === true"))
+            .await
+            .ok()
+            != Some(Value::Bool(true))
+    {
         return false;
     }
     let Ok(Ok(Some(code))) = tokio::time::timeout(
@@ -318,11 +329,15 @@ pub(crate) async fn verify_application(
     }
     let enter = format!(
         r#"(() => {{
-        const input={target};
-        if(!input || input.value) return false;
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,{code});
-        input.dispatchEvent(new Event('input',{{bubbles:true}}));
-        input.dispatchEvent(new Event('change',{{bubbles:true}}));
+        const inputs={target}, code={code};
+        if(!inputs || inputs.some(el=>el.value)) return false;
+        if(inputs.length>1 && inputs.length!==code.length) return false;
+        inputs.forEach((input,at) => {{
+            const part=inputs.length>1 ? code[at] : code;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,part);
+            input.dispatchEvent(new Event('input',{{bubbles:true}}));
+            input.dispatchEvent(new Event('change',{{bubbles:true}}));
+        }});
         return true;
     }})()"#,
         code = quoted(&code)
@@ -330,12 +345,12 @@ pub(crate) async fn verify_application(
     if page.evaluate(&enter).await.ok() != Some(Value::Bool(true)) {
         return false;
     }
-    // Some forms verify on entry. Never press the application Submit button again.
+    // Some forms verify on entry. `code_is_in` tells the ones that wait for Submit.
     let verify = Locator::script(
         "Verify code",
         format!(
             r#"(() => {{
-        const input={target};
+        const input={target}?.[0];
         if(!input || !input.value) return null;
         const scope=input.closest('[role="dialog"],dialog,form');
         if(!scope) return null;
@@ -349,6 +364,20 @@ pub(crate) async fn verify_application(
         let _ = page.click_if(&verify, allowed).await;
     }
     true
+}
+
+/// The boxes a hosted board draws for the code it sends when it holds an application back.
+const CODE_BOXES: &str = "'#email-verification input[id^=\"security-input-\"]'";
+
+/// Whether a hosted board shows its own code boxes with a character in each. The application goes
+/// out with the next press of Submit.
+pub(crate) async fn code_is_in(page: &Page) -> bool {
+    page.evaluate(&format!(
+        "(() => {{ const boxes = [...document.querySelectorAll({CODE_BOXES})]; \
+         return boxes.length > 1 && boxes.every((box) => box.value.length === 1); }})()"
+    ))
+    .await
+    .is_ok_and(|all| all == true)
 }
 
 /// True for the address Greenhouse sends the browser to when a posting is no longer listed:
@@ -393,10 +422,38 @@ pub fn form(job_post: &Value) -> Result<Form, FillError> {
         job_post_location: Option<String>,
         content: Option<String>,
         questions: Vec<Asked>,
+        /// Whether the form asks for the latest job: `required`, `optional` or `hidden`.
+        #[serde(default)]
+        employment: Option<String>,
         #[serde(default)]
         education_config: Option<Education>,
         #[serde(default)]
         eeoc_sections: Option<Vec<Section>>,
+        #[serde(default)]
+        demographic_questions: Option<Survey>,
+    }
+    /// The company's own survey about its applicants.
+    #[derive(Deserialize)]
+    struct Survey {
+        #[serde(default)]
+        questions: Vec<Surveyed>,
+    }
+    #[derive(Deserialize)]
+    struct Surveyed {
+        id: Value,
+        name: String,
+        required: Option<bool>,
+        answer_type: AnswerType,
+        #[serde(default)]
+        answer_options: Vec<Named>,
+    }
+    #[derive(Deserialize)]
+    struct AnswerType {
+        key: String,
+    }
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
     }
     /// Each part of the education section is "required", "optional" or "hidden".
     #[derive(Deserialize)]
@@ -490,16 +547,87 @@ pub fn form(job_post: &Value) -> Result<Form, FillError> {
             (_, "multi_value_multi_select") => (Kind::Choices { options }, None),
             (_, other) => (Kind::Unsupported(other.to_owned()), None),
         };
+        // The page words these two its own way.
+        let title = match field.name.as_str() {
+            "candidate_location" => "Location (City)",
+            "race" => "Please identify your race",
+            _ => asked.label.trim(),
+        };
+        let is_phone = field.name == "phone";
         fields.push(Field {
             held: false,
             path: field.name,
             required: asked.required,
             question: Question {
-                title: asked.label.trim().to_owned(),
+                title: title.to_owned(),
                 kind,
                 role,
             },
         });
+        if is_phone {
+            // The page draws the phone number's country as a list of its own.
+            fields.push(Field {
+                held: false,
+                path: PHONE_COUNTRY.to_owned(),
+                required: false,
+                question: Question {
+                    title: "Country".to_owned(),
+                    kind: Kind::Search,
+                    role: Some(Role::Country),
+                },
+            });
+        }
+    }
+    for asked in post
+        .demographic_questions
+        .map(|survey| survey.questions)
+        .unwrap_or_default()
+    {
+        let options = asked
+            .answer_options
+            .into_iter()
+            .map(|option| option.name.trim().to_owned())
+            .collect();
+        fields.push(Field {
+            held: false,
+            path: asked.id.as_str().map_or_else(|| asked.id.to_string(), str::to_owned),
+            required: asked.required.unwrap_or(false),
+            question: Question {
+                title: asked.name.trim().to_owned(),
+                kind: match asked.answer_type.key.as_str() {
+                    "SINGLE_SELECT" => Kind::Choice { options },
+                    "MULTI_SELECT" => Kind::Choices { options },
+                    other => Kind::Unsupported(other.to_owned()),
+                },
+                role: None,
+            },
+        });
+    }
+    if let Some(shown) = post.employment.filter(|shown| shown != "hidden") {
+        let months = || Kind::Choice {
+            options: MONTHS.map(str::to_owned).to_vec(),
+        };
+        // The end date takes no answer once the job is marked as the current one, so the mark goes first.
+        for (id, title, kind, part) in [
+            ("company-name", "Company name", Kind::Text, WorkPart::Company),
+            ("title", "Title", Kind::Text, WorkPart::Title),
+            ("start-date-month", "Start date month", months(), WorkPart::From),
+            ("start-date-year", "Start date year", Kind::Text, WorkPart::From),
+            ("current-role", "Current role", Kind::YesNo, WorkPart::Current),
+            ("end-date-month", "End date month", months(), WorkPart::To),
+            ("end-date-year", "End date year", Kind::Text, WorkPart::To),
+        ] {
+            fields.push(Field {
+                held: false,
+                path: format!("{id}-0"),
+                required: shown == "required" && part != WorkPart::Current,
+                question: Question {
+                    title: title.to_owned(),
+                    kind,
+                    role: Some(Role::Work(0, part)),
+                },
+            });
+        }
     }
     if let Some(education) = post.education_config {
         let choice = |options: &[&str]| Kind::Choice {
@@ -614,15 +742,12 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .evaluate(FORM_DATA)
         .await
         .map_err(during("reading the form's questions from the page"))?;
-    let mut form = form(&described)?;
+    let form = form(&described)?;
     page.wait_for(&Locator::script("the application form", READY_FORM), FORM_WAIT)
         .await
         .map_err(during("waiting for the form to appear"))?;
 
-    if answers.disclosures.is_empty() {
-        form.fields.retain(|field| !VOLUNTARY.contains(&field.path.as_str()));
-    }
-    apply::fill_form(page, answers, form, &Greenhouse).await
+    questions::fill(page, answers, form, &Greenhouse).await
 }
 
 async fn address_of(page: &Page) -> Result<String, FillError> {
@@ -639,6 +764,18 @@ struct Greenhouse;
 impl Enter for Greenhouse {
     async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
         enter(page, field, answer).await
+    }
+}
+
+impl Describes for Greenhouse {
+    /// A company can offer its own degrees.
+    fn leaves_out_options(&self, path: &str) -> bool {
+        path.starts_with("degree--")
+    }
+
+    /// A question of the company's own survey has a number for its name.
+    fn is_voluntary(&self, path: &str) -> bool {
+        VOLUNTARY.contains(&path) || !path.is_empty() && path.bytes().all(|byte| byte.is_ascii_digit())
     }
 }
 
@@ -674,6 +811,9 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
             let shown = page.evaluate(&value).await?.as_str().unwrap_or_default().to_owned();
             if entered { Ok(shown) } else { Err(Problem::Shows(shown)) }
         }
+        (Answer::Text(text), Kind::Search) if field.question.role == Some(Role::Country) => {
+            choose_phone_country(page, path, text).await
+        }
         (Answer::Text(text), Kind::Search) => {
             let lowered = format!("text.toLowerCase() === {}", quoted(&text.to_lowercase()));
             choose(page, path, text, &lowered).await
@@ -681,13 +821,20 @@ async fn enter(page: &Page, field: &Field, answer: &Answer) -> Result<String, Pr
         (Answer::Text(text), _) => {
             // A year field takes the year alone, though the user may have written a month with it.
             let text = match field.question.role {
-                Some(Role::School(_, SchoolPart::From | SchoolPart::To)) => text.get(..4).unwrap_or(text),
+                Some(
+                    Role::School(_, SchoolPart::From | SchoolPart::To) | Role::Work(_, WorkPart::From | WorkPart::To),
+                ) => text.get(..4).unwrap_or(text),
                 _ => text,
             };
             let input = input(path);
             page.fill(&input, text).await?;
             expect_value(page, &input, text).await
         }
+        (Answer::YesNo(true), _) if matches!(field.question.role, Some(Role::Work(..))) => {
+            tick(page, path, &field.question.title).await?;
+            Ok("Yes".into())
+        }
+        (Answer::YesNo(false), _) if matches!(field.question.role, Some(Role::Work(..))) => Err(Problem::NotNeeded),
         (Answer::YesNo(yes), _) => {
             let word = if *yes { "yes" } else { "no" };
             choose(page, path, word, &format!("text.toLowerCase() === {}", quoted(word))).await
@@ -760,6 +907,46 @@ async fn choose(page: &Page, path: &str, typed: &str, wanted: &str) -> Result<St
     Ok(page.evaluate(&shown).await?.as_str().unwrap_or_default().to_owned())
 }
 
+/// Chooses the country in front of the phone number. Its list says "United States +1" where the
+/// user may have "United States of America", and shows a choice as a flag and "+1". Canada has the
+/// same "+1", so the flag must match too.
+async fn choose_phone_country(page: &Page, path: &str, country: &str) -> Result<String, Problem> {
+    let names = crate::answers::spellings(country);
+    let typed = names.iter().find(|name| *name == "United States").unwrap_or(&names[0]);
+    let lowered: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    let named = format!(
+        r"{}.includes(text.toLowerCase().replace(/\s*\(?\+[\d\s-]+\)?$/, ''))",
+        serde_json::to_string(&lowered).expect("names are plain text")
+    );
+    page.fill(&input(path), typed).await?;
+    page.press(Key::ArrowDown).await?;
+    let offered = option(format!("the option {typed:?}"), path, &named);
+    page.wait_for(&offered, OPTIONS_WAIT).await?;
+    let picked = page
+        .evaluate(&format!(
+            r#"(() => {{
+                const option = {};
+                return [option?.textContent.trim() ?? "", option?.querySelector(".iti__flag")?.className ?? ""];
+            }})()"#,
+            offered.as_script()
+        ))
+        .await?;
+    page.click(&offered).await?;
+    let (text, flag) = (&picked[0], &picked[1]);
+    let chosen = chosen(
+        path,
+        &format!(
+            r#"text === {text} || (!!{flag} && element.querySelector(".iti__flag")?.className === {flag}
+                && {text}.endsWith(text))"#
+        ),
+    );
+    if settles(page, &format!("!!({chosen})")).await? {
+        Ok(text.as_str().unwrap_or_default().to_owned())
+    } else {
+        Err(Problem::Shows(shown_choices(page, path).await?))
+    }
+}
+
 /// Searches a list for `typed` and clicks the option that passes `wanted`.
 async fn pick(page: &Page, path: &str, typed: &str, wanted: &str) -> Result<(), Problem> {
     page.fill(&input(path), typed).await?;
@@ -776,7 +963,7 @@ async fn tick(page: &Page, path: &str, wanted: &str) -> Result<(), Problem> {
     let label = Locator::script(
         format!("the option {wanted:?}"),
         format!(
-            "[...document.querySelectorAll('fieldset[id=\"{path}\"] label')]\
+            "[...document.querySelectorAll('[id=\"{path}\"] label')]\
              .find((label) => label.textContent.trim() === {}) ?? null",
             quoted(wanted)
         ),
@@ -1047,7 +1234,8 @@ mod tests {
                 field("preferred_name", false, "Preferred First Name", Kind::Text, None),
                 field("email", true, "Email", Kind::Email, None),
                 field("phone", false, "Phone", Kind::Phone, None),
-                field("candidate_location", true, "Candidate Location", Kind::Location, None),
+                field("country", false, "Country", Kind::Search, Some(Role::Country)),
+                field("candidate_location", true, "Location (City)", Kind::Location, None),
                 field("resume", true, "Resume/CV", Kind::File, Some(Role::Resume)),
                 field("cover_letter", false, "Cover Letter", Kind::File, None),
                 field("question_101", false, "LinkedIn Profile", Kind::Text, None),
@@ -1078,6 +1266,31 @@ mod tests {
                     Kind::Unsupported("signature".into()),
                     None
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_latest_job_is_asked_with_its_current_mark_before_its_end() {
+        let mut post = job_post(vec![]);
+        post["employment"] = json!("hidden");
+        assert!(form(&post).unwrap().fields.is_empty());
+        post["employment"] = json!("required");
+        let fields = form(&post).unwrap().fields;
+        let seen: Vec<(&str, bool)> = fields
+            .iter()
+            .map(|field| (field.path.as_str(), field.required))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("company-name-0", true),
+                ("title-0", true),
+                ("start-date-month-0", true),
+                ("start-date-year-0", true),
+                ("current-role-0", false),
+                ("end-date-month-0", true),
+                ("end-date-year-0", true),
             ]
         );
     }
@@ -1176,5 +1389,28 @@ mod tests {
         ));
         let hostile = job_post(vec![asked("a\"] , body [x=\"", "Name", "input_text", true)]);
         assert!(matches!(form(&hostile), Err(FillError::UnexpectedForm(_))));
+    }
+
+    #[test]
+    fn the_company_survey_becomes_fields() {
+        let mut post = job_post(Vec::new());
+        post["demographic_questions"] = json!({ "questions": [
+            { "id": 4024620002_i64, "name": "I identify my gender as:", "required": true,
+              "answer_type": { "key": "SINGLE_SELECT" }, "answer_options": [{ "id": 1, "name": "Man" }, { "id": 2, "name": "Woman" }] },
+            { "id": 4024621002_i64, "name": "I identify as:", "answer_type": { "key": "MULTI_SELECT" }, "answer_options": [] },
+        ] });
+        let fields = form(&post).unwrap().fields;
+        let survey: Vec<_> = fields
+            .iter()
+            .filter(|field| Greenhouse.is_voluntary(&field.path))
+            .collect();
+        assert_eq!(survey.len(), 2);
+        assert_eq!((survey[0].path.as_str(), survey[0].required), ("4024620002", true));
+        assert_eq!(
+            survey[0].question.kind,
+            Kind::Choice {
+                options: vec!["Man".into(), "Woman".into()]
+            }
+        );
     }
 }

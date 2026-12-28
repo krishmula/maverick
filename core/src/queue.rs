@@ -406,6 +406,7 @@ mod tests {
         ] {
             let report = Report {
                 outcomes: vec![Outcome {
+                    path: String::new(),
                     title: "Will you need sponsorship?".into(),
                     question: None,
                     required: true,
@@ -505,6 +506,7 @@ mod tests {
     #[test]
     fn a_form_of_several_pages_is_ready_only_at_its_last_page() {
         let left = Outcome {
+            path: String::new(),
             title: "Country".into(),
             question: None,
             required: true,
@@ -530,6 +532,7 @@ mod tests {
     #[test]
     fn a_fill_with_required_fields_left_needs_the_user() {
         let outcome = |required: bool, result: FieldResult| Outcome {
+            path: String::new(),
             title: "Field".into(),
             question: None,
             required,

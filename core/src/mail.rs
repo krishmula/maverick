@@ -245,14 +245,18 @@ fn application_message(
 }
 
 /// Greenhouse repeats the same code in the plain text and HTML alternatives.
-/// Only accept digits immediately following the application instruction.
+/// Only accept the code immediately following the application instruction.
 fn security_code(content: &str) -> Option<String> {
-    let text = content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lowered = text.to_ascii_lowercase();
     let marker = "security code field on your application:";
     let mut found = None;
-    for tail in text.split(marker).skip(1) {
-        let code = tail.split_whitespace().next()?;
-        if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) || found.is_some_and(|prior| prior != code) {
+    for (at, _) in lowered.match_indices(marker) {
+        let code = text[at + marker.len()..].split_whitespace().next()?;
+        if code.len() != 8
+            || !code.bytes().all(|b| b.is_ascii_alphanumeric())
+            || found.is_some_and(|prior| prior != code)
+        {
             return None;
         }
         found = Some(code);
@@ -607,6 +611,15 @@ mod tests {
             );
             assert_eq!(result, Some(Some(format!("{i:08}"))));
         }
+    }
+
+    #[test]
+    fn a_code_with_letters_keeps_its_capitals() {
+        let content =
+            |code: &str| format!("Copy and paste this code into the Security Code field on your application: {code} ");
+        assert_eq!(security_code(&content("aB3dE9fG")).as_deref(), Some("aB3dE9fG"));
+        assert_eq!(security_code(&content("aB3-E9fG")), None);
+        assert_eq!(security_code(&content("aB3dE9f")), None);
     }
 
     #[test]

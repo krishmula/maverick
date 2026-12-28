@@ -208,6 +208,7 @@ mod tests {
 
     fn outcome(title: &str, result: FieldResult) -> Outcome {
         Outcome {
+            path: String::new(),
             title: title.into(),
             question: None,
             required: false,

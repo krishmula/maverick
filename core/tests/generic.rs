@@ -692,7 +692,7 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
     let (_bridge, mut page, scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let text =
         |name: &str, label: &str| json!({"label":label, "required":true, "fields":[{"name":name,"type":"input_text"}]});
-    let form = greenhouse::form(&json!({
+    let mut form = greenhouse::form(&json!({
         "title":"Example engineer",
         "questions":[
             text("phone","Phone"),
@@ -704,6 +704,7 @@ async fn greenhouse_tries_saved_answers_then_asks_then_recovers_only_unresolved_
             {"label":"Signature", "required":true, "fields":[{"name":"sig","type":"signature"}]}
         ]
     })).unwrap();
+    form.fields.retain(|field| field.path != "country");
     let controls = Controls(Mutex::new(Vec::new()));
     let calls = AtomicUsize::new(0);
     let answers = Answers {

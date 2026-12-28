@@ -1366,6 +1366,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
         taken.extend(read.into_iter().zip(report.outcomes));
         let left = |field: Field, why: Unanswered| {
             let outcome = Outcome {
+                path: field.path.clone(),
                 title: field.question.title.clone(),
                 question: Some(field.question.clone()),
                 required: field.required,
