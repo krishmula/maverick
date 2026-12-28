@@ -187,7 +187,16 @@ pub(crate) fn filled(report: &Report) -> (String, String) {
                 FieldResult::Left(why) => format!("left for you: {why}"),
                 FieldResult::Failed(why) => format!("could not be entered: {why}"),
             };
-            format!("{title}: {how}")
+            let first = report
+                .first_try_failures
+                .iter()
+                .find(|first| first.title == outcome.title);
+            match (first, &outcome.result) {
+                (Some(first), result) if !matches!(result, FieldResult::Failed(_)) => {
+                    format!("{title}: {how}. The first try failed: {}", short(&first.problem))
+                }
+                _ => format!("{title}: {how}"),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -413,6 +422,7 @@ mod tests {
                     result: FieldResult::Left(Unanswered::NoRule),
                 }],
                 model_problem: Some("You've hit your 5-hour limit".into()),
+                first_try_failures: Vec::new(),
                 note: None,
                 end,
             };
@@ -441,6 +451,7 @@ mod tests {
         let report = Report {
             outcomes: Vec::new(),
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: End::Page,
         };
@@ -515,6 +526,7 @@ mod tests {
         let report = |end| Report {
             outcomes: vec![left.clone()],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end,
         };
@@ -546,6 +558,7 @@ mod tests {
         let report = |outcomes| Report {
             outcomes,
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: crate::apply::End::Page,
         };

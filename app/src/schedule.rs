@@ -87,6 +87,23 @@ fn tell_quiet_sources(database: &Path) {
     }
 }
 
+/// The failing questions already told about, by title and system, so each is told once a run.
+static TOLD_FAILING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+/// Posts a notice for each question whose saved answer began to fail at the first try.
+fn tell_failing_questions(database: &Path) {
+    let failing = Store::open(database).and_then(|store| store.failing_questions(Timestamp::now()));
+    let Ok(failing) = failing else {
+        return;
+    };
+    let mut told = TOLD_FAILING.lock().expect("no one panics while holding the told list");
+    for one in failing {
+        if told.insert((one.title.clone(), one.system.clone())) {
+            crate::notify::post(crate::notify::failing_question(&one.title, &one.system, one.forms));
+        }
+    }
+}
+
 /// How many new apply-ready postings the user has to approve, since Auto-apply does not cover them.
 fn left_for_the_user(pass: &funnel::Pass, database: &Path) -> usize {
     let scope = auto::is_on(database).then(|| auto::Scope::load(database));
@@ -120,6 +137,7 @@ impl Funnel {
                     crate::notify::post(notice);
                 }
                 tell_quiet_sources(&database);
+                tell_failing_questions(&database);
                 let summary = pass.summary();
                 let lists = tokio::task::spawn_blocking(move || stored_lists(Some(&database)))
                     .await

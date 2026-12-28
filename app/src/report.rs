@@ -229,6 +229,7 @@ mod tests {
                 outcome("Resume", FieldResult::Failed("the upload did not finish".into())),
             ],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: maverick_core::apply::End::Page,
         };

@@ -148,6 +148,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Page,
     };
@@ -195,6 +196,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         )
         .await?;
         whole.model_problem = whole.model_problem.or(report.model_problem);
+        whole.add_first_try_failures(report.first_try_failures);
         for (seen, outcome) in new.iter().zip(report.outcomes) {
             // An answer that did not go in gets one more try on the next round: the page may
             // have drawn the field anew while Maverick typed.

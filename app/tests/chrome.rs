@@ -131,6 +131,8 @@ fn launch_with_args(start_page: &str, others: impl Fn(&Path) -> Vec<PathBuf>, ar
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-popup-blocking",
+                // The user's keychain is not for a test, and a CI machine has none to unlock.
+                "--use-mock-keychain",
             ])
             .arg("--disable-features=DisableLoadExtensionCommandLineSwitch")
             // Headless Chrome takes one start page.
@@ -1618,6 +1620,42 @@ async fn a_live_workday_page_that_needs_no_account_is_filled_and_not_left() {
     }
 }
 
+/// 1.5.0 opened the Degree list to read its options, and then never found the answer in it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn greenhouse_lists_take_the_saved_education_at_the_first_try() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(include_str!("greenhouse_lists.html")).await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "resume": "/nowhere/Ada.pdf",
+        "education": [{
+            "school": "Example State University",
+            "degree": "Master of Science",
+            "field": "Computer Science",
+        }],
+    }))
+    .unwrap();
+    page.navigate(&url).await.unwrap();
+    let report = greenhouse::fill_open(&page, &answers).await.unwrap();
+    assert_eq!(report.first_try_failures, [], "{report:?}");
+    let shown = "[...document.querySelectorAll('.select__single-value')].map((value) => value.textContent)";
+    assert_eq!(
+        page.evaluate(shown).await.unwrap(),
+        json!(["Example State University", "Master's Degree", "Computer Science"])
+    );
+    assert_eq!(page.evaluate("window.sent ?? false").await.unwrap(), false);
+}
+
 /// Fills a live Greenhouse form with made-up answers and prints what happened to each field.
 /// It uploads a blank PDF and never submits. Set `MAVERICK_E2E_GREENHOUSE` to a posting's address.
 #[tokio::test(flavor = "multi_thread")]
@@ -1708,12 +1746,11 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
         "the fields every Greenhouse form has were filled"
     );
     // The model tries a failed entry again, which can hide that the first one never works.
-    for title in ["School", "Degree", "Discipline"] {
-        assert!(
-            filled_by_standard(title) || !outcomes.iter().any(|outcome| outcome.title == title),
-            "{title} went in at the first try"
-        );
-    }
+    assert_eq!(
+        report.first_try_failures,
+        [],
+        "every saved answer went in at the first try"
+    );
 
     // The extension can look at the page without the debugger. The form is there and unsent.
     let has = |selector: &str| {
@@ -2520,6 +2557,12 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
+            let failures = report.first_try_failures.iter();
+            line["first_try_failures"] = json!(
+                failures
+                    .map(|failure| json!([failure.title, failure.problem]))
+                    .collect::<Vec<_>>()
+            );
             line["unlisted"] = match resolved.unlisted_questions(&page, &report).await {
                 Ok(names) => json!(names),
                 Err(error) => json!({ "error": error.to_string() }),
@@ -3311,6 +3354,7 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
                 },
             }],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: End::Page,
         };
@@ -3486,6 +3530,7 @@ async fn general_final_action_requires_permission_and_fresh_confirmation() {
             end: End::Review,
             outcomes: vec![],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
         };
         let result = system
@@ -4075,7 +4120,7 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
         <button id=open hidden>Apply Now</button></main>
         <script>
         window.presses = []; window.sent = false;
-        setTimeout(() => { document.getElementById('open').hidden = false; }, 2500);
+        setTimeout(() => { document.getElementById('open').hidden = false; }, 250);
         document.getElementById('open').onclick = () => {
             presses.push('apply');
             main.innerHTML = `<h1>Your details</h1>
@@ -4095,8 +4140,6 @@ async fn a_search_box_beside_a_posting_is_not_the_application() {
     let answers = Answers {
         name: "Ada Example".into(),
         email: "ada@example.com".into(),
-        // The question to the model gives the page time to draw its button.
-        facts: vec!["Willing to relocate.".into()],
         ..Answers::default()
     };
     struct Headings(std::sync::Mutex<Vec<String>>);
@@ -4149,6 +4192,7 @@ async fn a_workday_that_returns_to_its_job_list_is_not_pressed_again_or_called_c
         end: End::Review,
         outcomes: vec![],
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
     };
     let sent = System::Workday

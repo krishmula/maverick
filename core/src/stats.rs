@@ -50,6 +50,18 @@ pub struct QuietSource {
     pub last: Timestamp,
 }
 
+/// A question whose saved answer keeps failing at the first try on one application system.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FailingQuestion {
+    pub title: String,
+    pub system: String,
+    pub forms: u32,
+}
+
+/// On how many forms a first try fails before Maverick says so. One form can be odd by itself.
+const FAILING_FORMS: u32 = 3;
+const FAILING_WINDOW: SignedDuration = SignedDuration::from_hours(7 * 24);
+
 /// How long a source may go without a posting before Maverick says it went quiet. Notify.careers
 /// sends many a day; the SWE List digest comes once a day and skips some.
 fn quiet_after(source: &str) -> SignedDuration {
@@ -106,6 +118,32 @@ impl Store {
             .collect();
         quiet.sort_by_key(|source| source.last);
         Ok(quiet)
+    }
+
+    /// The questions whose saved answer failed at the first try on several forms in the week before
+    /// `now`, most forms first. Only this version of Maverick counts, so a fixed fault goes away.
+    pub fn failing_questions(&self, now: Timestamp) -> Result<Vec<FailingQuestion>, StoreError> {
+        self.db
+            .prepare(
+                "SELECT title, system, COUNT(DISTINCT address) AS forms FROM first_try_failures
+                 WHERE at >= ?1 AND app_version = ?2
+                 GROUP BY title, system HAVING forms >= ?3 ORDER BY forms DESC, title, system",
+            )?
+            .query_map(
+                params![
+                    (now - FAILING_WINDOW).to_string(),
+                    env!("CARGO_PKG_VERSION"),
+                    FAILING_FORMS
+                ],
+                |row| {
+                    Ok(FailingQuestion {
+                        title: row.get(0)?,
+                        system: row.get(1)?,
+                        forms: row.get(2)?,
+                    })
+                },
+            )?
+            .collect()
     }
 
     /// What happened on the Pacific day `day`.
@@ -269,6 +307,46 @@ mod tests {
         // 07:00 UTC on Dec 1 is still Nov 30 in Pacific time. A posting applied to twice counts once.
         assert_eq!(store.applied_by_day(date(2026, 11, 30), 4).unwrap(), [0, 1, 0, 3]);
         assert_eq!(store.applied_by_day(date(2026, 12, 1), 1).unwrap(), [1]);
+    }
+
+    #[test]
+    fn a_question_that_fails_first_on_three_forms_is_named_until_the_version_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let now: Timestamp = "2026-12-28T08:00:00Z".parse().unwrap();
+        let failed = |title: &str| crate::apply::FirstTryFailure {
+            title: title.into(),
+            problem: "no element".into(),
+        };
+        let mut add = |hours: i64, form: &str, system: &str, title: &str| {
+            let at = now - SignedDuration::from_hours(hours);
+            store
+                .record_first_try_failures(at, form, system, &[failed(title)])
+                .unwrap();
+        };
+        add(1, "a", "Greenhouse", "Degree");
+        add(2, "b", "Greenhouse", "Degree");
+        // The same form twice, another system, and a form from before the window.
+        add(3, "b", "Greenhouse", "Degree");
+        add(3, "c", "Lever", "Degree");
+        add(200, "d", "Greenhouse", "Degree");
+        assert_eq!(store.failing_questions(now).unwrap(), []);
+        store
+            .record_first_try_failures(now, "e", "Greenhouse", &[failed("Degree")])
+            .unwrap();
+        assert_eq!(
+            store.failing_questions(now).unwrap(),
+            [FailingQuestion {
+                title: "Degree".into(),
+                system: "Greenhouse".into(),
+                forms: 3
+            }]
+        );
+        store
+            .db
+            .execute("UPDATE first_try_failures SET app_version = '0.0.1'", [])
+            .unwrap();
+        assert_eq!(store.failing_questions(now).unwrap(), []);
     }
 
     #[test]

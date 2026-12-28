@@ -981,6 +981,23 @@ impl Actor {
         }
     }
 
+    /// Keeps what did not go in at the first try, so that Stats can name a question that keeps failing.
+    fn keep_first_try_failures(&self, address: &str, filled: &Filled) {
+        let failures = filled.report.first_try_failures.clone();
+        let Some(database) = self.database.clone().filter(|_| !failures.is_empty()) else {
+            return;
+        };
+        let (address, system) = (address.to_owned(), filled.system.name());
+        self.tasks.spawn_blocking(move || {
+            let kept = Store::open(&database).and_then(|mut store| {
+                store.record_first_try_failures(jiff::Timestamp::now(), &address, system, &failures)
+            });
+            if let Err(error) = kept {
+                eprintln!("maverick: could not keep the first tries that failed: {error}");
+            }
+        });
+    }
+
     fn end_fill(
         &mut self,
         address: String,
@@ -999,6 +1016,7 @@ impl Actor {
         let refill = matches!(ended, Ok(Ok(_)));
         let watch = match ended {
             Ok(Ok(filled)) => {
+                self.keep_first_try_failures(&address, &filled);
                 let (what, detail) = queue::filled(&filled.report);
                 self.log(Activity::now(&address, &title, ActivityKind::Filled, what).with_detail(detail));
                 if let Some(run) = self.queue.get_mut(&address) {
@@ -2496,6 +2514,7 @@ mod tests {
         let filled = Report {
             outcomes: Vec::new(),
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: apply::End::Page,
         };
@@ -2526,6 +2545,7 @@ mod tests {
             let report = Report {
                 outcomes,
                 model_problem,
+                first_try_failures: Vec::new(),
                 note: None,
                 end: apply::End::Page,
             };
@@ -2561,6 +2581,7 @@ mod tests {
             let filled = Report {
                 outcomes: Vec::new(),
                 model_problem: None,
+                first_try_failures: Vec::new(),
                 note: None,
                 end: apply::End::Page,
             };
@@ -2647,6 +2668,7 @@ mod tests {
         let stopped = Report {
             outcomes: Vec::new(),
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: apply::End::Stopped("Workday did not take My Experience.".into()),
         };

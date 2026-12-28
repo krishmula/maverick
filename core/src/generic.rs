@@ -292,6 +292,7 @@ async fn fill_steps(
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Page,
     };
@@ -955,6 +956,7 @@ fn only_beside_a_posting(snapshot: &Snapshot) -> bool {
 
 pub(crate) fn merge_report(whole: &mut Report, step: Report) {
     whole.model_problem = whole.model_problem.take().or(step.model_problem);
+    whole.add_first_try_failures(step.first_try_failures);
     whole.outcomes.extend(step.outcomes);
 }
 
@@ -2933,6 +2935,7 @@ mod tests {
                 },
             }],
             model_problem: None,
+            first_try_failures: Vec::new(),
             note: None,
             end: End::Page,
         };

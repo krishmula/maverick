@@ -1,5 +1,14 @@
 # Maverick
 
+## No regressions
+
+- Fix a bug by first writing a test that fails because of it. CI rejects a bug fix without a test.
+- A test that needs a live site has `live_` in its name. Every other Chrome test runs on each pull request, so it must not need a model, a sign-in or the network.
+- An answer that goes in only on the second try is a failure. Check `Report::first_try_failures`.
+- Copy how a live control behaves into the test page, such as `app/tests/greenhouse_lists.html`.
+- Before a release, run `scripts/compare/compare.py --record` on the commit to be tagged. Never accept a lost answer with `--accept` without the user's word.
+- Release changes to form filling on their own.
+
 ## Glossary
 
 **Mav**:

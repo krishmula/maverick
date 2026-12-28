@@ -8,7 +8,22 @@ permissions:
   contents: read
 
 jobs:
+  allowed:
+    name: Compared with the version before
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that this commit may be released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/may-release.sh "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+
   build:
+    needs: allowed
     name: Build (${{ matrix.target }})
     runs-on: macos-15
     strategy:

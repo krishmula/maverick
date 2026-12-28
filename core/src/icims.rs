@@ -113,6 +113,7 @@ pub(crate) async fn fill_steps(
     let mut whole = Report {
         outcomes: Vec::new(),
         model_problem: None,
+        first_try_failures: Vec::new(),
         note: None,
         end: End::Review,
     };
@@ -230,6 +231,7 @@ pub(crate) async fn fill_steps(
                     }
                     let report = fill_step(page, answers, &job).await?;
                     whole.model_problem = whole.model_problem.or(report.model_problem);
+                    whole.add_first_try_failures(report.first_try_failures);
                     let count =
                         |holds: fn(&Outcome) -> bool| report.outcomes.iter().filter(|outcome| holds(outcome)).count();
                     let failed = count(|outcome| matches!(outcome.result, FieldResult::Failed(_)));
@@ -1298,6 +1300,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
     // Each field a look took, as it was read then, and what happened to it.
     let mut taken: Vec<(Field, Outcome)> = Vec::new();
     let mut model_problem = None;
+    let mut whole = Report::empty();
     let mut order: Vec<String> = Vec::new();
     for _ in 0..MOST_LOOKS {
         let seen = page.evaluate(READ).await.map_err(during("reading the step's fields"))?;
@@ -1363,6 +1366,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
         };
         let report = apply::fill_form(page, answers, form, &Icims).await?;
         model_problem = model_problem.or(report.model_problem);
+        whole.add_first_try_failures(report.first_try_failures);
         taken.extend(read.into_iter().zip(report.outcomes));
         let left = |field: Field, why: Unanswered| {
             let outcome = Outcome {
@@ -1386,6 +1390,7 @@ async fn fill_step(page: &Page, answers: &Answers, job: &Job) -> Result<Report, 
     Ok(Report {
         outcomes: taken.into_iter().map(|(_, outcome)| outcome).collect(),
         model_problem,
+        first_try_failures: whole.first_try_failures,
         note: None,
         end: End::Page,
     })
