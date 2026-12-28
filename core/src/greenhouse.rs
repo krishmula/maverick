@@ -949,9 +949,11 @@ async fn choose_phone_country(page: &Page, path: &str, country: &str) -> Result<
 
 /// Searches a list for `typed` and clicks the option that passes `wanted`.
 async fn pick(page: &Page, path: &str, typed: &str, wanted: &str) -> Result<(), Problem> {
-    page.fill(&input(path), typed).await?;
-    // Typed text does not open the list. A key does.
+    // The list opens before the text goes in. A list that was opened before, to read its options,
+    // does not search for text typed while it is closed. Typed text does not open it. A key does.
+    page.fill(&input(path), "").await?;
     page.press(Key::ArrowDown).await?;
+    page.fill(&input(path), typed).await?;
     let offered = option(format!("the option {typed:?}"), path, wanted);
     page.wait_for(&offered, OPTIONS_WAIT).await?;
     page.click(&offered).await?;

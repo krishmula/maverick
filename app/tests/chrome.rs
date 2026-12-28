@@ -1642,6 +1642,13 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
         "phone": "+1 415 555 0100",
         "resume": resume,
         "location": "Springfield, Illinois",
+        "education": [{
+            "school": "San Jose State University",
+            "degree": "Master of Science",
+            "field": "Computer Science",
+            "from": "2025-08",
+            "to": "2027-05",
+        }],
         "rules": [
             { "any": ["linkedin"], "answer": "https://www.linkedin.com/in/ada-example" },
             { "any": ["start date", "when can you start"], "answer": "2027-01-18" },
@@ -1700,6 +1707,13 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
         filled_by_standard("First Name") && filled_by_standard("Last Name") && filled_by_standard("Email"),
         "the fields every Greenhouse form has were filled"
     );
+    // The model tries a failed entry again, which can hide that the first one never works.
+    for title in ["School", "Degree", "Discipline"] {
+        assert!(
+            filled_by_standard(title) || !outcomes.iter().any(|outcome| outcome.title == title),
+            "{title} went in at the first try"
+        );
+    }
 
     // The extension can look at the page without the debugger. The form is there and unsent.
     let has = |selector: &str| {
@@ -1725,7 +1739,10 @@ async fn a_live_greenhouse_form_is_filled_and_not_submitted() {
                 }
             )
         };
-        outcomes.iter().filter(by_standard).cloned().collect()
+        let mut standard: Vec<Outcome> = outcomes.iter().filter(by_standard).cloned().collect();
+        // The page takes the file input away once it holds the resume, so a second run lists it last.
+        standard.sort_by(|one, other| one.path.cmp(&other.path));
+        standard
     };
     // A question the page added is not asked again once it holds an answer.
     let mut before = standard(&outcomes);
