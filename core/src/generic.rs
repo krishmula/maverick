@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::answers::own_words;
 use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
 use crate::apply::{
     self, End, Enter, Field, FieldResult, FillError, Form, Problem, Report, System, during, expect_value, quoted,
@@ -748,21 +749,21 @@ fn followups(snapshot: &Snapshot, whole: &Report) -> Option<(String, Form)> {
         .zip(&snapshot.fields)
         .filter(|(_, field)| {
             &field.form_id == form_id
-                && field.required
                 && !field.held
                 && !field.label.is_empty()
                 && field.widget != "file"
-                && !whole
-                    .outcomes
-                    .iter()
-                    .any(|outcome| same_question(&field.label, &outcome.title))
+                && !whole.outcomes.iter().any(|outcome| {
+                    same_question(&field.label, &outcome.title)
+                        || !outcome.path.is_empty() && [&field.name, &field.html_id].contains(&&outcome.path)
+                })
         })
         .map(|(target, _)| target)
         .collect();
     Some((form_id.clone(), form))
 }
 
-/// A configured form's API can omit questions revealed by an earlier answer.
+/// A configured form's API can omit questions: those an earlier answer brings up, and whole
+/// optional sections. An optional one counts too, so that it is answered or at least reported.
 pub(crate) async fn fill_followups(page: &Page, answers: &Answers, whole: &mut Report) -> Result<(), FillError> {
     let mut origin = None;
     for pass in 0..=MAX_PASSES_PER_SCREEN {
@@ -951,7 +952,7 @@ fn only_beside_a_posting(snapshot: &Snapshot) -> bool {
             .any(|button| is_final_submit(&button.text, false))
 }
 
-fn merge_report(whole: &mut Report, step: Report) {
+pub(crate) fn merge_report(whole: &mut Report, step: Report) {
     whole.model_problem = whole.model_problem.take().or(step.model_problem);
     whole.outcomes.extend(step.outcomes);
 }
@@ -1073,7 +1074,10 @@ async fn wait_for_change(page: &Page, before: &str) -> Result<Snapshot, FillErro
 
 /// For unloaded custom comboboxes (such as React Select or MUI Select that mount options only when
 /// opened), clicks each one briefly to read its options before `apply::fill_form` runs.
-async fn probe_comboboxes(page: &Page, fields: impl IntoIterator<Item = &mut ScannedField>) -> Result<(), FillError> {
+pub(crate) async fn probe_comboboxes(
+    page: &Page,
+    fields: impl IntoIterator<Item = &mut ScannedField>,
+) -> Result<(), FillError> {
     for field in fields {
         if field.widget != "combobox" || field.held || !field.options.is_empty() {
             continue;
@@ -1422,9 +1426,21 @@ pub struct Snapshot {
     pub buttons: Vec<ScannedButton>,
     #[serde(default)]
     pub fields: Vec<ScannedField>,
+    /// What the application asks through controls the scan does not know.
+    #[serde(default)]
+    pub unfamiliar: Vec<Unfamiliar>,
     /// Each list of steps the page shows with exactly one step marked as the current one.
     #[serde(default)]
     pub step_lists: Vec<StepList>,
+}
+
+/// A question whose control the scan does not know, such as a drawn rating.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Unfamiliar {
+    pub id: String,
+    pub label: String,
+    /// What the page calls the control.
+    pub control: String,
 }
 
 /// A page's own list of its steps, in order.
@@ -1478,6 +1494,9 @@ pub struct ScannedField {
     pub widget: String,
     #[serde(default)]
     pub html_id: String,
+    /// Every name the page has for this control: its ids and names, and its row's name.
+    #[serde(default)]
+    pub keys: Vec<String>,
     #[serde(default)]
     pub form_id: String,
     #[serde(default)]
@@ -1528,7 +1547,7 @@ pub(crate) async fn scan_page(page: &Page) -> Result<Snapshot, FillError> {
 /// let the model choose a selector, or fall back to the position of a field on the page.
 impl Snapshot {
     pub(crate) fn control(&self, field: &Field) -> Option<&ScannedField> {
-        let title = normalize(field.question.title.trim_end_matches(['*', ' ', ':']));
+        let title = normalize(own_words(&field.question.title).trim_end_matches(['*', ' ', ':']));
         let same_label =
             |item: &ScannedField| !title.is_empty() && normalize(item.label.trim_end_matches(['*', ' ', ':'])) == title;
         let mut exact = self.fields.iter().filter(|item| {
@@ -1539,6 +1558,16 @@ impl Snapshot {
         });
         if let Some(item) = exact.next() {
             return exact.next().is_none().then_some(item);
+        }
+        let plain = |name: &str| name.trim_end_matches("[]").replace('_', "-");
+        let path = plain(&field.path);
+        let keyed: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|item| !path.is_empty() && item.keys.iter().any(|key| plain(key) == path))
+            .collect();
+        if let [item] = keyed[..] {
+            return Some(item);
         }
         let mut labeled = self.fields.iter().filter(|item| same_label(item));
         let item = labeled.next()?;
@@ -1696,8 +1725,12 @@ fn infer_work_part(field: &ScannedField) -> Option<WorkPart> {
         "title" | "role" | "position" if in_section => Some(WorkPart::Title),
         "company" | "organization" if in_section => Some(WorkPart::Company),
         "location" | "city" if in_section => Some(WorkPart::Location),
-        "from" | "start date" | "start month" | "start year" if in_section => Some(WorkPart::From),
-        "to" | "end date" | "end month" | "end year" if in_section => Some(WorkPart::To),
+        "from" | "start date" | "start month" | "start year" | "start date month" | "start date year" if in_section => {
+            Some(WorkPart::From)
+        }
+        "to" | "end date" | "end month" | "end year" | "end date month" | "end date year" if in_section => {
+            Some(WorkPart::To)
+        }
         "description" | "role description" | "responsibilities" | "summary" if in_section => {
             Some(WorkPart::Description)
         }
@@ -1855,14 +1888,14 @@ fn looks_like_location(label: &str) -> bool {
         || lower.contains("where are you located")
 }
 
-fn humanize_name(name: &str) -> String {
+pub(crate) fn humanize_name(name: &str) -> String {
     name.replace(['_', '-', '.'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -1900,7 +1933,7 @@ impl Enter for GenericEnter {
                 let wanted = if *yes { "Yes" } else { "No" };
                 enter_select(page, &locator, wanted).await
             }
-            ("select", Answer::Choice(choice)) => enter_select(page, &locator, choice).await,
+            ("select", Answer::Choice(choice) | Answer::Text(choice)) => enter_select(page, &locator, choice).await,
             ("radio", Answer::YesNo(yes)) => {
                 let wanted = if *yes { "Yes" } else { "No" };
                 enter_radio(page, meta, wanted).await
@@ -2189,15 +2222,19 @@ async fn enter_radio(page: &Page, meta: &ScannedField, wanted: &str) -> Result<S
         return Err(Problem::Shows("option element missing".into()));
     };
     let locator = element_locator(&option.label, option_id);
-    click_or_label(page, &locator).await?;
     let checked_expr = format!(
         r#"(() => {{
             const el = {el};
             if (!el) return false;
-            return el.checked === true || el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true";
+            return el.checked === true || el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-selected") === "true"
+                || el.getAttribute("aria-pressed") === "true";
         }})()"#,
         el = locator.as_script(),
     );
+    // A second click takes the answer of a pressed button back.
+    if page.evaluate(&checked_expr).await? != true {
+        click_or_label(page, &locator).await?;
+    }
     if settles(page, &checked_expr).await? {
         Ok(option.label.clone())
     } else {
@@ -2866,652 +2903,7 @@ const QUERY_DEEP_JS: &str = r#"
 
 /// Scans the current document, open shadow roots, and same-origin iframes into a `Snapshot`,
 /// tagging discovered elements in `window.__maverickElements` for reliable interaction.
-const SCAN_PAGE_SCRIPT: &str = r##"(() => {
-    const registry = Object.create(null);
-    window.__maverickElements = registry;
-    // Never reuse an earlier field's locator for a different element after a redraw.
-    const ids = window.__maverickIds ??= { nodes: new WeakMap(), seq: 0 };
-    const register = (prefix, el) => {
-        if (!ids.nodes.has(el)) ids.nodes.set(el, ++ids.seq);
-        const id = prefix + ids.nodes.get(el);
-        registry[id] = el;
-        return id;
-    };
-    const regField = (el) => register("f", el);
-    let buttonSeq = 0;
-    const regButton = (el) => { const id = `b${++buttonSeq}`; registry[id] = el; return id; };
-    const regOpt = (el) => register("o", el);
-
-    const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
-    const isPlaceholderOption = (text, value) => {
-        const shown = clean(text).toLowerCase();
-        if (!shown) return true;
-        // "-- No answer --" and "–Select–" are placeholders whatever value the option carries.
-        const t = shown.replace(/^[\s\-\u2013\u2014.([]+|[\s\-\u2013\u2014.)\]]+$/g, "");
-        if (!t) return true;
-        if (t !== shown && /^(select|choose|please (select|choose)|pick|no (answer|selection)|none)\b/.test(t)) return true;
-        const noValue = !value || /^no[_ -]?(selection|answer)$|no_selection/i.test(value);
-        return noValue && /^(select|choose|please (select|choose)|no (answer|selection)|none)\b/.test(t);
-    };
-    const GENERIC_FILE = /^(file[-_ ]?(input|upload)?|upload( (a )?file)?|choose( a)? file|browse|attach(ment)?s?|no file (selected|chosen)|or)$/i;
-    const isGenericFileText = (text) => GENERIC_FILE.test(clean(text).replace(/\*+$/, "").trim());
-    const isVisible = (el) => {
-        if (!el || el.nodeType !== 1) return false;
-        if (el.closest?.('[hidden], [aria-hidden="true"]')) return false;
-        const win = el.ownerDocument?.defaultView ?? window;
-        const style = win.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-    };
-    const isFileUsable = (el) => {
-        if (el.disabled) return false;
-        if (isVisible(el)) return true;
-        const root = el.getRootNode();
-        if (el.id) {
-            const lbl = root.querySelector?.(`label[for="${CSS.escape(el.id)}"]`);
-            if (lbl && isVisible(lbl)) return true;
-        }
-        const wrap = el.closest?.("label") ?? el.parentElement;
-        return !!wrap && isVisible(wrap);
-    };
-    const textWithoutControls = (root) => {
-        const clone = root.cloneNode(true);
-        clone.querySelectorAll?.("input, select, textarea, button, script, style").forEach((n) => n.remove());
-        return clean(clone.textContent);
-    };
-    const labelOf = (el) => {
-        const root = el.getRootNode();
-        const doc = el.ownerDocument ?? document;
-        const byIds = el.getAttribute?.("aria-labelledby");
-        if (byIds) {
-            const parts = byIds.split(/\s+/).map((id) => {
-                const node = root.getElementById?.(id) ?? doc.getElementById?.(id);
-                return node ? textWithoutControls(node) : "";
-            }).filter(Boolean);
-            if (parts.length) return parts.join(" ");
-        }
-        const aria = clean(el.getAttribute?.("aria-label"));
-        if (aria) return aria;
-        if (el.id) {
-            const lbl = root.querySelector?.(`label[for="${CSS.escape(el.id)}"]`)
-                ?? doc.querySelector?.(`label[for="${CSS.escape(el.id)}"]`);
-            if (lbl) {
-                const text = textWithoutControls(lbl);
-                if (text) return text;
-            }
-        }
-        const wrapping = el.closest?.("label");
-        if (wrapping) {
-            const text = textWithoutControls(wrapping);
-            if (text) return text;
-        }
-        let parent = el.parentElement;
-        for (let depth = 0; depth < 3 && parent; depth += 1, parent = parent.parentElement) {
-            const candidate = parent.querySelector?.("label, legend, [class*='label']");
-            if (candidate && !candidate.contains(el)) {
-                const text = textWithoutControls(candidate);
-                if (text && text.length < 180) return text;
-            }
-        }
-        return clean(el.getAttribute?.("placeholder") || el.getAttribute?.("title") || el.name || el.id || "");
-    };
-    // A file input often names itself "file-input" while the question sits in plain text above it.
-    const fileLabelOf = (el) => {
-        const direct = labelOf(el);
-        if (direct && !isGenericFileText(direct)) return direct;
-        let parent = el.parentElement;
-        for (let depth = 0; depth < 6 && parent; depth += 1, parent = parent.parentElement) {
-            if (parent.querySelectorAll('input[type="file"]').length > 1) break;
-            const line = (parent.innerText ?? "").split("\n").map(clean)
-                .find((text) => text && text.length < 80 && !isGenericFileText(text));
-            if (line) return line;
-        }
-        return direct;
-    };
-    const stripRequiredMark = (label) => {
-        const hasStar = /\*\s*$/.test(label) || /\(required\)\s*$/i.test(label);
-        const text = label.replace(/(\*|\(required\))\s*$/i, "").trim();
-        return { text, hasStar };
-    };
-    const sectionOf = (el) => {
-        const fieldset = el.closest?.("fieldset");
-        const legend = fieldset?.querySelector?.(":scope > legend");
-        if (legend) {
-            const text = clean(legend.textContent);
-            if (text) return text;
-        }
-        let node = el.closest?.("section, fieldset, form, div") ?? el.parentElement;
-        for (let depth = 0; depth < 5 && node; depth += 1, node = node.parentElement) {
-            const heading = node.querySelector?.(":scope > h1, :scope > h2, :scope > h3, :scope > h4");
-            if (heading && !heading.contains(el)) {
-                const text = clean(heading.textContent);
-                if (text && text.length < 100) return text;
-            }
-        }
-        return "";
-    };
-
-    const allElements = [];
-    const iframeUrls = [];
-    const formIframes = [];
-    // Browser extensions draw beside the page's body, and Oracle's assistant beside the form.
-    const beside = [...document.documentElement.children].filter((el) => !["HEAD", "BODY"].includes(el.tagName))
-        .concat([...document.querySelectorAll("ai-assistant-container")]);
-    const walk = (root) => {
-        if (!root) return;
-        const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
-        for (const el of nodes) {
-            if (beside.some((other) => other.contains(el))) continue;
-            allElements.push(el);
-            if (el.tagName === "IFRAME") {
-                const src = el.getAttribute("src");
-                let resolved = null;
-                if (src) {
-                    try { resolved = new URL(src, el.ownerDocument.baseURI).href; } catch {}
-                    if (resolved) iframeUrls.push(resolved);
-                }
-                let accessible = false;
-                try {
-                    if (el.contentDocument) {
-                        accessible = true;
-                        walk(el.contentDocument);
-                    }
-                } catch {}
-                if (!accessible && resolved && /^https?:\/\//i.test(resolved) && isVisible(el)) {
-                    const rect = el.getBoundingClientRect();
-                    if (rect.width >= 300 && rect.height >= 200) formIframes.push(resolved);
-                }
-            }
-            if (el.shadowRoot) walk(el.shadowRoot);
-        }
-    };
-    walk(document);
-
-    const fields = [];
-    const seenRadioKeys = new Set();
-    const seenCheckboxGroups = new Set();
-    const radioGroups = new Map();
-    const handledNodes = new Set();
-
-    // First pass: collect native radio buttons by name/root so they stay in DOM order.
-    for (const el of allElements) {
-        if (el.tagName === "INPUT" && el.type === "radio" && !el.disabled) {
-            if (!isVisible(el) && !el.closest("label")) continue;
-            const key = el.name ? `${el.name}` : `unnamed:${fields.length}`;
-            if (!radioGroups.has(key)) radioGroups.set(key, []);
-            radioGroups.get(key).push(el);
-        }
-    }
-
-    // A choice drawn as a button says its name inside, and a label near it belongs to the question.
-    const choiceOf = (el) => {
-        const named = el.tagName === "INPUT" || el.getAttribute("aria-label") || el.getAttribute("aria-labelledby");
-        return named ? labelOf(el) : clean(el.textContent) || labelOf(el);
-    };
-    const pushRadioGroup = (groupEl, radios) => {
-        const legend = groupEl?.querySelector?.(":scope > legend");
-        const rawLabel = clean(
-            groupEl?.getAttribute?.("aria-label")
-            || (legend ? textWithoutControls(legend) : "")
-            || labelOf(groupEl ?? radios[0])
-        );
-        const { text: label, hasStar } = stripRequiredMark(rawLabel);
-        const options = radios.map((r) => ({
-            label: stripRequiredMark(choiceOf(r)).text || clean(r.value),
-            value: r.value ?? "",
-            id: regOpt(r),
-        }));
-        const checked = radios.find((r) => r.checked || r.getAttribute("aria-checked") === "true");
-        const required = hasStar || radios.some((r) => r.required || r.getAttribute("aria-required") === "true");
-        fields.push({
-            id: regField(groupEl ?? radios[0]),
-            widget: "radio",
-            label,
-            section: sectionOf(groupEl ?? radios[0]),
-            required,
-            held: !!checked,
-            value: checked ? (choiceOf(checked) || checked.value || "") : "",
-            autocomplete: "",
-            name: radios[0].name ?? "",
-            options,
-        });
-        radios.forEach((r) => handledNodes.add(r));
-    };
-
-    for (const el of allElements) {
-        if (handledNodes.has(el)) continue;
-        const tag = el.tagName;
-        const role = (el.getAttribute?.("role") ?? "").toLowerCase();
-
-        // ARIA radio group
-        if (role === "radiogroup" && isVisible(el)) {
-            const radios = [...el.querySelectorAll('[role="radio"], input[type="radio"]')].filter((r) => !r.disabled);
-            if (radios.length > 0) {
-                pushRadioGroup(el, radios);
-                continue;
-            }
-        }
-
-        // Native radio group (emitted at the first radio's position)
-        if (tag === "INPUT" && el.type === "radio" && !el.disabled && el.name) {
-            if (seenRadioKeys.has(el.name)) continue;
-            seenRadioKeys.add(el.name);
-            const radios = radioGroups.get(el.name) ?? [];
-            if (radios.length > 0) {
-                const container = el.closest("fieldset, [role='radiogroup']");
-                pushRadioGroup(container, radios);
-            }
-            continue;
-        }
-
-        // Oracle draws a question that takes several answers as a list of toggles.
-        if (tag === "UL" && el.classList.contains("cx-select-pills-container") && isVisible(el)) {
-            const toggles = [...el.querySelectorAll("button:not([role=radio])")];
-            if (toggles.length) {
-                const { text: label, hasStar } = stripRequiredMark(labelOf(el));
-                const pressed = toggles.filter((toggle) => toggle.getAttribute("aria-pressed") === "true");
-                const words = (toggle) => clean(toggle.textContent);
-                fields.push({
-                    id: regField(el),
-                    widget: "checkbox_group",
-                    label,
-                    section: sectionOf(el),
-                    required: hasStar,
-                    held: pressed.length > 0,
-                    value: pressed.map(words).join(", "),
-                    autocomplete: "",
-                    name: "",
-                    options: toggles.map((toggle) => ({ label: words(toggle), value: words(toggle), id: regOpt(toggle) })),
-                });
-                toggles.forEach((toggle) => handledNodes.add(toggle));
-                continue;
-            }
-        }
-
-        // Native checkbox groups inside a labeled fieldset or [role=group] with 2+ checkboxes
-        if ((tag === "FIELDSET" || role === "group") && isVisible(el) && !seenCheckboxGroups.has(el)) {
-            const boxes = [...el.querySelectorAll('input[type="checkbox"]')].filter((b) => !b.disabled && (isVisible(b) || b.closest("label")));
-            const hasOtherInputs = el.querySelector('input:not([type="checkbox"]):not([type="hidden"]), select, textarea');
-            const legend = el.querySelector(":scope > legend");
-            const groupLabel = clean(el.getAttribute("aria-label") || (legend ? textWithoutControls(legend) : ""));
-            if (boxes.length >= 2 && !hasOtherInputs && groupLabel) {
-                seenCheckboxGroups.add(el);
-                const { text: label, hasStar } = stripRequiredMark(groupLabel);
-                const options = boxes.map((b) => ({
-                    label: stripRequiredMark(labelOf(b)).text || clean(b.value),
-                    value: b.value ?? "",
-                    id: regOpt(b),
-                }));
-                const checked = boxes.filter((b) => b.checked);
-                fields.push({
-                    id: regField(el),
-                    widget: "checkbox_group",
-                    label,
-                    section: sectionOf(el),
-                    required: hasStar || el.getAttribute("aria-required") === "true",
-                    held: checked.length > 0,
-                    value: checked.map((b) => labelOf(b)).join(", "),
-                    autocomplete: "",
-                    name: "",
-                    options,
-                });
-                boxes.forEach((b) => handledNodes.add(b));
-                continue;
-            }
-        }
-
-        // File inputs (may be visually hidden behind a dropzone)
-        if (tag === "INPUT" && el.type === "file") {
-            // Oracle's import replaces what the form already holds. The resume has a box of its own.
-            if (!isFileUsable(el) || el.closest('[class*="apply-flow-profile-import"]')) continue;
-            const { text: label, hasStar } = stripRequiredMark(fileLabelOf(el) || "Resume");
-            fields.push({
-                id: regField(el),
-                widget: "file",
-                label,
-                section: sectionOf(el),
-                required: el.required || el.getAttribute("aria-required") === "true" || hasStar,
-                held: (el.files?.length ?? 0) > 0,
-                value: el.files?.[0]?.name ?? "",
-                autocomplete: "",
-                name: el.name || el.id || "",
-                options: [],
-            });
-            continue;
-        }
-
-        // Native inputs, textareas, selects
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-            if (el.disabled || el.readOnly) continue;
-            const type = tag === "INPUT" ? (el.type || "text").toLowerCase() : tag.toLowerCase();
-            if (["hidden", "submit", "button", "reset", "image", "password", "radio", "file"].includes(type)) continue;
-            if (!isVisible(el) && !(type === "checkbox" && el.closest("label"))) continue;
-            const { text: label, hasStar } = stripRequiredMark(labelOf(el));
-            const required = el.required || el.getAttribute("aria-required") === "true" || hasStar;
-            if (tag === "SELECT") {
-                const opts = [...el.options]
-                    .filter((o) => !o.disabled && !isPlaceholderOption(o.textContent, o.value))
-                    .map((o) => ({ label: clean(o.textContent), value: o.value, id: null }));
-                const sel = el.options[el.selectedIndex];
-                const held = !!sel && !isPlaceholderOption(sel.textContent, sel.value);
-                fields.push({
-                    id: regField(el),
-                    widget: "select",
-                    label,
-                    section: sectionOf(el),
-                    required,
-                    held,
-                    value: held ? clean(sel.textContent) : "",
-                    autocomplete: el.getAttribute("autocomplete") ?? "",
-                    name: el.name || el.id || "",
-                    options: opts,
-                });
-                continue;
-            }
-            if (type === "checkbox") {
-                fields.push({
-                    id: regField(el),
-                    widget: "checkbox",
-                    label,
-                    section: sectionOf(el),
-                    required,
-                    held: el.checked,
-                    value: el.checked ? "Yes" : "",
-                    autocomplete: "",
-                    name: el.name || el.id || "",
-                    options: [],
-                });
-                continue;
-            }
-            const isCombo = role === "combobox" || el.getAttribute("aria-haspopup") === "listbox" || !!el.getAttribute("list");
-            const widget = isCombo ? "combobox" : (["email", "tel", "number", "url", "date", "month", "textarea"].includes(type) ? type : "text");
-            let options = [];
-            if (el.list) {
-                options = [...el.list.options].map((o) => ({ label: clean(o.value || o.textContent), value: o.value, id: null })).filter((o) => o.label);
-            }
-            const val = clean(el.value);
-            fields.push({
-                id: regField(el),
-                widget,
-                label,
-                section: sectionOf(el),
-                required,
-                held: val.length > 0,
-                value: val,
-                autocomplete: el.getAttribute("autocomplete") ?? "",
-                name: el.name || el.id || "",
-                options,
-            });
-            continue;
-        }
-
-        // Custom ARIA combobox / non-ARIA dropdown trigger / checkbox / contenteditable
-        if (!isVisible(el)) continue;
-        const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
-        const hasExpanded = el.hasAttribute?.("aria-expanded");
-        const looksLikeCustomSelect =
-            role === "combobox"
-            || (tag === "BUTTON" && el.getAttribute("aria-haspopup") === "listbox")
-            || ((tag === "BUTTON" || (tag === "DIV" && el.tabIndex >= 0))
-                && (hasExpanded || cls.includes("select") || cls.includes("dropdown"))
-                && !el.closest("header, nav, footer")
-                && (el.getAttribute("aria-haspopup") === "menu"
-                    || el.hasAttribute?.("aria-controls")
-                    || isPlaceholderOption(el.textContent, "")));
-        if (looksLikeCustomSelect) {
-            if (el.querySelector("input, select")) continue;
-            // A date picker's button opens a dialog, and a clear button empties a list: neither is a question.
-            if (["dialog", "grid"].includes(el.getAttribute("aria-haspopup"))) continue;
-            const shown = clean(el.textContent);
-            let named = labelOf(el);
-            if (/^(clear|remove|reset|open the drop-?down list)\b/i.test(named)) continue;
-            // Some lists put the question and the value shown into one name, such as "State –Select–".
-            if (shown && named.length > shown.length && named.endsWith(shown)) {
-                named = clean(named.slice(0, named.length - shown.length));
-            }
-            const { text: label, hasStar } = stripRequiredMark(named);
-            if (!label) continue;
-            const held = shown.length > 0 && !isPlaceholderOption(shown, "") && shown.toLowerCase() !== label.toLowerCase();
-            let options = [];
-            const listId = el.getAttribute("aria-controls") || el.getAttribute("aria-owns");
-            if (listId) {
-                const list = el.getRootNode().getElementById?.(listId) ?? document.getElementById(listId);
-                if (list) {
-                    options = [...list.querySelectorAll('[role="option"], li')]
-                        .map((o) => ({ label: clean(o.textContent), value: clean(o.textContent), id: null }))
-                        .filter((o) => o.label);
-                }
-            }
-            fields.push({
-                id: regField(el),
-                widget: "combobox",
-                label,
-                section: sectionOf(el),
-                required: el.getAttribute("aria-required") === "true" || hasStar,
-                held,
-                value: held ? shown : "",
-                autocomplete: "",
-                name: el.id || "",
-                options,
-            });
-            handledNodes.add(el);
-            continue;
-        }
-        if (role === "checkbox") {
-            const { text: label, hasStar } = stripRequiredMark(labelOf(el));
-            const checked = el.getAttribute("aria-checked") === "true";
-            fields.push({
-                id: regField(el),
-                widget: "checkbox",
-                label,
-                section: sectionOf(el),
-                required: el.getAttribute("aria-required") === "true" || hasStar,
-                held: checked,
-                value: checked ? "Yes" : "",
-                autocomplete: "",
-                name: el.id || "",
-                options: [],
-            });
-            continue;
-        }
-        if (el.isContentEditable && !el.parentElement?.isContentEditable) {
-            const { text: label, hasStar } = stripRequiredMark(labelOf(el));
-            const val = clean(el.textContent);
-            fields.push({
-                id: regField(el),
-                widget: "contenteditable",
-                label,
-                section: sectionOf(el),
-                required: el.getAttribute("aria-required") === "true" || hasStar,
-                held: val.length > 0,
-                value: val,
-                autocomplete: "",
-                name: el.id || "",
-                options: [],
-            });
-        }
-    }
-
-    // Collect clickable action buttons and Apply/Next links.
-    const buttons = [];
-    const seenBtnText = new Set();
-    const ACTION_LINK = /\b(apply|next|continue|save|submit|add|upload|autofill|start|proceed|review)\b/i;
-    for (const el of allElements) {
-        if (handledNodes.has(el) || !isVisible(el)) continue;
-        const tag = el.tagName;
-        const role = (el.getAttribute?.("role") ?? "").toLowerCase();
-        const isBtn = tag === "BUTTON"
-            || (tag === "INPUT" && ["submit", "button"].includes((el.type || "").toLowerCase()))
-            || role === "button";
-        const isActionLink = tag === "A" && el.getAttribute("href");
-        if (!isBtn && !isActionLink) continue;
-        if (el.getAttribute("aria-haspopup") === "listbox") continue;
-        const text = clean(el.value || el.textContent || el.getAttribute("aria-label"));
-        if (!text || text.length > 80) continue;
-        // Oracle's history forms are optional, and the resume already tells what they ask.
-        if (/^add\b/i.test(text) && el.closest(".apply-flow-block")) continue;
-        if (isActionLink && !ACTION_LINK.test(text)) continue;
-        // Some forms keep the buttons that move between their steps in the page's footer.
-        // A whole form inside the footer is the site's own, such as a newsletter's.
-        const edge = el.closest("header, nav, footer");
-        const moves = isBtn && !(edge && el.form && edge.contains(el.form))
-            && /^(next|continue|save (and|&) (next|continue)|review|submit)\b/i.test(text);
-        if (edge && !moves && !/\bapply\b/i.test(text)) continue;
-        const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
-        const dedupe = `${text.toLowerCase()}|${disabled}`;
-        if (seenBtnText.has(dedupe)) continue;
-        seenBtnText.add(dedupe);
-        let href = null;
-        if (tag === "A") {
-            const rawHref = el.getAttribute("href");
-            if (rawHref && !rawHref.startsWith("#") && !rawHref.toLowerCase().startsWith("javascript:")) {
-                try {
-                    const resolved = new URL(rawHref, el.ownerDocument.baseURI).href;
-                    if (/^https?:\/\//i.test(resolved)) href = resolved;
-                } catch {}
-            }
-        }
-        const opensNewTab = tag === "A" && (el.getAttribute("target") || "").toLowerCase() === "_blank";
-        buttons.push({ id: regButton(el), text, disabled, href, opensNewTab });
-    }
-
-    // Lists of steps with exactly one step marked as the current one. Only a mark the site sets
-    // for the purpose counts: aria-current, a selected tab, or an active item in a list named for steps.
-    const stepLists = [];
-    const stepParents = new Set();
-    const STEP_NAMED = /step|wizard|progress|breadcrumb/i;
-    const ACTIVE = /(^|[\s_-])(active|current|selected)([\s_-]|$)/i;
-    const namedForSteps = (el) => {
-        for (let at = el, depth = 0; at && depth < 3; at = at.parentElement, depth++) {
-            const cls = typeof at.className === "string" ? at.className : "";
-            if (STEP_NAMED.test(`${cls} ${at.id ?? ""} ${at.getAttribute?.("aria-label") ?? ""}`)) return true;
-        }
-        return false;
-    };
-    const isCurrentStep = (el) => {
-        if (el.getAttribute("aria-current") === "step") return true;
-        if (el.getAttribute("role") === "tab") {
-            return el.getAttribute("aria-selected") === "true" && !!el.closest('[role="tablist"]');
-        }
-        const cls = typeof el.className === "string" ? el.className : "";
-        return el.tagName === "LI" && ACTIVE.test(cls) && !!el.parentElement && namedForSteps(el.parentElement);
-    };
-    for (const marked of allElements) {
-        if (!marked.getAttribute || !isVisible(marked) || !isCurrentStep(marked)) continue;
-        let item = marked.closest('li, [role="tab"], [role="listitem"]') ?? marked;
-        while (item.parentElement && item.parentElement.children.length < 2) item = item.parentElement;
-        const parent = item.parentElement;
-        if (!parent || stepParents.has(parent)) continue;
-        stepParents.add(parent);
-        const items = [...parent.children].filter((child) =>
-            child.tagName === item.tagName && isVisible(child) && clean(child.textContent));
-        const current = items.filter((child) =>
-            isCurrentStep(child) || [...child.querySelectorAll("*")].some((inner) => isCurrentStep(inner)));
-        if (items.length < 2 || items.length > 12 || current.length !== 1) continue;
-        stepLists.push({
-            labels: items.map((child) => clean(child.textContent).slice(0, 80)),
-            current: items.indexOf(current[0]),
-        });
-    }
-
-    // Only field-local diagnostics go to the answer model. Do not include raw HTML or
-    // unrelated values, hidden inputs, credentials or page scripts.
-    for (const field of fields) {
-        const el = registry[field.id];
-        field.htmlId = el.id || "";
-        // Oracle marks a required question on its label alone, and signs with a plain name field.
-        if (el.closest(".input-row")?.querySelector(".input-row__label--required")) field.required = true;
-        if (/^please provide a response$/i.test(field.label)) {
-            const above = (el.closest(".apply-flow-block")?.innerText ?? "").split(/please provide a response/i)[0];
-            field.label = clean(above).slice(0, 600) || field.label;
-        }
-        if (el.closest(".apply-flow-esign")) {
-            field.oracleSignature = /^full name\W*$/i.test(field.label)
-                && location.pathname.includes("/hcmUI/CandidateExperience/");
-            field.label = "Electronic signature: " + field.label;
-        }
-        field.formId = el.form ? register("form", el.form) : "";
-        field.constraints = ["placeholder", "pattern", "min", "max", "maxlength", "step"]
-            .filter(key => el.hasAttribute(key))
-            .map(key => key + "=" + clean(el.getAttribute(key)).slice(0, 100)).join(", ");
-        const invalid = el.getAttribute("aria-invalid") === "true";
-        const ref = invalid && (el.getAttribute("aria-errormessage") || el.getAttribute("aria-describedby"));
-        const message = ref && ref.split(/\s+/).map(id => el.getRootNode().getElementById?.(id))
-            .filter(isVisible).map(node => clean(node.textContent)).join(" ");
-        const root = el.getRootNode();
-        const linked = el.id && ["_error", "-error", "_err"].map(suffix => root.getElementById?.(el.id + suffix))
-            .find(node => node && isVisible(node) && clean(node.textContent));
-        const group = el.closest('.form-group, .iCIMS_FieldRow, [data-automation-id^="formField-"]');
-        const local = group && group.querySelectorAll("input:not([type=hidden]),textarea,select").length === 1
-            && [...group.querySelectorAll('.invalid-feedback,.iCIMS_ErrorMessage,[role=alert],.error-message,[data-automation-id="inputAlert"]')].find(isVisible);
-        field.validation = (message || clean((linked || local)?.textContent) || el.validationMessage || (invalid ? "The site marked this field invalid" : "")).slice(0, 240);
-    }
-
-    // Visible errors
-    const errors = [];
-    const seenErrors = new Set();
-    for (const el of allElements) {
-        if (!isVisible(el)) continue;
-        const role = (el.getAttribute?.("role") ?? "").toLowerCase();
-        const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
-        if (role === "alert" || cls.includes("error-message") || cls.includes("field-error") || cls.includes("invalid-feedback")) {
-            const text = clean(el.textContent);
-            // Oracle reads the bare name of a message out when its text is missing.
-            if (/^apply-flow\./.test(text)) continue;
-            if (text && text.length < 240 && !seenErrors.has(text)) {
-                seenErrors.add(text);
-                errors.push(text);
-            }
-        }
-    }
-
-    // Sites keep dialogs such as an idle warning in the page while they are hidden, headings included.
-    const shownHeading = clean([...document.querySelectorAll("h1, h2")].find(isVisible)?.textContent);
-
-    // Detection flags
-    const bodyText = (document.body?.innerText ?? "").slice(0, 12000);
-    const hasPassword = allElements.some((el) => el.tagName === "INPUT" && el.type === "password" && isVisible(el));
-    const signInHeading = fields.length <= 2 && /\b(sign in|log in|login|create an account|enter verification code)\b/i.test(
-        shownHeading
-    );
-    // Some applications ask for a new password beside the resume. A sign-in page takes no resume.
-    const signIn = (hasPassword && !fields.some((field) => field.widget === "file")) || signInHeading;
-    const closed = fields.length === 0 && /\b(job (is )?(no longer|closed|filled|expired)|position has been filled|no longer accepting applications|posting (is )?(closed|expired|unavailable)|this job has expired)\b/i.test(bodyText);
-    const solvedCaptcha = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
-        .some((el) => (el.value ?? "").trim().length > 0);
-    const challenges = 'iframe[src*="/recaptcha/"][src*="bframe"], iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]';
-    const captcha = !solvedCaptcha && [...document.querySelectorAll(challenges)].some((frame) => {
-        const src = frame.getAttribute("src") ?? "";
-        // An invisible hCaptcha keeps that word when it opens a puzzle for the user, in a frame of its own.
-        const puzzle = src.includes("frame=challenge");
-        if ((src.includes("size=invisible") && !puzzle) || frame.closest(".grecaptcha-badge")) return false;
-        const box = frame.getBoundingClientRect();
-        if (puzzle && (box.right <= 0 || box.bottom <= 0)) return false;
-        return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
-    });
-
-    const heading = shownHeading.slice(0, 160);
-    const main = document.querySelector("main, [role='main'], article") ?? document.body;
-    const description = (main?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
-
-    return {
-        documentId: String(performance.timeOrigin),
-        url: location.href,
-        title: document.title.replace(/^[\u2800-\u28ff] /, "").trim(),
-        heading,
-        description,
-        iframeUrls,
-        formIframes,
-        closed,
-        captcha,
-        signIn,
-        errors,
-        buttons,
-        fields,
-        stepLists,
-    };
-})()"##;
+const SCAN_PAGE_SCRIPT: &str = include_str!("scan.js");
 
 #[cfg(test)]
 mod tests {
@@ -3523,11 +2915,14 @@ mod tests {
             {"id":"f1","formId":"job","label":"Email *","widget":"email","held":true,"value":"ada@example.com"},
             {"id":"f2","formId":"job","label":"License number","widget":"text","required":true},
             {"id":"f3","formId":"newsletter","label":"Full name","widget":"text","required":true},
-            {"id":"f4","formId":"job","label":"City","widget":"text","required":true,"held":true,"value":"Chicago"}
+            {"id":"f4","formId":"job","label":"City","widget":"text","required":true,"held":true,"value":"Chicago"},
+            {"id":"f5","formId":"job","label":"Veteran status","widget":"text"},
+            {"id":"f6","formId":"job","label":"First option of a list","name":"race","widget":"text"}
         ]}))
         .unwrap();
-        let whole = Report {
+        let mut whole = Report {
             outcomes: vec![apply::Outcome {
+                path: String::new(),
                 title: "Email".into(),
                 question: None,
                 required: true,
@@ -3540,9 +2935,20 @@ mod tests {
             note: None,
             end: End::Page,
         };
+        whole.outcomes.push(apply::Outcome {
+            path: "race".into(),
+            title: "Race".into(),
+            question: None,
+            required: false,
+            result: FieldResult::Left(crate::answers::Unanswered::NoRule),
+        });
         let (_, form) = followups(&snapshot, &whole).unwrap();
-        assert_eq!(form.fields.len(), 1);
-        assert_eq!(form.fields[0].path, "f2");
+        let asked: Vec<_> = form.fields.iter().map(|field| field.path.as_str()).collect();
+        assert_eq!(
+            asked,
+            ["f2", "f5"],
+            "an optional question counts, and a known field does not"
+        );
         snapshot.fields[0].value = "another@example.com".into();
         assert!(followups(&snapshot, &whole).is_none());
     }

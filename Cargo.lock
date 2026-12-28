@@ -4330,6 +4330,7 @@ dependencies = [
 name = "maverick"
 version = "1.4.3"
 dependencies = [
+ "base64 0.23.1",
  "block2 0.6.2",
  "gpui-kit",
  "jiff",

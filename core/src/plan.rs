@@ -70,6 +70,8 @@ pub enum Refused {
 const AGREES: &str = "Agree to what the employer asks for in an application, and sign it. This covers terms, privacy and data \
          sharing, tools that review the application or match it to other openings, recorded interviews, \
          confidentiality, arbitration, background checks, text messages, and contact about other openings. It covers \
+         sharing the applicant's resume and contact details with the employer's partners, affiliates or clients for \
+         hiring, even when the form offers a no. It covers \
          every statement that the answers are true, that a notice was read, and that the applicant completed the \
          application personally or without AI. It does not cover a school transcript or grades, a promise not to \
          work for others, or contact with the applicant's current employer.";
@@ -189,12 +191,45 @@ impl Saved {
                 false => Err(Refused::NeedsUser),
             };
         }
-        // What a job asks for says nothing about the applicant.
+        // What a job asks for says nothing about the applicant, and settles what the posting says.
+        if asks_what_the_posting_says(&question.title) && used.iter().any(|entry| entry.holds == Holds::Job) {
+            return Ok(());
+        }
         if known || used.iter().any(|entry| entry.holds != Holds::Job) {
             return Ok(());
         }
         Err(Refused::NoSupport("uses names no entry about the applicant".into()))
     }
+}
+
+/// Whether a question is about the posting's own text, as "Which language is mentioned in the job
+/// description?" is. One that says "you" can ask about the applicant too.
+fn asks_what_the_posting_says(title: &str) -> bool {
+    let title = words(own_words(title)).collect::<Vec<_>>().join(" ");
+    let has = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .any(|phrase| format!(" {title} ").contains(&format!(" {phrase} ")))
+    };
+    has(&[
+        "job description",
+        "job posting",
+        "job post",
+        "job ad",
+        "job listing",
+        "role description",
+    ]) && has(&[
+        "mentioned",
+        "listed",
+        "named",
+        "stated",
+        "described",
+        "specified",
+        "referenced",
+        "mention",
+        "say",
+        "says",
+    ]) && !has(&["you", "your", "i", "my"])
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> {
@@ -306,6 +341,18 @@ mod tests {
         let open = check(title, Asks::Fact, &["F1", "J"], Some("the sixth day"));
         assert_eq!(open, Err(Refused::NotCovered("the sixth day".into())));
         assert_eq!(check(title, Asks::Statement, &[], None), Ok(()));
+        let posting = "Which programming language is explicitly mentioned in the job description?";
+        assert_eq!(check(posting, Asks::Fact, &["J"], None), Ok(()));
+        for (title, uses) in [
+            (posting, &[][..]),
+            ("Do you know the languages mentioned in the job description?", &["J"]),
+            ("Years with the framework in the job description", &["J"]),
+        ] {
+            assert!(
+                matches!(check(title, Asks::Fact, uses, None), Err(Refused::NoSupport(_))),
+                "{title}"
+            );
+        }
         assert_eq!(
             check("What job are you applying for?", Asks::Fact, &["T"], None),
             Ok(())

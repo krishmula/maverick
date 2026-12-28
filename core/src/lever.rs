@@ -12,9 +12,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::answers::{Answer, Answers, Kind, Question, Role, SchoolPart, WorkPart, as_searched};
-use crate::apply::{self, Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles};
+use crate::apply::{Enter, Field, FillError, Form, Problem, Report, during, expect_value, quoted, settles};
 use crate::description::{self, Fetched};
 use crate::page::{Locator, Page};
+use crate::questions::{self, Describes};
 
 const FORM_WAIT: Duration = Duration::from_secs(20);
 const OPTIONS_WAIT: Duration = Duration::from_secs(8);
@@ -30,28 +31,22 @@ pub fn posting_address(address: &str) -> Option<String> {
     posting(address).map(|posting| format!("https://{}/{}/{}", posting.host, posting.company, posting.id))
 }
 
-/// A custom receipt is evidence only for the employer that owns the redirect.
-pub(crate) fn zoox_receipt(from: &str, to: &str, heading: &str) -> bool {
-    if !posting(from).is_some_and(|p| p.on_form && p.company == "zoox")
-        || !heading
-            .trim()
-            .trim_end_matches(['!', '.'])
-            .eq_ignore_ascii_case("Application Received")
-    {
+/// Whether `to` is where Lever sends an applicant once it has the application from the form at
+/// `from`: the company's own page, with the number Lever gave the application.
+pub(crate) fn is_receipt(from: &str, to: &str) -> bool {
+    if !posting(from).is_some_and(|posting| posting.on_form) || !to.starts_with("https://") {
         return false;
     }
-    let Some(id) = to.strip_prefix("https://zoox.com/confirmation?LeverAppId=") else {
-        return false;
-    };
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-        && id.bytes().any(|c| c != b'0' && c != b'-')
+    let query = to.split('#').next().and_then(|to| to.split_once('?'));
+    let id = query.and_then(|(_, query)| query.split('&').find_map(|part| part.strip_prefix("LeverAppId=")));
+    id.is_some_and(|id| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+            && id.bytes().any(|byte| byte != b'0' && byte != b'-')
+    })
 }
 
 /// True for an address this module can fill.
@@ -124,12 +119,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         .await
         .map_err(during("waiting for the form to appear"))?;
 
-    let read = page
-        .evaluate(READ)
-        .await
-        .map_err(during("reading the form's questions from the page"))?;
-    let page_data = PageData::deserialize(read)
-        .map_err(|error| FillError::UnexpectedForm(format!("the form's fields could not be read: {error}")))?;
+    let page_data = read(page).await?;
 
     let (job, description) = match description::fetch(&posting_url).await {
         Ok(Fetched::Closed) => return Err(FillError::Closed),
@@ -143,22 +133,21 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         Err(_) => (page_data.job, String::new()),
     };
 
-    let mut form_fields = fields(&page_data.fields);
-    if answers.disclosures.is_empty() {
-        form_fields.retain(|field| !is_voluntary(&field.path));
-    }
+    let form = Form {
+        job,
+        description,
+        fields: fields(&page_data.fields),
+    };
+    questions::fill(page, answers, form, &Lever).await
+}
 
-    apply::fill_form(
-        page,
-        answers,
-        Form {
-            job,
-            description,
-            fields: form_fields,
-        },
-        &Lever,
-    )
-    .await
+async fn read(page: &Page) -> Result<PageData, FillError> {
+    let read = page
+        .evaluate(READ)
+        .await
+        .map_err(during("reading the form's questions from the page"))?;
+    PageData::deserialize(read)
+        .map_err(|error| FillError::UnexpectedForm(format!("the form's fields could not be read: {error}")))
 }
 
 async fn address_of(page: &Page) -> Result<String, FillError> {
@@ -190,7 +179,7 @@ async fn is_closed_page(page: &Page) -> Result<bool, FillError> {
 }
 
 fn is_voluntary(name: &str) -> bool {
-    name.starts_with("eeo[")
+    name.starts_with("eeo[") || name.starts_with("surveysResponses[")
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,8 +223,13 @@ const READ: &str = r#"(() => {
         if (row) {
             const label = row.querySelector(".application-label .text") ?? row.querySelector(".application-label");
             const said = cleanLabel(label);
+            // A card can ask in its heading and leave "Choose Yes/No" to the row.
+            const card = cleanLabel(row.closest('[data-qa="additional-cards"]')?.querySelector("h4"));
+            if (said && /\?\W*$/.test(card) && !said.includes("?") && !card.includes(said)) return `${card} ${said}`;
             if (said) return said;
         }
+        const own = cleanLabel(el.labels?.[0]);
+        if (own) return own;
         const section = el.closest(".application-form, .application-additional");
         const heading = section?.querySelector("h4");
         if (heading) return cleanLabel(heading);
@@ -402,6 +396,17 @@ struct Lever;
 impl Enter for Lever {
     async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
         enter(page, field, answer).await
+    }
+}
+
+impl Describes for Lever {
+    /// An answer brings up more of the form, such as the survey behind a location.
+    async fn described_now(&self, page: &Page) -> Result<Option<Vec<Field>>, FillError> {
+        Ok(Some(fields(&read(page).await?.fields)))
+    }
+
+    fn is_voluntary(&self, path: &str) -> bool {
+        is_voluntary(path)
     }
 }
 
@@ -727,18 +732,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_redirect_needs_the_origin_the_id_and_the_receipt() {
-        let from = "https://jobs.lever.co/zoox/8a3408a8-6909-4b66-92c1-98a5c80ba0a9/apply";
-        let to = "https://zoox.com/confirmation?LeverAppId=ad581592-270f-42b2-84f6-6842945e06ab";
-        let title = "Application Received!";
-        assert!(zoox_receipt(from, to, title));
-        assert!(!zoox_receipt(from, to, "Thank you"));
-        assert!(!zoox_receipt(&from.replace("zoox", "other"), to, title));
-        assert!(!zoox_receipt(from, &to.replace("zoox.com", "other.com"), title));
-        assert!(!zoox_receipt(
+    fn a_company_page_with_the_application_number_is_a_receipt() {
+        let from = "https://jobs.lever.co/example/8a3408a8-6909-4b66-92c1-98a5c80ba0a9/apply";
+        let id = "LeverAppId=ad581592-270f-42b2-84f6-6842945e06ab";
+        assert!(is_receipt(from, &format!("https://example.com/confirmation?{id}")));
+        assert!(is_receipt(
             from,
-            "https://zoox.com/confirmation?LeverAppId=123",
-            title
+            &format!("https://www.example.com/thanks/?ref=a&{id}#top")
+        ));
+        assert!(!is_receipt(from, "https://example.com/confirmation"));
+        assert!(!is_receipt(from, "https://example.com/confirmation?LeverAppId=123"));
+        assert!(!is_receipt(
+            from,
+            "https://example.com/?LeverAppId=00000000-0000-0000-0000-000000000000"
+        ));
+        assert!(!is_receipt(
+            "https://example.com/apply",
+            &format!("https://example.com/confirmation?{id}")
         ));
     }
 

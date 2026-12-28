@@ -1281,7 +1281,8 @@ async fn submitted_by_tab(
                             initial_title,
                             &current.tab.url,
                             &current.tab.title,
-                        ) {
+                        ) || crate::lever::is_receipt(initial_url, &current.tab.url)
+                        {
                             Some(Watched::Submitted)
                         } else {
                             None
@@ -2515,6 +2516,7 @@ mod tests {
     #[tokio::test]
     async fn an_unfinished_form_handed_back_is_filled_before_its_submit() {
         let open = apply::Outcome {
+            path: String::new(),
             title: "Will you need sponsorship?".into(),
             question: None,
             required: true,

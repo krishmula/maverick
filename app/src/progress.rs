@@ -192,6 +192,7 @@ mod tests {
 
     fn outcome(required: bool, result: FieldResult) -> Outcome {
         Outcome {
+            path: String::new(),
             title: "Work authorization".into(),
             question: None,
             required,

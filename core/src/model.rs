@@ -22,6 +22,7 @@ Never guess, and never invent experience, skills, dates or numbers. \
 The job description says only what the job itself requires. Use it for a question that asks whether \
 the applicant meets a requirement of the job, such as its minimum years of experience: \
 compare the requirement with the facts. \
+Use it alone for a question about what the job description itself says or mentions, and answer in its words. \
 Always answer null for passwords and verification codes. \
 Answer a question about gender, race or ethnicity, veteran status or disability only when a fact says \
 what the applicant chooses to disclose about it. Otherwise the answer is null. \

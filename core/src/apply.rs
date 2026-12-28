@@ -19,6 +19,7 @@ use crate::lever;
 use crate::model;
 use crate::page::{Locator, Page, PageError};
 use crate::plan::{Asks, Refused, Saved};
+use crate::questions;
 use crate::workday;
 
 /// How long a page gets to show an answer after it was entered.
@@ -304,6 +305,12 @@ impl System {
             }
             before = generic::scan_page(page).await?;
         }
+        if self.lists_questions() {
+            if let Some(reason) = self.complete_the_list(page, answers, report).await? {
+                return Ok(Sent::Unconfirmed(reason));
+            }
+            before = generic::scan_page(page).await?;
+        }
         let mut rejected = false;
         let sent = self
             .submit_once(page, may_submit, &mut rejected, Some((&before, &answers.email)))
@@ -315,9 +322,46 @@ impl System {
             && may_submit.load(Ordering::SeqCst)
             && page.evaluate(&format!("!({})", self.confirmation())).await? == true
         {
+            // A corrected answer can bring up another question.
+            if self.lists_questions()
+                && let Some(reason) = self.complete_the_list(page, answers, report).await?
+            {
+                return Ok(Sent::Unconfirmed(reason));
+            }
             return self.submit_if_approved(page, may_submit).await;
         }
         Ok(sent)
+    }
+
+    /// True for a system whose fills list every question the page asks.
+    fn lists_questions(self) -> bool {
+        matches!(self, Self::Ashby | Self::Greenhouse | Self::Lever)
+    }
+
+    /// Answers what the page asks and the report does not list. Gives the reason to leave the form
+    /// to the user when a question is still left.
+    async fn complete_the_list(
+        self,
+        page: &Page,
+        answers: &Answers,
+        report: &mut Report,
+    ) -> Result<Option<String>, FillError> {
+        let snapshot = generic::scan_page(page).await?;
+        if questions::unlisted(&snapshot, report, answers.handed_back).is_empty() {
+            return Ok(None);
+        }
+        questions::catch_up(page, answers, report).await?;
+        if let Some(reason) = report.held_for_the_user() {
+            return Ok(Some(reason));
+        }
+        let snapshot = generic::scan_page(page).await?;
+        let names = questions::unlisted(&snapshot, report, answers.handed_back);
+        Ok(questions::unlisted_reason(&names))
+    }
+
+    /// The questions the page asks that the report does not list, by name.
+    pub async fn unlisted_questions(self, page: &Page, report: &Report) -> Result<Vec<String>, FillError> {
+        Ok(questions::unlisted(&generic::scan_page(page).await?, report, false))
     }
 
     async fn submit_once(
@@ -440,6 +484,8 @@ impl System {
                 }}
                 if (window.__maverickSaving) return {saving}.test(text) ? "waiting" : "dropped";
                 if (window.__maverickLanded === false && performance.now() - window.__maverickPressedAt > 2000) return "dropped";
+                const wrongCode = document.getElementById("email-verification-error")?.innerText?.trim();
+                if (wrongCode) return "wrong code: " + wrongCode.slice(0, 200);
                 if (/(security|verification) code/i.test(text)) return "code";
                 const solved = [...document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"]')]
                     .some((el) => (el.value ?? "").trim().length > 0);
@@ -451,11 +497,7 @@ impl System {
                     return box.width > 80 && box.height > 40 && getComputedStyle(frame).visibility !== "hidden";
                 }});
                 if (asked) return "challenge";
-                if ({lever} && location.hostname==="zoox.com") {{
-                    const h=document.querySelector("h1");
-                    if(h?.getClientRects().length && getComputedStyle(h).visibility==="visible")
-                        return {{url:location.href,heading:h.innerText}};
-                }}
+                if ({lever} && /[?&]LeverAppId=/.test(location.search)) return {{ url: location.href }};
                 if (window.__maverickBlocked) return "refused: The browser rejected a field.";
                 const refused = {eightfold} ? {refused} : [];
                 if (refused.length > 0) return "refused: " + refused.slice(0, 3).join(" ");
@@ -504,15 +546,20 @@ impl System {
                 // The page is between two documents right after a submission.
                 Err(_) => continue,
             };
-            if let (Some(from), Some(url), Some(heading)) =
-                (lever_origin.as_str(), state["url"].as_str(), state["heading"].as_str())
-                && lever::zoox_receipt(from, url, heading)
+            if let (Some(from), Some(url)) = (lever_origin.as_str(), state["url"].as_str())
+                && lever::is_receipt(from, url)
             {
                 return Ok(Sent::Confirmed);
             }
             let last = state.as_str().unwrap_or("waiting");
             if let Some(reason) = last.strip_prefix("declined: ") {
                 return Ok(Sent::Unconfirmed(reason.to_owned()));
+            }
+            if let Some(problem) = last.strip_prefix("wrong code: ") {
+                return Ok(Sent::Unconfirmed(format!(
+                    "{name} did not take the code it sent to your email: {problem} The application was not sent. \
+                     Enter a new code in the tab."
+                )));
             }
             if let Some(errors) = last.strip_prefix("refused: ") {
                 *rejected = !entered_code;
@@ -572,6 +619,20 @@ impl System {
                         && greenhouse::verify_application(page, before, email, since, may_submit, request).await
                     {
                         entered_code = true;
+                        deadline = Instant::now() + CONFIRM_WAIT;
+                        // Greenhouse held the application back for the code, so it takes one more press.
+                        if greenhouse::code_is_in(page).await {
+                            page.wait_for(&button, CODE_TAKEN_WAIT)
+                                .await
+                                .map_err(during("waiting for Submit to take the code"))?;
+                            if !page
+                                .click_if(&button, || may_submit.load(Ordering::SeqCst))
+                                .await
+                                .map_err(during("pressing Submit with the code"))?
+                            {
+                                return Ok(Sent::Unconfirmed("Approval was withdrawn before submission.".into()));
+                            }
+                        }
                         continue;
                     }
                     return Ok(Sent::Unconfirmed(format!(
@@ -627,8 +688,7 @@ impl System {
             Self::Eightfold => eightfold::fill(page, answers).await,
             Self::Generic => Err(FillError::UnexpectedForm("not a configured system".into())),
         }?;
-        // Ashby already checked follow-ups before its final consent and validity check.
-        if self != Self::Ashby && report.end == End::Page {
+        if !self.lists_questions() && report.end == End::Page {
             generic::fill_followups(page, answers, &mut report).await?;
         }
         Ok(report)
@@ -747,6 +807,8 @@ pub struct Field {
 /// What happened to one field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
+    /// The field's `Field::path`, or empty for a box a filler ticked by itself.
+    pub path: String,
     pub title: String,
     /// The question as the fill read it. `None` for a box a filler ticked by itself.
     pub question: Option<Question>,
@@ -782,6 +844,26 @@ fn model_away(problem: &str) -> String {
 }
 
 impl Report {
+    pub(crate) fn empty() -> Self {
+        Self {
+            outcomes: Vec::new(),
+            model_problem: None,
+            note: None,
+            end: End::Page,
+        }
+    }
+
+    /// Notes the fields a filler does not touch, so that the user can see that the form has them.
+    pub(crate) fn leave(&mut self, fields: Vec<Field>) {
+        self.outcomes.extend(fields.into_iter().map(|field| Outcome {
+            path: field.path,
+            title: field.question.title.clone(),
+            required: field.required,
+            question: Some(field.question),
+            result: FieldResult::Left(Unanswered::NoRule),
+        }));
+    }
+
     /// Why the form waits, when the model could not be asked.
     pub fn without_the_model(&self) -> Option<String> {
         self.model_problem.as_deref().map(model_away)
@@ -896,6 +978,8 @@ pub enum Sent {
 
 /// How long an application system gets to confirm a submission.
 const CONFIRM_WAIT: Duration = Duration::from_secs(60);
+/// How long Greenhouse may take to enable Submit once its code is in.
+const CODE_TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// How often Maverick presses Submit when Ashby drops the press.
 const MOST_PRESSES: u32 = 4;
 const CONFIRM_GAP: Duration = Duration::from_millis(500);
@@ -981,7 +1065,10 @@ where
             if kept || answers.handed_back && draft.cleared(field) {
                 planned[i] = Err(Unanswered::Held);
             } else if planned[i].is_err()
-                && !matches!(planned[i], Err(Unanswered::NeedsUser | Unanswered::RulesDisagree))
+                && !matches!(
+                    planned[i],
+                    Err(Unanswered::NeedsUser | Unanswered::RulesDisagree | Unanswered::LeftBlank)
+                )
                 && field.question.decision().is_none()
                 && let Some((answer, source)) = draft.previous(field)
             {
@@ -1292,6 +1379,7 @@ where
         .into_iter()
         .zip(results)
         .map(|(field, result)| Outcome {
+            path: field.path,
             title: field.question.title.clone(),
             required: field.required,
             question: Some(field.question),
@@ -1513,7 +1601,8 @@ fn is_optional_cover_letter(field: &Field) -> bool {
 fn can_try(field: &Field, result: &FieldResult) -> bool {
     if matches!(
         result,
-        FieldResult::Filled { .. } | FieldResult::Left(Unanswered::Held | Unanswered::NotNeeded)
+        FieldResult::Filled { .. }
+            | FieldResult::Left(Unanswered::Held | Unanswered::NotNeeded | Unanswered::LeftBlank)
     ) {
         return false;
     }
@@ -1703,6 +1792,7 @@ pub async fn rehearse(answers: &Answers, form: Form) -> Report {
         .zip(results)
         .zip(planned)
         .map(|((field, result), planned)| Outcome {
+            path: field.path,
             title: field.question.title.clone(),
             required: field.required,
             question: Some(field.question),
@@ -1922,6 +2012,7 @@ mod tests {
 
     fn outcome(required: bool, result: FieldResult) -> Outcome {
         Outcome {
+            path: String::new(),
             title: "Field".into(),
             question: None,
             required,

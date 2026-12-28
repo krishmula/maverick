@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use base64::Engine as _;
 use maverick_core::answers::{Answers, Given, Kind};
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
@@ -2199,6 +2200,7 @@ async fn a_live_company_site_form_is_filled_and_not_submitted() {
 /// `MAVERICK_E2E_SURVEY_RESUME` names the resume to send in place of the one the store picks.
 /// `MAVERICK_E2E_SURVEY_MOST` stops the run after that many postings that were not closed.
 /// `MAVERICK_E2E_SURVEY_AT_ONCE` is how many postings are filled at the same time, 1 when unset.
+/// `MAVERICK_E2E_SURVEY_SHOTS` names a folder for pictures of each form as the fill left it.
 /// `MAVERICK_E2E_SURVEY_REAL`, when set, drives the user's own browser through the app's socket
 /// instead of a Chrome for Testing. The app must not be running, and the answers must be the
 /// user's own, because a site may be signed in as the user.
@@ -2363,6 +2365,36 @@ async fn survey_one(
             return line;
         }
     };
+    // `MAVERICK_E2E_SURVEY_ADD` puts a question with an unfamiliar control into the live form, which
+    // must stop the fill by name, and afterwards an ordinary one, which must be found missing.
+    let add = std::env::var_os("MAVERICK_E2E_SURVEY_ADD").is_some();
+    if add {
+        let kinds = [
+            "<canvas width=300 height=80></canvas>",
+            "<span style='cursor:pointer'>★</span><span style='cursor:pointer'>★</span>",
+            "<img width=20 height=20 alt='' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='>",
+            "<div role=slider tabindex=0 style='width:200px;height:12px'></div>",
+        ];
+        let kind = kinds[posting.bytes().map(usize::from).sum::<usize>() % kinds.len()];
+        line["added"] = json!(kind);
+        let script = format!(
+            r#"setInterval(() => {{
+                const send = [...document.querySelectorAll("button")].filter((button) =>
+                    /^submit/i.test(button.textContent.trim()) && button.getClientRects().length).at(-1);
+                if (!send || document.getElementById("zebra")) return;
+                const added = document.createElement("div");
+                added.id = "zebra";
+                added.style.lineHeight = "normal";
+                added.innerHTML = `<div>How do you rate zebras?</div><div>{kind}</div>`;
+                send.before(added);
+            }}, 200)"#
+        );
+        page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }))
+            .await
+            .unwrap();
+        // The answers never reach the site: nothing here may press Submit.
+        assert!(!approved.load(Ordering::SeqCst));
+    }
     let began = Instant::now();
     let opened = timeout(wait, page.navigate(&start)).await;
     line["open_seconds"] = json!(began.elapsed().as_secs_f64());
@@ -2395,8 +2427,16 @@ async fn survey_one(
                         FieldResult::Left(why) => ("left", "", why.to_string()),
                         FieldResult::Failed(problem) => ("failed", "", problem.to_string()),
                     };
+                    let (kind, options) = match outcome.question.as_ref().map(|question| &question.kind) {
+                        Some(Kind::Choice { options }) => ("choice".to_owned(), options.clone()),
+                        Some(Kind::Choices { options }) => ("choices".to_owned(), options.clone()),
+                        Some(kind) => (format!("{kind:?}"), Vec::new()),
+                        None => (String::new(), Vec::new()),
+                    };
                     json!({
-                        "title": outcome.title.chars().take(160).collect::<String>(),
+                        "title": outcome.title.chars().take(300).collect::<String>(),
+                        "kind": kind,
+                        "options": options,
                         "required": outcome.required,
                         "open": outcome.is_open(),
                         "result": result,
@@ -2410,6 +2450,16 @@ async fn survey_one(
             line["model_problem"] = json!(report.model_problem);
             line["held_for_the_user"] = json!(report.held_for_the_user());
             line["fields"] = json!(fields);
+            line["unlisted"] = match resolved.unlisted_questions(&page, &report).await {
+                Ok(names) => json!(names),
+                Err(error) => json!({ "error": error.to_string() }),
+            };
+            if add {
+                let late = "document.getElementById('zebra')?.insertAdjacentHTML('afterend', \
+                    '<div><label for=zebra2>Have you met a zebra?</label><input id=zebra2></div>')";
+                page.evaluate(late).await.unwrap();
+                line["unlisted_late"] = json!(resolved.unlisted_questions(&page, &report).await.unwrap());
+            }
             if report.end == End::Sent {
                 line["sent"] = json!("confirmed");
             } else if resolved.auto_submits() && report.held_for_the_user().is_none() && approved.load(Ordering::SeqCst)
@@ -2417,6 +2467,15 @@ async fn survey_one(
                 submit = Some((resolved, report));
             }
         }
+    }
+    if let Ok(folder) = std::env::var("MAVERICK_E2E_SURVEY_SHOTS")
+        && submit.is_none()
+    {
+        line["shots"] = match timeout(Duration::from_secs(60), photograph(&page, Path::new(&folder), posting)).await {
+            Ok(Ok(shots)) => json!(shots),
+            Ok(Err(error)) => json!({ "error": error.to_string() }),
+            Err(_) => json!({ "error": "timed out" }),
+        };
     }
     // `MAVERICK_E2E_SURVEY_SUBMIT` sends a real application, as the app does for an approved
     // posting: only a form with nothing held for the user, with the tab in front.
@@ -2469,6 +2528,50 @@ async fn survey_one(
         }
     }
     line
+}
+
+/// Takes pictures of the whole form from top to bottom and gives their paths. What floats over the
+/// page, such as a cookie banner, is hidden first, so that no question sits behind it.
+async fn photograph(page: &Page, folder: &Path, posting: &str) -> Result<Vec<PathBuf>, PageError> {
+    const STEP: f64 = 1300.0;
+    let size = json!({ "width": 1000, "height": 1100, "deviceScaleFactor": 1, "mobile": false });
+    page.send("Emulation.setDeviceMetricsOverride", size).await?;
+    let ends = page
+        .evaluate(
+            r##"(() => {
+                for (const el of document.querySelectorAll("body *")) {
+                    const floats = ["fixed", "sticky"].includes(getComputedStyle(el).position);
+                    if (floats && !el.querySelector("input[type=file]")) el.style.display = "none";
+                }
+                const form = document.querySelector("#application-form, #application_form, .ashby-job-posting-right-pane, form:has(input[type=file]), form:has(input[type=email])") ?? document.body;
+                const box = form.getBoundingClientRect();
+                return [Math.max(0, box.top + scrollY - 120), Math.min(document.documentElement.scrollHeight, box.bottom + scrollY + 80)];
+            })()"##,
+        )
+        .await?;
+    let (mut top, bottom) = (
+        ends[0].as_f64().unwrap_or_default(),
+        ends[1].as_f64().unwrap_or_default(),
+    );
+    let name: String = posting
+        .chars()
+        .map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '-' })
+        .collect();
+    let mut shots = Vec::new();
+    while top < bottom {
+        // The pictures overlap, so that no question is cut in both.
+        let clip = json!({ "x": 0, "y": top, "width": 1000, "height": (STEP + 150.0).min(bottom - top), "scale": 1 });
+        let asked = json!({ "format": "png", "captureBeyondViewport": true, "clip": clip });
+        let shot = page.send("Page.captureScreenshot", asked).await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .unwrap_or_default();
+        let path = folder.join(format!("{name}-{}.png", shots.len()));
+        fs::write(&path, bytes).unwrap();
+        shots.push(path);
+        top += STEP;
+    }
+    Ok(shots)
 }
 
 fn print_outcomes(outcomes: &[Outcome]) {
@@ -2994,6 +3097,7 @@ async fn a_rejected_submit_is_retried_only_after_verified_repair() {
         page.navigate(&format!("{url}{query}")).await.unwrap();
         let mut report = Report {
             outcomes: vec![Outcome {
+                path: String::new(),
                 title: "Email".into(),
                 question: None,
                 required: true,
@@ -3442,6 +3546,119 @@ async fn ashby_fills_revealed_questions_once_and_gives_the_consent_beside_them()
             .unwrap();
         assert_eq!(state, json!(["F-1", "No", "", usize::from(consent), 0]));
     }
+}
+
+/// The markup of a live form: no `<form>` element, and real radio buttons and boxes hidden behind
+/// drawn ones. Ashby's description names only the email.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn ashby_questions_missing_from_the_description_are_answered_or_reported() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(
+        r#"<title>Application</title><style>[type=radio],[type=checkbox]{opacity:0}</style>
+        <div data-field-path="email"><label for="email">Email</label><div><input type="email" id="email" required></div></div>
+        <div data-field-path="office"><label class="_required_f7cvd_91" for="office">Can you work from the office?</label>
+            <div role="group"><button type="button" data-option="yes" aria-pressed="false">Yes</button>
+            <button type="button" data-option="no" aria-pressed="false">No</button><input type="checkbox" style="display:none"></div></div>
+        <div data-field-path="veteran"><fieldset><label for="veteran">Veteran Status</label>
+            <div><span><input type="radio" id="v0" name="v"></span><label for="v0">I am a protected veteran</label></div>
+            <div><span><input type="radio" id="v1" name="v"></span><label for="v1">I am not a protected veteran</label></div>
+        </fieldset></div>
+        <div data-field-path="odd"><label for="odd">Pick a color</label><canvas></canvas></div>
+        <script>for (const b of document.querySelectorAll('[data-option]')) b.onclick = () => {
+            b.setAttribute('aria-pressed', 'true');
+            document.body.insertAdjacentHTML('beforeend', '<div data-field-path="days"><label for="days">Which days?</label><div><input id="days"></div></div>');
+        };</script>"#,
+    )
+    .await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[
+            {"any":["office"],"answer":"yes"},
+            {"any":["veteran"],"answer":"I am not a protected veteran"},
+            {"any":["which days"],"answer":"Monday"}
+        ]
+    }))
+    .unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    page.navigate(&url).await.unwrap();
+    let report = ashby::fill_application(&page, &answers, described).await.unwrap();
+    let seen: Vec<_> = report.outcomes[..4]
+        .iter()
+        .map(|outcome| {
+            let filled = matches!(outcome.result, FieldResult::Filled { .. });
+            (outcome.path.as_str(), outcome.required, filled)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("email", true, true),
+            ("office", true, true),
+            ("veteran", false, true),
+            ("days", false, true),
+        ],
+        "{report:?}"
+    );
+    assert_eq!(report.outcomes[4].title, "Pick a color");
+    assert!(
+        report
+            .held_for_the_user()
+            .is_some_and(|why| why.contains("Pick a color"))
+    );
+    let state = page
+        .evaluate("[document.getElementById('v1').checked, days.value]")
+        .await
+        .unwrap();
+    assert_eq!(state, json!([true, "Monday"]));
+}
+
+/// A choice hidden behind a drawn one, in an optional section a system's description left out.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_scan_sees_radio_buttons_hidden_behind_their_labels() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(
+        r#"<title>Application</title><style>[type=radio]{opacity:0;position:absolute}</style>
+        <h1>Engineer</h1><form><label for="email">Email</label><input type="email" id="email" required>
+        <fieldset><label for="none">Veteran Status</label>
+            <div><input type="radio" id="v0" name="v"><label for="v0">I am a protected veteran</label></div>
+            <div><input type="radio" id="v1" name="v"><label for="v1">I am not a protected veteran</label></div></fieldset>
+        <div hidden><input type="radio" id="t0" name="t"><label for="t0">A trap no person sees</label></div>
+        <div style="display:none"><label><input type="checkbox" name="later">A survey not shown yet</label></div>
+        <button type="button">Submit application</button></form>"#,
+    )
+    .await;
+    let answers: Answers = serde_json::from_value(json!({
+        "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
+        "rules":[{"any":["veteran"],"answer":"I am not a protected veteran"}]
+    }))
+    .unwrap();
+    page.navigate(&url).await.unwrap();
+    let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
+        "applicationForm":{"sections":[{"fieldEntries":[{"field":{"path":"email","title":"Email","type":"Email"},"isRequired":true}]}]}}}})).unwrap();
+    let report = ashby::fill_application(&page, &answers, described).await.unwrap();
+    let titles: Vec<_> = report.outcomes.iter().map(|outcome| outcome.title.as_str()).collect();
+    assert_eq!(titles, ["Email", "Veteran Status"], "{report:?}");
+    assert_eq!(
+        page.evaluate("document.getElementById('v1').checked").await.unwrap(),
+        true
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

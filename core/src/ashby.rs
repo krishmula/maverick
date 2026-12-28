@@ -14,6 +14,7 @@ use crate::apply::{
     plain_text, quoted, settles, text_of,
 };
 use crate::page::{Key, Locator, Page};
+use crate::questions::{self, Describes};
 
 const HOST: &str = "https://jobs.ashbyhq.com/";
 const FORM_WAIT: Duration = Duration::from_secs(20);
@@ -23,7 +24,9 @@ const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
 const FORM_QUERY: &str = "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { \
     jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) { \
-    title locationName descriptionHtml applicationForm { sections { fieldEntries { ... on FormFieldEntry { field isRequired } } } } } }";
+    title locationName descriptionHtml \
+    applicationForm { sections { fieldEntries { ... on FormFieldEntry { field isRequired } } } } \
+    surveyForms { sections { fieldEntries { ... on FormFieldEntry { field isRequired } } } } } }";
 
 /// How long the fill waits before each further try when Ashby limits requests.
 const RATE_LIMIT_WAITS: [Duration; 5] = [
@@ -106,6 +109,8 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
         location_name: Option<String>,
         description_html: Option<String>,
         application_form: Sections,
+        /// The surveys Ashby draws below the form, such as gender, race and veteran status.
+        survey_forms: Option<Vec<Sections>>,
     }
     #[derive(Deserialize)]
     struct Sections {
@@ -152,20 +157,15 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
     let reply = Reply::deserialize(reply).map_err(|error| FillError::UnexpectedForm(error.to_string()))?;
     let posting = reply.data.job_posting.ok_or(FillError::Closed)?;
     let mut fields = Vec::new();
-    for entry in posting
-        .application_form
-        .sections
-        .into_iter()
+    for entry in std::iter::once(posting.application_form)
+        .chain(posting.survey_forms.unwrap_or_default())
+        .flat_map(|form| form.sections)
         .flat_map(|section| section.field_entries)
     {
         let Some(field) = entry.field else { continue };
-        // The path goes into CSS selectors, so it must be plain.
-        if field.path.is_empty()
-            || !field
-                .path
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-        {
+        // The path goes into quoted CSS selectors and scripts, so nothing in it may end the quote.
+        // A company names some of its own fields, such as "Portfolio Password".
+        if field.path.is_empty() || field.path.contains(|c: char| c.is_control() || "\"'`\\".contains(c)) {
             return Err(FillError::UnexpectedForm(format!("the field path {:?}", field.path)));
         }
         let options = || {
@@ -181,6 +181,7 @@ pub fn form(reply: &Value) -> Result<Form, FillError> {
                 ("school", "School", Kind::Search, SchoolPart::Name),
                 ("degree", "Degree", Kind::Text, SchoolPart::Degree),
                 ("major", "Field of Study", Kind::Text, SchoolPart::Field),
+                ("startDate", "Start Date", Kind::Text, SchoolPart::From),
                 ("endDate", "End Date", Kind::Text, SchoolPart::To),
             ] {
                 fields.push(Field {
@@ -277,22 +278,14 @@ pub async fn fill_application(page: &Page, answers: &Answers, form: Form) -> Res
             .map_err(during("waiting for the form to appear"))?;
     }
 
-    let mut report = apply::fill_form(
-        page,
-        answers,
-        form,
-        &Ashby {
-            country: answers
-                .address
-                .as_ref()
-                .map(|address| crate::answers::spellings(&address.country))
-                .unwrap_or_default(),
-        },
-    )
-    .await?;
-    // A stop here prevents the configured-system dispatcher from filling follow-ups.
-    // Run its bounded, same-form pass before checking what still needs the user.
-    crate::generic::fill_followups(page, answers, &mut report).await?;
+    let system = Ashby {
+        country: answers
+            .address
+            .as_ref()
+            .map(|address| crate::answers::spellings(&address.country))
+            .unwrap_or_default(),
+    };
+    let mut report = questions::fill(page, answers, form, &system).await?;
     agree_to_data_consent(page, &mut report).await?;
     if report.held_for_the_user().is_none()
         && let Some(reason) = remaining_questions(page).await?
@@ -332,6 +325,7 @@ async fn agree_to_data_consent(page: &Page, report: &mut Report) -> Result<(), F
         Err(problem) => FieldResult::Failed(problem.to_string()),
     };
     report.outcomes.push(Outcome {
+        path: DATA_CONSENT.into(),
         title: asked[0].clone(),
         question: None,
         required: true,
@@ -425,6 +419,12 @@ impl Enter for Ashby {
     }
 }
 
+impl Describes for Ashby {
+    fn answers_later(&self, path: &str) -> bool {
+        path == DATA_CONSENT
+    }
+}
+
 /// Enters one answer and returns what the field shows afterwards.
 async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) -> Result<String, Problem> {
     let path = &field.path;
@@ -495,16 +495,18 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
             page.click(&option).await?;
             expect_value(page, &search, text).await
         }
-        (Answer::Text(text), _) if path == "_systemfield_education_history-endDate" => {
+        (Answer::Text(text), _)
+            if ["startDate", "endDate"]
+                .iter()
+                .any(|end| path.strip_prefix("_systemfield_education_history-") == Some(end)) =>
+        {
             let mut parts = text.split('-');
             let year = parts.next().unwrap_or_default();
             let month = parts
                 .next()
                 .map(|m| m.parse::<u8>().ok().filter(|m| (1..=12).contains(m)));
             if year.len() != 4 || !year.bytes().all(|d| d.is_ascii_digit()) || month == Some(None) {
-                return Err(Problem::Mismatch(
-                    "the graduation date needs a year or a year and month",
-                ));
+                return Err(Problem::Mismatch("the school date needs a year or a year and month"));
             }
             let month = month.flatten();
             let select = |index| {
@@ -521,9 +523,7 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
                 crate::generic::enter_select(page, &select(0), &month.to_string()).await?;
                 expect_value(page, &select(0), &month.to_string()).await?;
             } else if page.evaluate(&format!("({})?.required", select(0).as_script())).await? == true {
-                return Err(Problem::Mismatch(
-                    "the graduation month is missing from the school record",
-                ));
+                return Err(Problem::Mismatch("the month is missing from the school record"));
             }
             expect_value(page, &select(1), year).await?;
             Ok(text.clone())
@@ -578,11 +578,17 @@ async fn enter(page: &Page, field: &Field, answer: &Answer, country: &[String]) 
         (Answer::Choice(option), _) => {
             let search = combobox(path);
             if page.evaluate(&format!("!!({})", search.as_script())).await? == true {
-                page.fill(&search, option).await?;
+                page.fill(&search, option.trim()).await?;
                 let offered = offered_option(path, Some(option.trim()));
                 page.wait_for(&offered, OPTIONS_WAIT).await?;
                 page.click(&offered).await?;
-                expect_value(page, &search, option.trim()).await
+                // Some companies end an option with a space, and the box keeps it.
+                let value = format!("(({})?.value ?? '').trim()", search.as_script());
+                if settles(page, &format!("{value} === {}", quoted(option.trim()))).await? {
+                    return Ok(option.trim().to_owned());
+                }
+                let shown = page.evaluate(&value).await?;
+                Err(Problem::Shows(shown.as_str().unwrap_or_default().to_owned()))
             } else {
                 check(page, path, option).await?;
                 Ok(option.clone())
@@ -682,6 +688,30 @@ mod tests {
     }
 
     #[test]
+    fn the_surveys_below_the_form_are_part_of_the_application() {
+        let entries = |path: &str, title: &str, kind: &str| {
+            json!([{ "fieldEntries": [{
+                "field": { "path": path, "title": title, "type": kind,
+                    "selectableValues": [{ "label": "I am not a protected veteran" }] },
+                "isRequired": false,
+            }] }])
+        };
+        let described = form(&json!({ "data": { "jobPosting": {
+            "title": "Engineer",
+            "applicationForm": { "sections": entries("_systemfield_email", "Email", "Email") },
+            "surveyForms": [{ "sections": entries("veteran", "Veteran Status", "ValueSelect") }],
+        } } }))
+        .unwrap();
+        let titles: Vec<_> = described
+            .fields
+            .iter()
+            .map(|field| field.question.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Email", "Veteran Status"]);
+        assert!(FORM_QUERY.contains("surveyForms"));
+    }
+
+    #[test]
     fn a_posting_address_is_recognized_with_or_without_the_form() {
         let posting = "example-co/0f3b8231-3a32-478a-b994-3441f4bb9455";
         assert_eq!(
@@ -731,17 +761,19 @@ mod tests {
         )]))
         .unwrap()
         .fields;
-        assert_eq!(fields.len(), 4);
-        for (field, part) in
-            fields
-                .iter()
-                .zip([SchoolPart::Name, SchoolPart::Degree, SchoolPart::Field, SchoolPart::To])
-        {
+        assert_eq!(fields.len(), 5);
+        for (field, part) in fields.iter().zip([
+            SchoolPart::Name,
+            SchoolPart::Degree,
+            SchoolPart::Field,
+            SchoolPart::From,
+            SchoolPart::To,
+        ]) {
             assert_eq!(field.question.role, Some(Role::School(0, part)));
             assert!(field.required);
         }
         assert_eq!(fields[0].question.kind, Kind::Search);
-        assert_eq!(fields[3].path, "_systemfield_education_history-endDate");
+        assert_eq!(fields[4].path, "_systemfield_education_history-endDate");
     }
 
     #[test]

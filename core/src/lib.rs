@@ -37,6 +37,7 @@ pub mod paste;
 pub mod plan;
 pub mod platform;
 pub mod providers;
+pub(crate) mod questions;
 pub mod queue;
 pub mod relay;
 pub mod resumes;
