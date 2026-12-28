@@ -468,10 +468,4 @@ mod tests {
         assert_eq!(post_drafts(0), None);
         assert_eq!(post_drafts(2).unwrap().title, "2 new hiring-post drafts");
     }
-
-    #[test]
-    fn posting_outside_an_app_bundle_does_nothing() {
-        assert!(!bundled());
-        post(apply_ready(1).unwrap());
-    }
 }

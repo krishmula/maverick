@@ -9,9 +9,7 @@ use maverick_core::store::Store;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "reads real postings and runs the scoring model"]
 async fn pasted_jobs_land_in_review_with_a_title_and_company() {
-    let Ok(links) = std::env::var("MAVERICK_E2E_PASTE") else {
-        return;
-    };
+    let links = std::env::var("MAVERICK_E2E_PASTE").expect("set MAVERICK_E2E_PASTE to posting links");
     let scratch = tempfile::tempdir().unwrap();
     let database = scratch.path().join("maverick.db");
     let profile = maverick_core::answers_path().and_then(|answers| Profile::load_optional(&answers).ok().flatten());
@@ -31,8 +29,11 @@ async fn pasted_jobs_land_in_review_with_a_title_and_company() {
         }
     }
     let held = Store::open(&database).unwrap().postings().unwrap();
+    assert!(!held.is_empty(), "no posting was added");
     assert!(
         held.iter()
-            .all(|posting| !posting.title.is_empty() && !posting.company.is_empty())
+            .all(|posting| posting.stage == maverick_core::jobs::Stage::Review
+                && !posting.title.is_empty()
+                && !posting.company.is_empty())
     );
 }

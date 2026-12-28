@@ -7,9 +7,11 @@ use maverick_core::ticktick::{self, Change, Due, NewTask, Priority};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "writes to the real TickTick account"]
 async fn a_task_is_created_changed_finished_and_deleted() {
-    if std::env::var("MAVERICK_E2E_TICKTICK").is_err() {
-        return;
-    }
+    assert_eq!(
+        std::env::var("MAVERICK_E2E_TICKTICK").as_deref(),
+        Ok("1"),
+        "set MAVERICK_E2E_TICKTICK=1 to run this live test"
+    );
     let token = ticktick::stored_token()
         .await
         .unwrap()

@@ -9,9 +9,11 @@ use maverick_core::ticktick::{self, Due};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "calls the model and writes to the real TickTick account"]
 async fn a_request_becomes_a_task_that_lands_in_ticktick() {
-    if std::env::var("MAVERICK_E2E_MAV").is_err() {
-        return;
-    }
+    assert_eq!(
+        std::env::var("MAVERICK_E2E_MAV").as_deref(),
+        Ok("1"),
+        "set MAVERICK_E2E_MAV=1 to run this live test"
+    );
     let now = ZonedDateTime::now();
     let context = Context::read(now.clone()).await.unwrap();
     let reply = mav::ask(
