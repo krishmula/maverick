@@ -20,6 +20,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_GAP: Duration = Duration::from_millis(100);
 /// How often a click looks again at an element that something covers, and the pause between looks.
 const COVER_RETRIES: usize = 8;
+const PRESS_TRIES: usize = 5;
 const COVER_GAP: Duration = Duration::from_millis(250);
 /// Part of Chrome's refusal to attach a debugger to a tab that holds another extension's page.
 const OTHER_EXTENSION: &str = "chrome-extension:// URL of different extension";
@@ -343,7 +344,11 @@ impl Page {
 
     /// A covered button may take time to become clickable. Check approval immediately before
     /// mouse-down and return false if the user withdrew it while we waited.
-    pub(crate) async fn click_if(&self, element: &Locator, approved: impl FnOnce() -> bool) -> Result<bool, PageError> {
+    ///
+    /// A page can move between the look and the press: a list that opened late once put another
+    /// question's option under the mouse. The page never hears a press that lands elsewhere, and
+    /// the click is tried again.
+    pub(crate) async fn click_if(&self, element: &Locator, approved: impl Fn() -> bool) -> Result<bool, PageError> {
         let find = format!(
             r#"(() => {{
                     const element = {};
@@ -369,6 +374,28 @@ impl Page {
                         if (hit) break;
                     }}
                     if (!hit) return "covered";
+                    const view = element.ownerDocument.defaultView;
+                    window.__maverickPress?.stop();
+                    const press = window.__maverickPress = {{ missed: false }};
+                    const kinds = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+                    const guard = (event) => {{
+                        if (!event.isTrusted) return;
+                        if (!press.missed) {{
+                            // The user may click elsewhere at the same moment.
+                            if (Math.abs(event.clientX - hit.x) > 1 || Math.abs(event.clientY - hit.y) > 1) return;
+                            const path = event.composedPath();
+                            // The page may have drawn the element anew.
+                            if (path.includes(element) || path.includes({})) {{
+                                press.stop();
+                                return;
+                            }}
+                            press.missed = true;
+                        }}
+                        event.stopImmediatePropagation();
+                        if (event.type !== "pointerdown") event.preventDefault();
+                    }};
+                    press.stop = () => kinds.forEach((kind) => view.removeEventListener(kind, guard, true));
+                    kinds.forEach((kind) => view.addEventListener(kind, guard, true));
                     // Mouse events go to the tab's own page, so a point inside a frame moves by the frame's place.
                     let left = 0, above = 0;
                     for (let view = element.ownerDocument.defaultView; view.frameElement; view = view.parent) {{
@@ -378,7 +405,7 @@ impl Page {
                     }}
                     return {{ x: hit.x + left, y: hit.y + above }};
                 }})()"#,
-            element.script
+            element.script, element.script
         );
         let dismiss_overlay = format!(
             r#"(() => {{
@@ -416,48 +443,61 @@ impl Page {
                 }})()"#,
             element.script
         );
-        // A page that draws itself anew can lay something over an element for a moment. On a
-        // live Workday form a list button was covered right after the field before it was typed.
-        let mut target = self.evaluate(&find).await?;
-        let mut tried_dismiss = false;
-        for _ in 0..COVER_RETRIES {
-            if target != "covered" {
-                break;
+        for _ in 0..PRESS_TRIES {
+            // A page that draws itself anew can lay something over an element for a moment. On a
+            // live Workday form a list button was covered right after the field before it was typed.
+            let mut target = self.evaluate(&find).await?;
+            let mut tried_dismiss = false;
+            for _ in 0..COVER_RETRIES {
+                if target != "covered" {
+                    break;
+                }
+                if !tried_dismiss {
+                    tried_dismiss = true;
+                    let _ = self.evaluate(&dismiss_overlay).await;
+                }
+                tokio::time::sleep(COVER_GAP).await;
+                target = self.evaluate(&find).await?;
             }
-            if !tried_dismiss {
-                tried_dismiss = true;
-                let _ = self.evaluate(&dismiss_overlay).await;
-            }
-            tokio::time::sleep(COVER_GAP).await;
-            target = self.evaluate(&find).await?;
-        }
-        let (Some(x), Some(y)) = (target["x"].as_f64(), target["y"].as_f64()) else {
-            return Err(match target.as_str() {
-                Some("missing") => no_element(element),
-                _ => PageError::Covered {
-                    element: element.name.clone(),
-                },
-            });
-        };
-        self.send(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 1
-            }),
-        )
-        .await?;
-        if !approved() {
-            return Ok(false);
-        }
-        for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-            let button = "left";
+            let (Some(x), Some(y)) = (target["x"].as_f64(), target["y"].as_f64()) else {
+                return Err(match target.as_str() {
+                    Some("missing") => no_element(element),
+                    _ => PageError::Covered {
+                        element: element.name.clone(),
+                    },
+                });
+            };
             self.send(
                 "Input.dispatchMouseEvent",
-                json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": 1 }),
+                json!({
+                    "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 1
+                }),
             )
             .await?;
+            if !approved() {
+                let _ = self.evaluate("window.__maverickPress?.stop()").await;
+                return Ok(false);
+            }
+            let mouse = |kind: &str, buttons: u8| {
+                json!({
+                    "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1
+                })
+            };
+            self.send("Input.dispatchMouseEvent", mouse("mousePressed", 1)).await?;
+            // Asked before the release, which may leave the page.
+            let landed_elsewhere = self
+                .evaluate("window.__maverickPress?.missed === true")
+                .await
+                .is_ok_and(|elsewhere| elsewhere == true);
+            self.send("Input.dispatchMouseEvent", mouse("mouseReleased", 0)).await?;
+            if !landed_elsewhere {
+                return Ok(true);
+            }
+            let _ = self.evaluate("window.__maverickPress?.stop()").await;
         }
-        Ok(true)
+        Err(PageError::Covered {
+            element: element.name.clone(),
+        })
     }
 
     /// Puts files from this computer into a file input, as if the user had picked them.
