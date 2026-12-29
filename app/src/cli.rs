@@ -178,14 +178,23 @@ fn scored_line(posting: &Posting) -> String {
 pub fn score(limit: usize, dry_run: bool) -> Result<(), Box<dyn Error>> {
     let mut store = open_store()?;
     let profile = profile()?;
-    let plan = score::plan(&store.postings()?, &store.applications()?, limit);
+    let plan = score::plan(
+        &store.postings()?,
+        &store.applications()?,
+        &store.failed_reads()?,
+        jiff::Timestamp::now(),
+        limit,
+    );
     println!(
-        "{} repeats, {} skipped by the title rules, {} to score, {} left for the next run, {} with no readable source",
+        "{} repeats, {} skipped by the title rules, {} to score, {} left for the next run, {} with no readable source, \
+         {} tried again a day after a failed read, {} given up as unreadable",
         plan.duplicates.len(),
         plan.skipped.len(),
         plan.to_score.len(),
         plan.waiting,
-        plan.unreadable
+        plan.unreadable,
+        plan.resting,
+        plan.given_up
     );
     if !dry_run {
         store.save_decisions(&plan.duplicates)?;
@@ -195,16 +204,14 @@ pub fn score(limit: usize, dry_run: bool) -> Result<(), Box<dyn Error>> {
         runtime()?.block_on(score::score_all_with_breakdowns(plan.to_score, profile, |posting| {
             println!("{}", scored_line(posting));
         }));
-    let scored: Vec<Posting> = scored_with_breakdowns
-        .iter()
-        .map(|(posting, _)| posting.clone())
-        .collect();
+    let scored: Vec<Posting> = scored_with_breakdowns.iter().map(|one| one.posting.clone()).collect();
     if !dry_run {
         store.save_decisions(&scored)?;
         let now = jiff::Timestamp::now();
-        for (posting, breakdown) in &scored_with_breakdowns {
-            if let Some(breakdown) = breakdown {
-                store.save_breakdown(&posting.link, breakdown, now)?;
+        store.record_failed_reads(&score::unread_links(&scored_with_breakdowns), now)?;
+        for one in &scored_with_breakdowns {
+            if let Some(breakdown) = &one.breakdown {
+                store.save_breakdown(&one.posting.link, breakdown, now)?;
             }
         }
     }

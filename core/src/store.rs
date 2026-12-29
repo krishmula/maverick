@@ -325,7 +325,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("application_answers.sql"),
     include_str!("fitness.sql"),
     include_str!("first_tries.sql"),
+    include_str!("failed_reads.sql"),
 ];
+
+/// How often the description of a posting could not be read, and when it last failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FailedReads {
+    pub times: u32,
+    pub last_at: Timestamp,
+}
 
 pub struct Store {
     pub(crate) db: Connection,
@@ -453,6 +461,35 @@ impl Store {
             }
         }
         write.commit()
+    }
+
+    /// Counts one more failed read, at `now`, of the description of each posting in `links`.
+    pub fn record_failed_reads(&mut self, links: &[String], now: Timestamp) -> Result<(), StoreError> {
+        let write = self.db.transaction()?;
+        for link in links {
+            write.execute(
+                "INSERT INTO failed_reads (link, times, last_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT (link) DO UPDATE SET times = times + 1, last_at = excluded.last_at",
+                params![link, now.to_string()],
+            )?;
+        }
+        write.commit()
+    }
+
+    /// The failed description reads of each posting, by its link.
+    pub fn failed_reads(&self) -> Result<HashMap<String, FailedReads>, StoreError> {
+        self.db
+            .prepare("SELECT link, times, last_at FROM failed_reads")?
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    FailedReads {
+                        times: row.get(1)?,
+                        last_at: stored(row, 2, |text| text.parse().ok())?,
+                    },
+                ))
+            })?
+            .collect()
     }
 
     /// Adds postings intake found and returns how many were new.
@@ -862,6 +899,34 @@ mod tests {
             .db
             .execute("UPDATE hiring_posts SET outreach = 'typed'", [])
             .unwrap();
+    }
+
+    #[test]
+    fn failed_reads_are_counted_for_each_posting_and_keep_the_last_time() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&scratch.path().join("maverick.db")).unwrap();
+        let (first, second): (Timestamp, Timestamp) = (
+            "2026-11-10T12:00:00Z".parse().unwrap(),
+            "2026-11-11T12:00:00Z".parse().unwrap(),
+        );
+        let (one, two) = ("https://example.test/1".to_owned(), "https://example.test/2".to_owned());
+        store.record_failed_reads(&[one.clone(), two.clone()], first).unwrap();
+        store.record_failed_reads(std::slice::from_ref(&one), second).unwrap();
+        let reads = store.failed_reads().unwrap();
+        assert_eq!(
+            reads[&one],
+            FailedReads {
+                times: 2,
+                last_at: second
+            }
+        );
+        assert_eq!(
+            reads[&two],
+            FailedReads {
+                times: 1,
+                last_at: first
+            }
+        );
     }
 
     #[test]
