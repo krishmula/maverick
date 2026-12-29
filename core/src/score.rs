@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use crate::jobs::{Application, Posting, Sponsorship, Stage, posting_address};
 use crate::limits::Limits;
 use crate::providers::{self, Job};
 use crate::rules::{SeenJobs, prefilter};
-use crate::store::{Store, StoreError, stored};
+use crate::store::{FailedReads, Store, StoreError, stored};
 use crate::voice::Voice;
 
 /// A score at or above this, with no blocking flag, makes a posting ready to apply to.
@@ -33,6 +33,10 @@ pub const REVIEW_SCORE: u8 = 60;
 const NOTED_YEARS: u8 = 4;
 /// The most descriptions one run reads. The rest stay found for the next run.
 pub const RUN_CAP: usize = 30;
+/// A posting whose description could not be read this many times is not tried again.
+pub const READ_TRIES: u32 = 3;
+/// The wait before a description that could not be read is tried again.
+const READ_AGAIN: SignedDuration = SignedDuration::from_hours(24);
 /// How many postings are read and judged at the same time.
 const AT_ONCE: usize = 4;
 
@@ -114,10 +118,22 @@ pub struct Plan {
     pub waiting: usize,
     /// Postings whose address no source covers. They stay found.
     pub unreadable: usize,
+    /// Postings whose description failed to read, and that wait a day before the next try.
+    pub resting: usize,
+    /// Postings whose description failed to read `READ_TRIES` times. They stay found.
+    pub given_up: usize,
 }
 
-/// Sorts the found postings into repeats, rule skips, and the ones to score, oldest first.
-pub fn plan(postings: &[Posting], applications: &[Application], cap: usize) -> Plan {
+/// Sorts the found postings into repeats, rule skips, and the ones to score: those never tried
+/// first, then those whose description could not be read before, each oldest first.
+pub fn plan(
+    postings: &[Posting],
+    applications: &[Application],
+    failed: &HashMap<String, FailedReads>,
+    now: Timestamp,
+    cap: usize,
+) -> Plan {
+    let mut again = Vec::new();
     let mut seen = SeenJobs::default();
     for posting in postings.iter().filter(|posting| posting.stage != Stage::Found) {
         seen.insert(&posting.company, &posting.title);
@@ -142,12 +158,18 @@ pub fn plan(postings: &[Posting], applications: &[Application], cap: usize) -> P
             });
         } else if Source::of(&posting_address(&posting.link)).is_none() {
             plan.unreadable += 1;
-        } else if plan.to_score.len() < cap {
-            plan.to_score.push(posting.clone());
         } else {
-            plan.waiting += 1;
+            match failed.get(&posting.link) {
+                None => plan.to_score.push(posting.clone()),
+                Some(reads) if reads.times >= READ_TRIES => plan.given_up += 1,
+                Some(reads) if now.duration_since(reads.last_at) < READ_AGAIN => plan.resting += 1,
+                Some(_) => again.push(posting.clone()),
+            }
         }
     }
+    plan.to_score.append(&mut again);
+    plan.waiting = plan.to_score.len().saturating_sub(cap);
+    plan.to_score.truncate(cap);
     plan
 }
 
@@ -395,39 +417,69 @@ fn flags(blocking: &[String], advisory: &[String]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(". "))
 }
 
-/// Reads and judges one posting, returning both the decided posting and its parsed JD breakdown.
-pub async fn score_with_breakdown(posting: Posting, profile: &Profile) -> (Posting, Option<Breakdown>) {
-    let address = posting
+/// One posting after its try at scoring.
+pub struct Scored {
+    pub posting: Posting,
+    pub breakdown: Option<Breakdown>,
+    /// The description could not be read. A model that failed does not count.
+    pub unread: bool,
+}
+
+/// The links of the postings in `scored` whose description could not be read.
+pub fn unread_links(scored: &[Scored]) -> Vec<String> {
+    scored
+        .iter()
+        .filter(|one| one.unread)
+        .map(|one| one.posting.link.clone())
+        .collect()
+}
+
+/// Where to read a posting: its own address when a source covers it, else the page its link opens,
+/// such as the Simplify copy of a posting on a site no source covers.
+fn readable_address(posting: &Posting) -> String {
+    posting
         .address
         .clone()
-        .unwrap_or_else(|| posting_address(&posting.link));
-    let description = match description::fetch(&address).await {
+        .filter(|address| Source::of(address).is_some())
+        .unwrap_or_else(|| posting_address(&posting.link))
+}
+
+/// Reads and judges one posting, returning the decided posting and its parsed JD breakdown.
+pub async fn score_with_breakdown(posting: Posting, profile: &Profile) -> Scored {
+    let description = match description::fetch(&readable_address(&posting)).await {
         Ok(Fetched::Open(description)) => description,
         Ok(Fetched::Closed) => {
-            return (
-                Posting {
+            return Scored {
+                posting: Posting {
                     stage: Stage::Skipped,
                     flags: Some("Blocking: posting closed".to_owned()),
                     notes: Some("Skipped - posting closed".to_owned()),
                     ..posting
                 },
-                None,
-            );
+                breakdown: None,
+                unread: false,
+            };
         }
         Err(error) => {
-            return (
-                not_scored(posting, &format!("could not read the posting: {error}")),
-                None,
-            );
+            return Scored {
+                posting: not_scored(posting, &format!("could not read the posting: {error}")),
+                breakdown: None,
+                unread: true,
+            };
         }
     };
-    judge_with_breakdown(posting, &description, profile).await
+    let (posting, breakdown) = judge_with_breakdown(posting, &description, profile).await;
+    Scored {
+        posting,
+        breakdown,
+        unread: false,
+    }
 }
 
 /// Reads and judges one posting. A failure leaves it found, with the reason in its notes,
 /// so the next run tries again.
 pub async fn score(posting: Posting, profile: &Profile) -> Posting {
-    score_with_breakdown(posting, profile).await.0
+    score_with_breakdown(posting, profile).await.posting
 }
 
 /// Judges one posting whose description is already read, returning both posting and breakdown.
@@ -503,7 +555,7 @@ pub async fn score_all_with_breakdowns(
     postings: Vec<Posting>,
     profile: Profile,
     mut done: impl FnMut(&Posting),
-) -> Vec<(Posting, Option<Breakdown>)> {
+) -> Vec<Scored> {
     let profile = Arc::new(profile);
     let limit = Arc::new(Semaphore::new(AT_ONCE));
     let mut running = JoinSet::new();
@@ -516,9 +568,9 @@ pub async fn score_all_with_breakdowns(
     }
     let mut scored = Vec::new();
     while let Some(finished) = running.join_next().await {
-        let (posting, breakdown) = finished.expect("a scoring task does not panic");
-        done(&posting);
-        scored.push((posting, breakdown));
+        let one = finished.expect("a scoring task does not panic");
+        done(&one.posting);
+        scored.push(one);
     }
     scored
 }
@@ -528,7 +580,7 @@ pub async fn score_all(postings: Vec<Posting>, profile: Profile, done: impl FnMu
     score_all_with_breakdowns(postings, profile, done)
         .await
         .into_iter()
-        .map(|(posting, _)| posting)
+        .map(|one| one.posting)
         .collect()
 }
 
@@ -755,7 +807,7 @@ mod tests {
             status: ApplicationStatus::Pending,
             notes: None,
         }];
-        let plan = plan(&postings, &applications, 2);
+        let plan = plan(&postings, &applications, &HashMap::new(), Timestamp::UNIX_EPOCH, 2);
         let links = |postings: &[Posting]| postings.iter().map(|p| p.link.clone()).collect::<Vec<_>>();
         assert_eq!(
             links(&plan.duplicates),
@@ -769,6 +821,47 @@ mod tests {
             [format!("{GREENHOUSE}4"), format!("{GREENHOUSE}5")]
         );
         assert_eq!((plan.waiting, plan.unreadable), (1, 1));
+    }
+
+    #[test]
+    fn postings_that_cannot_be_read_do_not_keep_new_ones_from_being_scored() {
+        let link = |n: u32| format!("{GREENHOUSE}{n}");
+        let postings: Vec<Posting> = (1..=5)
+            .map(|n| posting(&link(n), &format!("Company {n}"), "Software Engineer", Stage::Found))
+            .collect();
+        let now: Timestamp = "2026-11-10T12:00:00Z".parse().unwrap();
+        let failed = |times, hours| FailedReads {
+            times,
+            last_at: now - SignedDuration::from_hours(hours),
+        };
+        let reads = HashMap::from([
+            (link(1), failed(1, 25)),
+            (link(2), failed(1, 1)),
+            (link(3), failed(READ_TRIES, 25)),
+        ]);
+        let links = |plan: &Plan| plan.to_score.iter().map(|p| p.link.clone()).collect::<Vec<_>>();
+
+        let capped = plan(&postings, &[], &reads, now, 2);
+        assert_eq!(links(&capped), [link(4), link(5)]);
+        assert_eq!((capped.waiting, capped.resting, capped.given_up), (1, 1, 1));
+
+        let roomy = plan(&postings, &[], &reads, now, 30);
+        assert_eq!(links(&roomy), [link(4), link(5), link(1)]);
+    }
+
+    #[test]
+    fn a_posting_on_a_site_no_source_covers_is_read_from_its_simplify_page() {
+        let simplify = "https://simplify.jobs/p/0f3b8231-3a32-478a-b994-3441f4bb9401";
+        let at = |address: &str| Posting {
+            address: Some(address.to_owned()),
+            ..posting(simplify, "Example Co", "Software Engineer", Stage::Found)
+        };
+        assert_eq!(
+            readable_address(&at("https://example.bamboohr.com/careers/53/")),
+            simplify
+        );
+        let covered = format!("{GREENHOUSE}1");
+        assert_eq!(readable_address(&at(&covered)), covered);
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct Pass {
     pub scored: Vec<Posting>,
     pub waiting: usize,
     pub unreadable: usize,
+    /// Postings that are not tried again because their description could not be read.
+    pub given_up: usize,
     /// Decisions written to the live tracker. `None` when no tracker is linked.
     pub written: Option<Result<usize, String>>,
 }
@@ -64,6 +66,9 @@ impl Pass {
         }
         if self.waiting > 0 {
             line.push_str(&format!("; {} wait for the next run", self.waiting));
+        }
+        if self.given_up > 0 {
+            line.push_str(&format!("; {} given up as unreadable", self.given_up));
         }
         for unread in &self.unread_sources {
             line.push_str(&format!("; could not read {unread}"));
@@ -132,6 +137,8 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     let plan = score::plan(
         &store.postings().map_err(said)?,
         &store.applications().map_err(said)?,
+        &store.failed_reads().map_err(said)?,
+        now,
         RUN_CAP,
     );
     store.save_decisions(&plan.duplicates).map_err(said)?;
@@ -139,17 +146,15 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
     drop(store);
 
     let scored_with_breakdowns = score::score_all_with_breakdowns(plan.to_score, profile, |_| {}).await;
-    let scored: Vec<Posting> = scored_with_breakdowns
-        .iter()
-        .map(|(posting, _)| posting.clone())
-        .collect();
+    let scored: Vec<Posting> = scored_with_breakdowns.iter().map(|one| one.posting.clone()).collect();
     let now = jiff::Timestamp::now();
     Store::open(database)
         .and_then(|mut store| {
             store.save_decisions(&scored)?;
-            for (posting, breakdown) in &scored_with_breakdowns {
-                if let Some(breakdown) = breakdown {
-                    store.save_breakdown(&posting.link, breakdown, now)?;
+            store.record_failed_reads(&score::unread_links(&scored_with_breakdowns), now)?;
+            for one in &scored_with_breakdowns {
+                if let Some(breakdown) = &one.breakdown {
+                    store.save_breakdown(&one.posting.link, breakdown, now)?;
                 }
             }
             Ok(())
@@ -177,6 +182,7 @@ pub async fn run_once(database: &Path, profile: Profile, sheet: Option<Session>)
         scored,
         waiting: plan.waiting,
         unreadable: plan.unreadable,
+        given_up: plan.given_up,
         written,
     })
 }
@@ -216,17 +222,20 @@ mod tests {
             ],
             waiting: 2,
             unreadable: 0,
+            given_up: 1,
             written: None,
         };
         assert_eq!(
             pass.summary(),
-            "3 new postings; 3 scored (1 apply-ready, 1 to review); 1 could not be scored; 2 wait for the next run"
+            "3 new postings; 3 scored (1 apply-ready, 1 to review); 1 could not be scored; 2 wait for the next run; \
+             1 given up as unreadable"
         );
         let failed_pull = Pass {
             added: 0,
             unread_sources: vec!["Simplify (GitHub answered the Simplify list with status 503)".into()],
             scored: Vec::new(),
             waiting: 0,
+            given_up: 0,
             written: Some(Ok(4)),
             ..pass
         };
