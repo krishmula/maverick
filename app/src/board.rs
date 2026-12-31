@@ -231,12 +231,22 @@ pub fn company_of(sent: &Application) -> String {
     }
 }
 
-pub fn sort_submitted(applications: &mut [Application], order: SubmittedOrder) {
+/// The applications `search` finds, in `order`. `recorded` is in the order they were recorded.
+/// An application keeps only its day, so that order puts the newest first within a day.
+fn submitted(recorded: &[Application], search: &Search, order: SubmittedOrder) -> Vec<Application> {
+    let mut found: Vec<_> = recorded
+        .iter()
+        .rev()
+        .filter(|sent| search.finds_application(sent))
+        .cloned()
+        .collect();
     match order {
-        SubmittedOrder::Latest => applications.sort_by_key(|sent| std::cmp::Reverse(sent.applied_on)),
-        SubmittedOrder::Company => applications
-            .sort_by_cached_key(|sent| (company_of(sent).to_lowercase(), std::cmp::Reverse(sent.applied_on))),
+        SubmittedOrder::Latest => found.sort_by_key(|sent| std::cmp::Reverse(sent.applied_on)),
+        SubmittedOrder::Company => {
+            found.sort_by_cached_key(|sent| (company_of(sent).to_lowercase(), std::cmp::Reverse(sent.applied_on)))
+        }
     }
+    found
 }
 
 /// Which companies the pending list shows.
@@ -348,10 +358,11 @@ pub struct Rows {
     entries: Vec<Entry>,
     /// The pending postings the company filter or the search keeps out.
     filtered_out: Vec<Entry>,
-    /// The applications the search shows.
+    /// Every application, in the order they were recorded.
+    applications: Vec<Application>,
+    /// The applications the search shows, in `submitted_order`.
     submitted: Vec<Application>,
-    /// The applications the search keeps out.
-    submitted_out: Vec<Application>,
+    submitted_order: SubmittedOrder,
     search: Search,
     selected: Option<IndexPath>,
     /// The postings marked to decide together, by link.
@@ -398,7 +409,7 @@ impl Rows {
     }
 
     /// Splits the postings again into those `filter` and the search show and those they keep out,
-    /// and the applications into those the search shows and the rest. A search looks past `filter`,
+    /// and picks the applications the search shows. A search looks past `filter`,
     /// since typing a company's name asks for it even when it is hidden.
     fn refilter(&mut self, filter: &CompanyFilter) {
         let mut all = std::mem::take(&mut self.entries);
@@ -416,9 +427,7 @@ impl Rows {
                     || self.failure_filter.is_none()
                     || self.failures.get(&entry.link).map(|(failure, _)| *failure) == self.failure_filter)
         });
-        let mut sent = std::mem::take(&mut self.submitted);
-        sent.append(&mut self.submitted_out);
-        (self.submitted, self.submitted_out) = sent.into_iter().partition(|sent| search.finds_application(sent));
+        self.submitted = submitted(&self.applications, search, self.submitted_order);
     }
 
     fn shown(&self) -> usize {
@@ -734,7 +743,7 @@ impl ListDelegate for Rows {
             Section::Queue => "The queue is empty. Add to queue sets a posting aside for Run queue.",
             Section::Errors if self.failure_filter.is_some() => "No posting failed this way.",
             Section::Errors => "Maverick applied to every posting you approved, or is still at it.",
-            Section::Submitted if searching && !self.submitted_out.is_empty() => "No application matches the search.",
+            Section::Submitted if searching && !self.applications.is_empty() => "No application matches the search.",
             Section::Submitted => "No applications are recorded yet.",
         };
         ui::serif(message).p_4().text_color(Palette::of(cx).muted)
@@ -767,7 +776,6 @@ pub struct Board {
     database: Option<PathBuf>,
     list: Entity<ListState<Rows>>,
     order: Order,
-    submitted_order: SubmittedOrder,
     filter: CompanyFilter,
     /// The search box over both lists.
     search: Entity<InputState>,
@@ -817,8 +825,9 @@ impl Board {
             section: Section::Pending,
             entries: Vec::new(),
             filtered_out: Vec::new(),
+            applications: Vec::new(),
             submitted: Vec::new(),
-            submitted_out: Vec::new(),
+            submitted_order: SubmittedOrder::Latest,
             search: Search::default(),
             selected: None,
             marked: BTreeSet::new(),
@@ -887,7 +896,6 @@ impl Board {
             database,
             list,
             order: Order::TopScore,
-            submitted_order: SubmittedOrder::Latest,
             made: Vec::new(),
             problem: None,
             focus: cx.focus_handle(),
@@ -1043,7 +1051,7 @@ impl Board {
     /// Shows what the database holds now, keeping the section and the orders.
     pub fn replace(&mut self, data: BoardData, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_breakdowns();
-        let (order, submitted_order) = (self.order, self.submitted_order);
+        let order = self.order;
         let filter = self.filter.clone();
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
@@ -1053,11 +1061,9 @@ impl Board {
             rows.entries = data.entries;
             rows.filtered_out.clear();
             rows.failures = data.failures;
-            rows.submitted = data.applications;
-            rows.submitted_out.clear();
+            rows.applications = data.applications;
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
-            sort_submitted(&mut rows.submitted, submitted_order);
             select_link(list, kept.as_deref(), 0, window, cx);
         });
         self.auto_approve(window, cx);
@@ -1076,10 +1082,7 @@ impl Board {
 
     pub fn application_dates<'a>(&self, cx: &'a App) -> impl Iterator<Item = jiff::civil::Date> + 'a {
         let rows = self.list.read(cx).delegate();
-        rows.submitted
-            .iter()
-            .chain(&rows.submitted_out)
-            .map(|app| app.applied_on)
+        rows.applications.iter().map(|app| app.applied_on)
     }
 
     pub fn open_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
@@ -1147,9 +1150,11 @@ impl Board {
     }
 
     fn set_submitted_order(&mut self, order: SubmittedOrder, window: &mut Window, cx: &mut Context<Self>) {
-        self.submitted_order = order;
+        let filter = self.filter.clone();
         self.list.update(cx, |list, cx| {
-            sort_submitted(&mut list.delegate_mut().submitted, order);
+            let rows = list.delegate_mut();
+            rows.submitted_order = order;
+            rows.refilter(&filter);
             select_row(list, 0, window, cx);
         });
         cx.notify();
@@ -1179,14 +1184,13 @@ impl Board {
 
     /// Shows the postings and applications `search` finds, in the section on screen.
     fn set_search(&mut self, search: Search, window: &mut Window, cx: &mut Context<Self>) {
-        let (order, submitted_order, filter) = (self.order, self.submitted_order, self.filter.clone());
+        let (order, filter) = (self.order, self.filter.clone());
         let reachable = self.outreach.read(cx).reachable();
         self.list.update(cx, |list, cx| {
             let rows = list.delegate_mut();
             rows.search = search;
             rows.refilter(&filter);
             sort(&mut rows.entries, order, &reachable, Timestamp::now());
-            sort_submitted(&mut rows.submitted, submitted_order);
             select_row(list, 0, window, cx);
         });
         cx.notify();
@@ -1790,7 +1794,7 @@ impl Board {
             cx.notify();
             return;
         }
-        let (submitted_order, filter) = (self.submitted_order, self.filter.clone());
+        let filter = self.filter.clone();
         self.list.update(cx, |list, cx| {
             let row = list.selected_index().map_or(0, |ix| ix.row);
             let kept = list.delegate().selected_link();
@@ -1798,11 +1802,10 @@ impl Board {
             for sent in new {
                 rows.entries.retain(|entry| entry.address != sent.address);
                 rows.filtered_out.retain(|entry| entry.address != sent.address);
-                rows.submitted
+                rows.applications
                     .push(Application::submitted_today(&sent.title, &sent.address));
             }
             rows.refilter(&filter);
-            sort_submitted(&mut rows.submitted, submitted_order);
             select_link(list, kept.as_deref(), row, window, cx);
         });
         cx.notify();
@@ -2053,6 +2056,7 @@ impl Board {
             rows.count(Section::Errors),
         );
         let sent = rows.submitted.len();
+        let submitted_order = rows.submitted_order;
         let failure_filter = rows.failure_filter;
         let failures_of = |failure: Failure| {
             rows.all()
@@ -2119,14 +2123,9 @@ impl Board {
             ]
             .into_iter()
             .map(|(order, id, word)| {
-                choice(
-                    id,
-                    format!("Sort by {word}"),
-                    word.to_owned(),
-                    self.submitted_order == order,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.set_submitted_order(order, window, cx)))
-                .into_any_element()
+                choice(id, format!("Sort by {word}"), word.to_owned(), submitted_order == order)
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_submitted_order(order, window, cx)))
+                    .into_any_element()
             })
             .collect(),
         };
@@ -3576,16 +3575,27 @@ mod tests {
             status: ApplicationStatus::Pending,
             notes: None,
         };
-        let mut applications = vec![
+        let recorded = [
             sent(Some(2), "Beta Labs", 3),
             sent(None, "Engineer at Zeta Inc", 9),
             sent(Some(3), "alpha corp", 5),
+            sent(None, "Engineer at Newest Co", 9),
         ];
-        sort_submitted(&mut applications, SubmittedOrder::Latest);
-        let order = |applications: &[Application]| -> Vec<String> { applications.iter().map(company_of).collect() };
-        assert_eq!(order(&applications), ["Zeta Inc", "alpha corp", "Beta Labs"]);
-        sort_submitted(&mut applications, SubmittedOrder::Company);
-        assert_eq!(order(&applications), ["alpha corp", "Beta Labs", "Zeta Inc"]);
+        let companies = |order| -> Vec<String> {
+            submitted(&recorded, &Search::default(), order)
+                .iter()
+                .map(company_of)
+                .collect()
+        };
+        // Of two applications from one day, the one recorded last comes first.
+        assert_eq!(
+            companies(SubmittedOrder::Latest),
+            ["Newest Co", "Zeta Inc", "alpha corp", "Beta Labs"]
+        );
+        assert_eq!(
+            companies(SubmittedOrder::Company),
+            ["alpha corp", "Beta Labs", "Newest Co", "Zeta Inc"]
+        );
     }
 
     fn wait_until(what: &str, reached: impl Fn() -> bool) {
