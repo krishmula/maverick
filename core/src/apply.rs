@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::amazon;
-use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, own_words, refuses_transcript};
+use crate::answers::{Answer, Answers, Kind, Question, Role, Unanswered, own_words, refuses_transcript, yes_or_no};
 use crate::application_answers::sensitive;
 use crate::ashby;
 use crate::eightfold;
@@ -1262,6 +1262,7 @@ where
         if pending.is_empty()
             || (facts.is_empty()
                 && answers.background.is_empty()
+                && answers.rules.is_empty()
                 && answers.standing == Default::default()
                 // A statement rests on nothing the user saved.
                 && pending
@@ -1346,6 +1347,15 @@ where
             let checked = match rivals[i].iter().any(|rival| contains_ignoring_case(&stated, rival)) {
                 false if picked => Err(Refused::NotCovered("two of your saved answers disagree on this".into())),
                 fits => saved.check(&question, &reply, written, fits || has_a_saved_value(&planned[i])),
+            };
+            let opposed = answers
+                .saved_on_work_status(&field.question)
+                .is_some_and(|ours| yes_or_no(&stated).is_some_and(|theirs| theirs != ours));
+            let checked = match opposed {
+                true => Err(Refused::NotCovered(
+                    "the model's answer goes against your saved answer on sponsorship or work authorization".into(),
+                )),
+                false => checked,
             };
             match checked {
                 Ok(()) => {}

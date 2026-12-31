@@ -768,13 +768,13 @@ async fn a_reconstructed_workday_application_is_filled_page_by_page_and_never_su
         "rules": [
             { "any": ["first name"], "answer": "Ada" },
             { "any": ["state"], "answer": "illinois" },
-            { "any": ["worked for"], "answer": "no" },
-            { "any": ["preferred name"], "answer": "no" },
-            { "any": ["which offices"], "answer": "remote" },
-            { "any": ["anything else"], "answer": "Nothing to add." },
+            { "any": ["have you worked for example co before?"], "answer": "no" },
+            { "any": ["i have a preferred name"], "answer": "no" },
+            { "any": ["which offices could you work from?"], "answer": "remote" },
+            { "any": ["anything else we should know?"], "answer": "Nothing to add." },
             { "any": ["when can you start"], "answer": "2027-01-18" },
-            { "any": ["legally able"], "answer": "yes" },
-            { "any": ["how did you hear"], "answer": "linkedin" },
+            { "any": ["are you legally able to work in this country?"], "answer": "yes" },
+            { "any": ["how did you hear about us?"], "answer": "linkedin" },
         ],
         "work": [
             { "title": "Engineer", "company": "Example Robotics", "location": "Springfield", "from": "2023-06" },
@@ -3611,11 +3611,14 @@ async fn answers_given_away_from_the_form_fill_only_the_open_questions() {
         <button type="submit" onclick="presses++; return false">Submit application</button></form>
         <script>window.presses=0; window.writes=[]; addEventListener("input", e => writes.push(e.target.id), true)</script>"#).await;
     page.navigate(&url).await.unwrap();
-    let mut answers: Answers = serde_json::from_value(json!({ "rules": [
-        { "any": ["favorite team"], "answer": "Reds" },
-        { "any": ["i accept the privacy policy"], "answer": "yes" },
-    ]}))
-    .unwrap();
+    // Nothing here gives a model anything to answer from, so none is asked.
+    let mut answers = Answers {
+        given: vec![Given {
+            question: "Favorite team".into(),
+            answer: "Reds".into(),
+        }],
+        ..Answers::default()
+    };
     let (_, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
     print_outcomes(&report.outcomes);
     let asked: Vec<_> = report.open_questions();
@@ -3841,8 +3844,8 @@ async fn ashby_questions_missing_from_the_description_are_answered_or_reported()
     let answers: Answers = serde_json::from_value(json!({
         "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
         "rules":[
-            {"any":["office"],"answer":"yes"},
-            {"any":["veteran"],"answer":"I am not a protected veteran"},
+            {"any":["can you work from the office?"],"answer":"yes"},
+            {"any":["veteran status"],"answer":"I am not a protected veteran"},
             {"any":["which days"],"answer":"Monday"}
         ]
     }))
@@ -3906,7 +3909,7 @@ async fn a_scan_sees_radio_buttons_hidden_behind_their_labels() {
     .await;
     let answers: Answers = serde_json::from_value(json!({
         "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
-        "rules":[{"any":["veteran"],"answer":"I am not a protected veteran"}]
+        "rules":[{"any":["veteran status"],"answer":"I am not a protected veteran"}]
     }))
     .unwrap();
     page.navigate(&url).await.unwrap();
@@ -4024,7 +4027,7 @@ async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
     .await;
     let answers: Answers = serde_json::from_value(json!({
         "name":"Ada Example", "email":"ada@example.com","phone":"5550100","resume":"/nowhere/Ada.pdf",
-        "rules":[{"any":["question"],"answer":"Asian: South Asian"}]
+        "rules":[{"any":(1..=12).map(|i| format!("Question {i}")).collect::<Vec<_>>(),"answer":"Asian: South Asian"}]
     }))
     .unwrap();
     let described = ashby::form(&json!({"data":{"jobPosting":{"title":"Engineer",
@@ -4305,7 +4308,7 @@ async fn an_oracle_step_is_read_once_drawn_and_its_address_goes_in_as_one() {
         "name": "Ada Example", "email": "ada@example.com", "phone": "+12175550123",
         "address": { "street": "1 Main Street", "city": "Springfield", "region": "Illinois",
                      "postal_code": "62701", "country": "United States of America" },
-        "rules": [{ "any": ["pay range"], "answer": "80,000 - 109,000" }, { "any": ["wizard"], "answer": "No" }],
+        "rules": [{ "any": ["pay range"], "answer": "80,000 - 109,000" }, { "any": ["are you a wizard?"], "answer": "No" }],
     }))
     .unwrap();
     let (_, report) = generic::fill_with(&page, &answers, &PressTheButton).await.unwrap();
