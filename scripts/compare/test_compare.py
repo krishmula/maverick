@@ -22,10 +22,14 @@ class Regressions(unittest.TestCase):
         self.assertEqual(regressions(form(NAME, DEGREE), form(NAME)), {"Degree": "no longer listed"})
 
     def test_a_second_try_does_not_hide_a_failed_first_one(self):
-        new = form(NAME, ("Degree", "filled", "model", "Master's Degree"))
-        self.assertIn("Degree", regressions(form(NAME, DEGREE), new))
-        new = form(NAME, DEGREE, first_try_failures=[["Degree", "no option"]])
-        self.assertEqual(regressions(form(NAME, DEGREE), new), {"Degree": "no option"})
+        for by in ("standard", "model"):
+            new = form(NAME, ("Degree", "filled", by, "Master's Degree"), first_try_failures=[["Degree", "no option"]])
+            self.assertEqual(regressions(form(NAME, DEGREE), new), {"Degree": "no option"})
+
+    def test_an_answer_the_model_gives_now_counts_as_the_same_answer(self):
+        saved, model = (form(("LinkedIn", "filled", by, "ada")) for by in ("standard", "model"))
+        self.assertEqual(regressions(saved, model), {})
+        self.assertEqual(regressions(model, form(("LinkedIn", "failed", "", "empty"))), {"LinkedIn": "failed: empty"})
 
     def test_a_question_only_the_new_version_lists_must_go_in_too(self):
         failed = ("Degree", "failed", "", "no option")

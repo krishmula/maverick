@@ -46,7 +46,7 @@ jobs:
       - name: Test the workspace
         run: cargo test --workspace --locked
       - name: Test the release comparison
-        run: cd scripts/compare && python3 -m unittest test_compare
+        run: cd scripts/compare && python3 -m unittest test_compare test_stand_in
       - name: Install Chrome for Testing
         run: npx --yes @puppeteer/browsers install chrome@158.0.8127.88 --path "$HOME/.cache/puppeteer"
       - name: Fill the test pages in Chrome
