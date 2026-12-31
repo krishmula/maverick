@@ -708,11 +708,11 @@ impl Store {
             .collect()
     }
 
-    /// Every application, in sheet order.
+    /// Every application, in the order they were recorded.
     pub fn applications(&self) -> Result<Vec<Application>, StoreError> {
-        let mut select = self.db.prepare(
-            "SELECT sheet_row, role, link, applied_on, status, notes FROM applications ORDER BY sheet_row, id",
-        )?;
+        let mut select = self
+            .db
+            .prepare("SELECT sheet_row, role, link, applied_on, status, notes FROM applications ORDER BY id")?;
         select
             .query_map([], |row| {
                 Ok(Application {
