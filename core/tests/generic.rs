@@ -981,7 +981,7 @@ async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
     let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let mut answers = sample_answers();
     answers.facts.push("On a student visa.".into());
-    for (part, answer) in [("relocate", "yes"), ("new york", "no")] {
+    for (part, answer) in [("relocate", "yes"), ("new york", "no"), ("sponsor", "yes")] {
         answers.rules.push(Rule {
             any: vec![part.into()],
             not: vec![],
@@ -1014,8 +1014,23 @@ async fn an_answer_nothing_saved_supports_never_reaches_the_form() {
             1,
             "your decision",
         ),
-        // Two saved answers disagree, so no model is asked to pick one.
-        ("Would you relocate to New York?", None, 0, "they differ"),
+        // Two saved answers disagree, so the model's pick of one is refused.
+        (
+            "Would you relocate to New York?",
+            Some(yes(Asks::Preference, &["A1", "A2"], None)),
+            1,
+            "disagree",
+        ),
+        // The saved answer is yes. A wrong no could end the application.
+        (
+            "Will our company need to sponsor you?",
+            Some(ModelAnswer {
+                answer: Some("No".into()),
+                ..yes(Asks::Fact, &["F1"], None)
+            }),
+            1,
+            "goes against your saved answer",
+        ),
     ] {
         let form = Form {
             job: "Engineer".into(),
@@ -1507,7 +1522,7 @@ async fn the_model_picks_a_row_when_a_search_list_spells_the_answer_another_way(
     let (_bridge, page, _scratch) = attach_mock(|_, _| json!({"result":{"value":{"fields":[]}}})).await;
     let mut answers: Answers = serde_json::from_value(json!({
         "name": "Ada Example", "email": "ada@example.com", "phone": "+1 555 0100",
-        "rules": [{ "any": ["how did you hear"], "answer": "LinkedIn" }],
+        "rules": [{ "any": ["how did you hear about us"], "answer": "LinkedIn" }],
     }))
     .unwrap();
     answers.facts.push("Found this job on LinkedIn.".into());

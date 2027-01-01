@@ -1101,7 +1101,7 @@ impl Answers {
         let decision = question.decision();
         let unshared = question.asks_about_transcript() && !self.standing.share_transcript;
         if decision.is_some() || unshared && question.kind != Kind::File || question.needs_the_whole_question() {
-            let decided = self.whole_question_rule(own_words(&question.title));
+            let decided = self.rule_answer(own_words(&question.title)).ok().flatten();
             let Some(decision) = decision else {
                 let open = match unshared {
                     true => Unanswered::NeedsUser,
@@ -1138,7 +1138,7 @@ impl Answers {
             }
             (Kind::Email | Kind::Phone, _) => {
                 let title = own_words(&question.title);
-                if let Some(answer) = self.whole_question_rule(title) {
+                if let Some(answer) = self.rule_answer(title).ok().flatten() {
                     return question.kind.answer_from(answer);
                 }
                 if asks_about_another_person(title) {
@@ -1414,7 +1414,8 @@ impl Answers {
             .any(|(question, answer)| refuses_transcript(question, answer))
     }
 
-    /// The answer every matching rule agrees on, if any rule matches.
+    /// The user's saved answer to exactly this question. One that only shares words with a saved
+    /// question goes to a model, which reads all of it and gets the saved answers.
     fn rule_answer(&self, title: &str) -> Result<Option<&str>, Unanswered> {
         let mut matching = self.rule_answers(title).into_iter();
         let Some(first) = matching.next() else {
@@ -1427,26 +1428,50 @@ impl Answers {
         }
     }
 
-    /// The answer of a rule that holds the whole of `title`, which is the user's own decision on it.
-    fn whole_question_rule(&self, title: &str) -> Option<&str> {
-        let title = normalized(title);
-        self.rule_answer(&title).ok().flatten().filter(|_| {
-            self.rules.iter().any(|rule| {
-                rule.any.iter().any(|phrase| normalized(phrase) == title)
-                    && !rule.not.iter().any(|phrase| title.contains(&normalized(phrase)))
-            })
-        })
-    }
-
-    /// The answer of each rule that covers `title`.
+    /// The answer of each rule that holds the whole of `title`.
     pub(crate) fn rule_answers(&self, title: &str) -> Vec<&str> {
-        let title = normalized(title);
-        let holds = |phrases: &[String]| phrases.iter().any(|phrase| title.contains(&normalized(phrase)));
+        let whole = |text: &str| normalized(text).trim_end_matches(['*', ' ', ':', '?', '.']).to_owned();
+        let title = whole(title);
         self.rules
             .iter()
-            .filter(|rule| holds(&rule.any) && !holds(&rule.not))
+            .filter(|rule| rule.any.iter().any(|phrase| whole(phrase) == title))
             .map(|rule| rule.answer.as_str())
             .collect()
+    }
+
+    /// What the user saved about sponsorship or work authorization, when `question` shares its
+    /// words. It answers nothing: it only holds a model's answer that says the opposite, since a
+    /// wrong one can end an application.
+    pub(crate) fn saved_on_work_status(&self, question: &Question) -> Option<bool> {
+        if question.needs_the_whole_question() {
+            return None;
+        }
+        let title = normalized(own_words(&question.title));
+        let holds = |phrases: &[String]| phrases.iter().any(|phrase| title.contains(&normalized(phrase)));
+        let about_status = |rule: &&Rule| {
+            rule.any.iter().any(|phrase| {
+                let phrase = normalized(phrase);
+                phrase.contains("sponsor") || phrase.contains("authorized to work")
+            })
+        };
+        let mut saved = self
+            .rules
+            .iter()
+            .filter(about_status)
+            .filter(|rule| holds(&rule.any) && !holds(&rule.not))
+            .filter_map(|rule| yes_or_no(&rule.answer));
+        let first = saved.next()?;
+        saved.all(|other| other == first).then_some(first)
+    }
+}
+
+/// The yes or no that `text` is or opens with, such as "Yes, I will need sponsorship".
+pub(crate) fn yes_or_no(text: &str) -> Option<bool> {
+    let text = normalized(text);
+    match text.split(|c: char| !c.is_alphanumeric()).next()? {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
     }
 }
 
@@ -2282,7 +2307,7 @@ mod tests {
     fn a_question_with_a_condition_goes_past_a_rule_about_a_few_of_its_words() {
         let prompt = "Will you now or in the future require employment visa sponsorship (e.g., H-1B, OPT, CPT etc.)?";
         let mut a = answers();
-        a.rules[1].any = vec!["require employment visa sponsorship".into()];
+        a.rules[1].any = vec![prompt.into()];
         assert_eq!(a.answer(&asked(prompt, Kind::YesNo)), Ok(Answer::YesNo(true)));
         // Whether the condition matters takes reading, so a model gets each of these with the rule.
         for note in [
@@ -2293,6 +2318,7 @@ mod tests {
             let q = asked(&format!("{prompt} {note}"), Kind::YesNo);
             assert_eq!(a.answer(&q), Err(Unanswered::NoRule), "{note}");
         }
+        a.rules[1].any = vec!["require employment visa sponsorship".into()];
         let q = asked(
             prompt,
             Kind::Choice {
@@ -2381,7 +2407,8 @@ mod tests {
                     title: title.into(),
                     ..q.clone()
                 }),
-                Ok(Answer::YesNo(true))
+                Err(Unanswered::NoRule),
+                "{title}"
             );
         }
     }
@@ -2682,12 +2709,15 @@ mod tests {
                 "resume": "/tmp/ada.pdf",
                 "location": "Springfield, Illinois",
                 "rules": [
-                    { "any": ["linkedin"], "answer": "https://linkedin.example/ada" },
-                    { "any": ["sponsor"], "not": ["without"], "answer": "yes" },
-                    { "any": ["authorized to work"], "not": ["sponsor"], "answer": "yes" },
-                    { "any": ["start date"], "answer": "2027-01-18" },
-                    { "any": ["how did you hear"], "answer": "linkedin" },
-                    { "any": ["website"], "answer": "https://ada.example" },
+                    { "any": ["linkedin", "linkedin profile url", "linkedin member?", "linkedin join date",
+                        "website or linkedin"], "answer": "https://linkedin.example/ada" },
+                    { "any": ["sponsor", "will you now or in the future require sponsorship"],
+                        "not": ["without"], "answer": "yes" },
+                    { "any": ["authorized to work", "are you authorized to work in the us?"],
+                        "not": ["sponsor"], "answer": "yes" },
+                    { "any": ["earliest start date", "what is your earliest start date?"], "answer": "2027-01-18" },
+                    { "any": ["how did you hear about us?"], "answer": "linkedin" },
+                    { "any": ["website", "website or linkedin"], "answer": "https://ada.example" },
                     { "any": ["legal name"], "answer": "Ada Byron Example" }
                 ]
             }"#,
@@ -2903,6 +2933,45 @@ mod tests {
             ask("Can you work in the US without sponsorship?", Kind::YesNo),
             Err(Unanswered::NoRule)
         );
+    }
+
+    #[test]
+    fn a_question_that_only_shares_words_with_a_saved_one_goes_to_a_model() {
+        let mut a = answers();
+        a.rules.push(Rule {
+            any: vec!["phone".into()],
+            not: Vec::new(),
+            answer: "+1 555 0100".into(),
+        });
+        let answer = |title: &str| a.answer(&asked(title, Kind::Text));
+        for title in [
+            "Please write out how your name is pronounced phonetically to share with the hiring team.",
+            "How did you hear about us, and what did you know about the company?",
+            "Which LinkedIn post brought you here?",
+        ] {
+            assert_eq!(answer(title), Err(Unanswered::NoRule), "{title}");
+        }
+        assert_eq!(answer("Phone: *"), Ok(Answer::Text("+1 555 0100".into())));
+    }
+
+    #[test]
+    fn a_saved_answer_on_work_status_covers_every_wording_but_one_with_a_condition() {
+        let a = answers();
+        let saved = |title: &str| a.saved_on_work_status(&asked(title, Kind::YesNo));
+        assert_eq!(saved("Would you need us to sponsor you?"), Some(true));
+        assert_eq!(saved("Are you legally authorized to work in Canada?"), Some(true));
+        let any_employer =
+            "Are you legally authorized to work in the United States for any US employer now and in the future?";
+        assert_eq!(saved(any_employer), Some(true));
+        assert_eq!(saved("Can you work in the US without sponsorship?"), None);
+        assert_eq!(
+            saved("Have you ever organized a sponsor-free event before 2020 on a visa?"),
+            None
+        );
+        assert_eq!(saved("Do you have a website?"), None);
+        assert_eq!(yes_or_no("Yes, I will need it"), Some(true));
+        assert_eq!(yes_or_no("No"), Some(false));
+        assert_eq!(yes_or_no("Not sure"), None);
     }
 
     #[test]

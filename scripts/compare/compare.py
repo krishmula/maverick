@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fills the same live forms with the released version and with this one, and names every saved
+"""Fills the same live forms with the released version and with this one, and names every
 answer that used to go in at the first try and no longer does. Nothing is ever submitted.
 
     scripts/compare/compare.py              compare this commit with the latest release
@@ -9,13 +9,15 @@ answer that used to go in at the first try and no longer does. Nothing is ever s
     --postings FILE       use these postings, one address per line, instead of recent ones
     --accept "School"     let one question change, for a change made on purpose
 
-The applicant is made up. No model is asked, so the same form gives the same result each time.
+The applicant is made up. A stand-in answers for the model (see stand_in.py), so the same form gives
+the same result each time. Whether a real model picks the right answer is not tested here.
 """
 
 import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -44,15 +46,15 @@ PDF = (
 
 
 def fields_of(line):
-    """Each question of one filled form, by title and its place among equal titles, with whether the
-    saved answer went in at the first try, and what happened when it did not."""
+    """Each question of one filled form, by title and its place among equal titles, with whether an
+    answer went in at the first try, and what happened when it did not."""
     failed = dict(line.get("first_try_failures", []))
     seen, fields = Counter(), {}
     for field in line.get("fields", []):
         # Versions before 1.5.0 cut a title at 160 characters.
         title = " ".join(field["title"][:150].split())
         seen[title] += 1
-        first = field["result"] == "filled" and field["by"] == "standard" and field["title"] not in failed
+        first = field["result"] == "filled" and field["title"] not in failed
         why = failed.get(field["title"]) or f"{field['result']}: {field['said']}"
         fields[(title, seen[title])] = (first, field["result"] == "failed" or field["title"] in failed, why)
     return fields
@@ -167,7 +169,7 @@ def chrome(folder):
 
 
 class Fills:
-    """Fills lists of postings with either version, from a home without settings or a model."""
+    """Fills lists of postings with either version, from a home without settings, with a stand-in for the model."""
 
     def __init__(self, folder, binaries):
         self.folder, self.binaries, self.runs = folder, binaries, 0
@@ -187,7 +189,11 @@ class Fills:
             self.runs += 1
             run = self.folder / f"{self.runs}-{version}"
         home = run / "home"
-        home.mkdir(parents=True)
+        # Maverick looks in this folder first, so no real model is reached.
+        claude = home / ".local/bin/claude"
+        claude.parent.mkdir(parents=True)
+        claude.write_text(f'#!/bin/bash\nexec {shlex.join([sys.executable, str(HERE / "stand_in.py")])}\n')
+        claude.chmod(0o755)
         (run / "postings.txt").write_text("\n".join(postings))
         binary, source = self.binaries[version]
         # Built from nothing, so that no variable that submits or uses the real browser gets in.
@@ -211,6 +217,8 @@ class Fills:
             self.broken = f"the {version} version could not fill anything, which says nothing about it: {run}/log.txt"
         if any("sent" in line for line in lines):
             self.broken = f"a form was sent, which must never happen: {out}"
+        if problem := next((line["model_problem"] for line in lines if line.get("model_problem")), None):
+            self.broken = f"the stand-in for the model failed with the {version} version: {problem}"
         return {line["posting"]: line for line in lines}
 
     def both(self, postings):
