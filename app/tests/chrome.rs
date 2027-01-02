@@ -4392,3 +4392,1234 @@ async fn an_oracle_submit_counts_once_the_site_lists_the_job() {
     };
     tokio::join!(check("42", true), check("41", false));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_selects_the_phone_code_before_typing_the_number() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch_with_args(
+        "data:text/html,<title>First</title>",
+        |_| Vec::new(),
+        &[
+            "--no-proxy-server",
+            "--host-resolver-rules=MAP careers.example.test 127.0.0.1, MAP * ~NOTFOUND",
+        ],
+    );
+    let fixture = r#"<title>Fixture</title>
+    <code hidden id="pcsx-data">{"domain":"example.test"}</code>
+    <script type="application/json" src="/gen/js/pcsxPwa.example.js"></script>
+    <fieldset><legend id="contact_phone_legend">Mobile Phone</legend>
+    <div id="contact_phone-country-code">
+      <input role="combobox" aria-label="Country code" aria-controls="codes" aria-expanded="false" value="(+91) India">
+    </div>
+    <input id="contact_phone" type="text">
+    </fieldset>
+    <script>
+    window.fetch = async () => ({ok:true, status:200, json: async () => ({status:200,data:{fields:[]}})});
+    const code = document.querySelector('[role=combobox]');
+    code.onclick = () => {
+        code.setAttribute('aria-expanded','true');
+        code.insertAdjacentHTML('afterend','<div id="codes" role="listbox"><button role="option">(+1) Canada</button><button role="option">(+1) United States</button></div>');
+        document.getElementById('codes').onclick = e => {
+            code.value = e.target.textContent;
+            code.setAttribute('aria-expanded','false');
+            document.getElementById('codes').remove();
+        };
+    };
+    document.getElementById('contact_phone').oninput = () => { window.codeAtInput = code.value; };
+    </script>"#;
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    // Recent browsers upgrade HTTP even when the hostname resolves to loopback.
+    // Fulfill just this fixture's document requests inside the isolated tab.
+    let form = "https://careers.example.test/careers/apply";
+    let body = page.evaluate(&format!("btoa({})", json!(fixture))).await.unwrap();
+    page.send(
+        "Fetch.enable",
+        json!({"patterns":[{"urlPattern":format!("{form}*"),"resourceType":"Document"}]}),
+    )
+    .await
+    .unwrap();
+    let open = async |suffix: &str| {
+        let mut events = bridge.events();
+        let url = format!("{form}{suffix}");
+        let serve = async {
+            while let Ok(event) = events.recv().await {
+                if event.method == "Fetch.requestPaused" {
+                    assert_eq!(event.params["request"]["url"], url);
+                    page.send(
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId":event.params["requestId"], "responseCode":200,
+                            "responseHeaders":[{"name":"Content-Type","value":"text/html"}], "body":body
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    return;
+                }
+            }
+        };
+        let (loaded, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(page.navigate(&url), serve)
+        })
+        .await
+        .unwrap();
+        loaded.unwrap();
+    };
+    open("?pid=123").await;
+    let answers = Answers {
+        phone: "+1 415 555 0100".into(),
+        ..Answers::default()
+    };
+    let (system, report) = System::Generic
+        .fill_resolved(&page, &answers, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(system, System::Eightfold);
+    assert_eq!(page.evaluate("window.codeAtInput").await.unwrap(), "(+1) United States");
+    assert_eq!(
+        page.evaluate("document.getElementById('contact_phone').value")
+            .await
+            .unwrap(),
+        "4155550100"
+    );
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_explains_a_disabled_submit_and_waits_for_a_late_button() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let url = serve(r#"<title>Apply</title>
+      <div id="salary_error">Enter a salary</div>
+      <button disabled data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>"#).await;
+    let page = open_page(&bridge, tabs[0].connection, &url).await;
+    let sent = System::Eightfold.submit(&page).await.unwrap();
+    assert!(
+        matches!(sent, Sent::Unconfirmed(ref why) if why.contains("Enter a salary")),
+        "{sent:?}"
+    );
+    page.evaluate("document.getElementById('salary_error').remove(); setTimeout(()=>document.querySelector('button').disabled=false, 250); true").await.unwrap();
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_only_retries_a_rejected_form_after_the_answer_changes() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let url = serve(r#"<title>Apply</title>
+      <label id="salary_label" for="salary">Salary</label><input type="number" id="salary" required min="100" value="10"><input id="other">
+      <button data-test-id="submitApplicationButton">Submit</button>
+      <script>
+      window.presses=0;
+      document.querySelector("button").onclick=()=>{
+          presses++;
+          if (salary.value === "200") document.body.innerHTML='<div id="form-submission-success-message">Sent</div>';
+          else document.body.insertAdjacentHTML('beforeend','<div id="salary_error">Invalid salary</div>');
+      };
+      </script>"#).await;
+    let page = open_page(&bridge, tabs[0].connection, &url).await;
+    let submit = async || System::Eightfold.submit(&page).await.unwrap();
+    assert!(matches!(submit().await, Sent::Unconfirmed(_)));
+    assert_eq!(page.evaluate("presses").await.unwrap(), 0);
+    page.evaluate("salary.value='150'").await.unwrap();
+    assert!(matches!(submit().await, Sent::Unconfirmed(_)));
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    page.evaluate("document.getElementById('salary_error').remove(); other.value='changed'; true")
+        .await
+        .unwrap();
+    assert!(matches!(submit().await, Sent::Unconfirmed(_)));
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    page.evaluate("salary.value='200'").await.unwrap();
+    assert_eq!(submit().await, Sent::Confirmed);
+    assert_eq!(submit().await, Sent::Confirmed);
+    assert_eq!(page.evaluate("presses").await.unwrap(), 2);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_checks_new_questions_and_visible_receipts_before_submit() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let url = serve(r#"<title>Apply</title>
+      <div hidden id="form-submission-success-message">Thank you</div>
+      <fieldset><legend id="consent_legend" class="required-field">Consent</legend>
+      <input type="checkbox" id="consent" aria-required="true"></fieldset>
+      <button data-test-id="submitApplicationButton" onclick="window.presses++; document.querySelector('div').hidden=false">Submit</button>
+      <script>window.presses=0;</script>"#).await;
+    let page = open_page(&bridge, tabs[0].connection, &url).await;
+    assert!(matches!(
+        System::Eightfold.submit(&page).await.unwrap(),
+        Sent::Unconfirmed(_)
+    ));
+    assert_eq!(page.evaluate("presses").await.unwrap(), 0);
+    page.evaluate("consent.checked=true").await.unwrap();
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_does_not_press_twice_while_a_code_is_pending() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let url = serve(r#"<title>Apply</title>
+      <button data-test-id="submitApplicationButton" onclick="window.presses++; this.textContent='Verification code'">Submit</button>
+      <script>window.presses=0;</script>"#).await;
+    let page = open_page(&bridge, tabs[0].connection, &url).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            System::Eightfold.submit(&page).await.unwrap(),
+            Sent::Unconfirmed(_)
+        ));
+        assert_eq!(page.evaluate("presses").await.unwrap(), 1);
+    }
+    page.detach().await.unwrap();
+}
+
+/// A Acme-like Eightfold site at `https://fixture.eightfold.ai` that shows the form only to a
+/// signed-in browser. Its session is the browser's, so a sign-in in one tab holds for each tab.
+struct SignedInSite {
+    signed_in: Arc<std::sync::atomic::AtomicBool>,
+    /// The questions requests the pages made, in order.
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl SignedInSite {
+    /// Answers every request to the site from the tabs of `bridge`, once each tab enabled `Fetch`.
+    fn serve(bridge: &Arc<Bridge>) -> Self {
+        use std::sync::atomic::Ordering;
+        let site = Self {
+            signed_in: Arc::new(AtomicBool::new(false)),
+            asked: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let (signed_in, asked, bridge) = (site.signed_in.clone(), site.asked.clone(), bridge.clone());
+        let mut events = bridge.events();
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if event.method != "Fetch.requestPaused" {
+                    continue;
+                }
+                let url = event.params["request"]["url"].as_str().unwrap_or_default().to_owned();
+                let path = url.trim_start_matches("https://fixture.eightfold.ai");
+                let pid = path
+                    .split("pid=")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('&')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let (status, kind, body) = if url.starts_with("https://accounts.google.com/") {
+                    let html = r#"<!doctype html><h1>Choose an account</h1>
+                        <div role="link" data-identifier="other@example.org" onclick="window.picked='wrong'">Other</div>
+                        <div role="link" data-identifier="Ada@Example.org" onclick="if(event.isTrusted)selectMe()">Ada</div>
+                        <script>
+                        let mode = location.search.slice(1);
+                        function returning() {
+                            document.body.innerHTML = "<h1>You're signing back in to eightfold.ai</h1><p>" +
+                                (mode === "wrong" ? "other@example.org" : "ada@example.org") + "</p>" +
+                                (mode === "consent" ? "<p>Requests access to your files</p>" : "") +
+                                '<button>Cancel</button><button onclick="selectMe()">Continue</button>';
+                        }
+                        if (location.pathname === '/signin/oauth/id') returning();
+                        const row = document.querySelector('[data-identifier^=Ada]');
+                        if (mode === "duplicate") document.body.append(row.cloneNode(true));
+                        if (mode === "missing") row.remove();
+                        function selectMe() {
+                          window.picked = "picked";
+                          if (mode === "popup") { history.replaceState(null, "", "/signin/oauth/id?back"); mode="back"; returning(); return; }
+                          if (mode === "back") opener.postMessage("selected", "https://fixture.eightfold.ai");
+                          if (mode === "ok") location.replace("https://fixture.eightfold.ai/candidate/return");
+                        }
+                        </script>"#;
+                    (200, "text/html", html.to_string())
+                } else if path == "/candidate/return" {
+                    signed_in.store(true, Ordering::SeqCst);
+                    (
+                        200,
+                        "text/html",
+                        "<script>location.replace('/careers/apply?pid=4')</script>".into(),
+                    )
+                } else if path.starts_with("/candidate/session") {
+                    signed_in.store(true, Ordering::SeqCst);
+                    (200, "application/json", r#"{"status":200}"#.to_owned())
+                } else if path.starts_with("/api/application/v2/questions") {
+                    asked.lock().unwrap().push(path.to_owned());
+                    let logged_out = path.contains("user_mode=logged_out_candidate");
+                    if logged_out || !signed_in.load(Ordering::SeqCst) {
+                        (
+                            401,
+                            "application/json",
+                            r#"{"status":401,"error":{"message":"Login required"}}"#.to_owned(),
+                        )
+                    } else {
+                        let questions = json!({"status": 200, "data": {
+                            "fields": [{"questions": [{"questionId": "firstname", "type": "text", "required": true}]}],
+                            "positions": [{"name": "Network Engineer", "locations": ["Denver"]}],
+                        }});
+                        (200, "application/json", questions.to_string())
+                    }
+                } else if path.starts_with("/api/apply/v2/jobs/") {
+                    (
+                        200,
+                        "application/json",
+                        r#"{"job_description":"Runs networks."}"#.to_owned(),
+                    )
+                } else if path.starts_with("/careers/apply") {
+                    let page = SIGNED_IN_SITE
+                        .replace("SIGNED", &signed_in.load(Ordering::SeqCst).to_string())
+                        .replace("PID", &pid);
+                    (200, "text/html", page)
+                } else {
+                    (404, "text/plain", "Not found".to_owned())
+                };
+                let fulfill = Command::Debug {
+                    tab_id: event.tab_id,
+                    command: "Fetch.fulfillRequest".into(),
+                    params: json!({
+                        "requestId": event.params["requestId"],
+                        "responseCode": status,
+                        "responseHeaders": [{"name": "Content-Type", "value": kind}],
+                        "body": base64::engine::general_purpose::STANDARD.encode(body),
+                    }),
+                };
+                let _ = bridge.request(event.connection, &fulfill).await;
+            }
+        });
+        site
+    }
+
+    /// A background tab whose requests to the site the site answers.
+    async fn tab(bridge: &Arc<Bridge>, connection: bridge::ConnectionId) -> Page {
+        let page = Page::attach(bridge.clone(), &background_tab(bridge, connection).await)
+            .await
+            .unwrap();
+        page.send(
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "https://fixture.eightfold.ai/*"}, {"urlPattern":"https://accounts.google.com/*"}]}),
+        )
+        .await
+        .unwrap();
+        page
+    }
+}
+
+/// Its application, as the site renders it: the form for a signed-in browser, else a sign-in.
+/// A signed-in page still offers to sign in with LinkedIn, to link a profile.
+const SIGNED_IN_SITE: &str = r#"<!doctype html><title>Apply</title><div id="root"></div>
+<script>
+const ask = (mode) => fetch(`/api/application/v2/questions?domain=fixture.com&pids=PID&user_mode=${mode}`, { credentials: "include" });
+const form = () => { document.getElementById("root").innerHTML = '<button>Sign in with LinkedIn</button><div><label id="Contact_Information_firstname_label" class="required-field">First Name</label><input id="Contact_Information_firstname"></div>'; };
+const wall = () => { document.getElementById("root").innerHTML = '<p>You need to be logged in to apply.</p><button>Sign in with email</button><button onclick="signInHere()">Sign in using Google</button>'; };
+// Signs in without loading the page again, as a sign-in in a dialog does.
+window.signInHere = async () => {
+    if (PID === 8) {
+        window.addEventListener("message", async e => {
+            if (e.origin !== "https://accounts.google.com" || e.data !== "selected") return;
+            await fetch("/candidate/session"); await ask("logged_in_candidate"); form();
+        });
+        const popup = window.open("about:blank", "_blank");
+        popup.document.title = "Account window";
+        return;
+    }
+    if (PID === 9 || PID === 10) {
+        location.href = "https://accounts.google.com/signin/oauth/id?" + (PID === 9 ? "wrong" : "consent");
+        return;
+    }
+    if (PID >= 4) {
+        const path = PID === 7 ? "challenge/pwd" : "accountchooser";
+        const mode = ["ok", "duplicate", "missing", "challenge"][PID - 4];
+        location.href = "https://accounts.google.com/v3/signin/" + path + "?" + mode;
+        return;
+    }
+    if (PID === 3) {
+        sessionStorage.attempts = Number(sessionStorage.attempts || 0) + 1;
+        history.pushState(null, "", "/candidate/login");
+        return;
+    }
+    await fetch("/candidate/session"); await ask("logged_in_candidate"); form(); return true; };
+(async () => { if (SIGNED) { await ask("logged_in_candidate"); form(); } else { await ask("logged_out_candidate"); wall(); } })();
+</script>"#;
+
+/// Two Acme applications behind one sign-in. The first tab signs in without loading again, so it
+/// holds the request its page made while signed out. The second tab still shows the sign-in from
+/// before. Both fill, from the questions of the signed-in session.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_forms_go_on_with_the_session_a_sign_in_left() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch_with_args(
+        "data:text/html,<title>First</title>",
+        |_| Vec::new(),
+        &[
+            "--no-proxy-server",
+            "--host-resolver-rules=MAP fixture.eightfold.ai 127.0.0.1, MAP * ~NOTFOUND",
+        ],
+    );
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let connection = tabs[0].connection;
+    let site = SignedInSite::serve(&bridge);
+    let answers = Answers {
+        name: "Ada Example".into(),
+        ..Answers::default()
+    };
+    let shows_wall = "document.body.innerText.includes('need to be logged in')";
+    let walled = async |pid: u32| {
+        let page = SignedInSite::tab(&bridge, connection).await;
+        page.navigate(&format!("https://fixture.eightfold.ai/careers/apply?pid={pid}"))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while page.evaluate(shows_wall).await.unwrap() != true {
+            assert!(std::time::Instant::now() < deadline, "the sign-in shows");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        page
+    };
+    let (first, second) = (walled(1).await, walled(2).await);
+
+    // A tab nobody signed in from asks again after a fresh load, and stops at the sign-in.
+    let mut elsewhere = answers.clone();
+    elsewhere.eightfold_google_sites.push("another.eightfold.ai".into());
+    let refused = System::Eightfold.fill(&second, &elsewhere).await;
+    assert!(matches!(refused, Err(FillError::SignIn(_))), "{refused:?}");
+
+    let mut google = answers.clone();
+    google.eightfold_google_sites.push("fixture.eightfold.ai".into());
+    let cancelled = walled(3).await;
+    for _ in 0..2 {
+        let result = System::Eightfold.fill(&cancelled, &google).await;
+        assert!(matches!(result, Err(FillError::SignIn(_))), "{result:?}");
+        assert_eq!(cancelled.evaluate("sessionStorage.attempts").await.unwrap(), "1");
+        cancelled
+            .navigate("https://fixture.eightfold.ai/careers/apply?pid=3")
+            .await
+            .unwrap();
+    }
+    let mut handed_back = google.clone();
+    handed_back.handed_back = true;
+    for _ in 0..2 {
+        let result = System::Eightfold.fill(&cancelled, &handed_back).await;
+        assert!(matches!(result, Err(FillError::SignIn(_))));
+        assert_eq!(cancelled.evaluate("sessionStorage.attempts").await.unwrap(), "2");
+        cancelled
+            .navigate("https://fixture.eightfold.ai/careers/apply?pid=3")
+            .await
+            .unwrap();
+    }
+    cancelled.detach().await.unwrap();
+    let filled_first = |report: &Report, page_value: serde_json::Value| {
+        assert_eq!(page_value, "Ada", "{report:?}");
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.title == "First Name" && matches!(outcome.result, FieldResult::Filled { .. })),
+            "{report:?}"
+        );
+    };
+    let first_name = "document.getElementById('Contact_Information_firstname').value";
+    let report = System::Eightfold.fill(&first, &google).await.unwrap();
+    filled_first(&report, first.evaluate(first_name).await.unwrap());
+
+    // The second tab still shows the sign-in from before, and the session holds for it too.
+    assert_eq!(second.evaluate(shows_wall).await.unwrap(), true);
+    let report = System::Eightfold.fill(&second, &answers).await.unwrap();
+    filled_first(&report, second.evaluate(first_name).await.unwrap());
+    let asked = site.asked.lock().unwrap().clone();
+    assert!(
+        asked
+            .iter()
+            .any(|path| path.contains("pids=2&user_mode=logged_in_candidate")),
+        "{asked:?}"
+    );
+    first.detach().await.unwrap();
+    second.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_selects_google_in_the_window_opened_by_the_application() {
+    let mut run = launch_eightfold_fixture();
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| !tabs.is_empty()).await;
+    let site = SignedInSite::serve(&run.bridge);
+    let page = SignedInSite::tab(&run.bridge, tabs[0].connection).await;
+    page.navigate("https://fixture.eightfold.ai/careers/apply?pid=8")
+        .await
+        .unwrap();
+    let answers = Answers {
+        name: "Ada Example".into(),
+        email: "ada@example.org".into(),
+        eightfold_google_sites: vec!["fixture.eightfold.ai".into()],
+        eightfold_google_account: Some("ada@example.org".into()),
+        ..Answers::default()
+    };
+    let open = async {
+        let tabs = wait_for(&mut run.states, "account window", |tabs| {
+            titled(tabs, "Account window").is_some()
+        })
+        .await;
+        let popup = Page::attach(run.bridge.clone(), &titled(&tabs, "Account window").unwrap())
+            .await
+            .unwrap();
+        popup
+            .send(
+                "Fetch.enable",
+                json!({"patterns":[{"urlPattern":"https://accounts.google.com/*"}]}),
+            )
+            .await
+            .unwrap();
+        popup
+            .navigate("https://accounts.google.com/signin/oauth/chooseaccount?popup")
+            .await
+            .unwrap();
+        popup.detach().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(System::Eightfold.fill(&page, &answers), open);
+    result.unwrap();
+    assert!(site.signed_in.load(std::sync::atomic::Ordering::SeqCst));
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_selects_only_the_saved_google_account() {
+    let mut run = launch_eightfold_fixture();
+    let tabs = wait_for(&mut run.states, "first tab", |tabs| !tabs.is_empty()).await;
+    let site = SignedInSite::serve(&run.bridge);
+    let answers = Answers {
+        name: "Ada Example".into(),
+        email: "ada@example.org".into(),
+        eightfold_google_sites: vec!["fixture.eightfold.ai".into()],
+        eightfold_google_account: Some("ada@example.org".into()),
+        ..Answers::default()
+    };
+    for pid in [5, 6, 7, 9, 10, 4] {
+        let page = SignedInSite::tab(&run.bridge, tabs[0].connection).await;
+        page.navigate(&format!("https://fixture.eightfold.ai/careers/apply?pid={pid}"))
+            .await
+            .unwrap();
+        let result = System::Eightfold.fill(&page, &answers).await;
+        if pid == 4 {
+            result.unwrap();
+            assert!(site.signed_in.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                page.evaluate("document.getElementById('Contact_Information_firstname').value")
+                    .await
+                    .unwrap(),
+                "Ada"
+            );
+        } else {
+            assert!(matches!(result, Err(FillError::SignIn(_))), "{result:?}");
+            assert_eq!(
+                page.evaluate("location.hostname === 'accounts.google.com' && !window.picked")
+                    .await
+                    .unwrap(),
+                true
+            );
+        }
+        page.detach().await.unwrap();
+    }
+}
+
+/// Opens a local Eightfold application in a fresh tab. The fixture's document is served inside
+/// the tab for `https://fixture.eightfold.ai/careers/apply?pid=1`, so no live site is reached.
+/// The fixture answers the page's request for the questions with `questions`, a JSON array of
+/// Eightfold question sections.
+async fn open_eightfold_fixture(run: &mut Running, body: &str, questions: &str) -> Page {
+    let tabs = wait_for(&mut run.states, "the tab listed", |tabs| {
+        titled(tabs, "First").is_some()
+    })
+    .await;
+    let page = Page::attach(run.bridge.clone(), &titled(&tabs, "First").unwrap())
+        .await
+        .unwrap();
+    let fixture = format!(
+        r#"<title>Fixture</title>{body}<script>
+        window.fetch = async () => ({{ ok: true, status: 200, json: async () => ({{
+            status: 200, data: {{ fields: {questions}, positions: [{{ name: "Engineer", locations: ["Remote"] }}] }},
+        }}) }});
+        </script>"#
+    );
+    let url = "https://fixture.eightfold.ai/careers/apply?pid=1";
+    let encoded = page
+        .evaluate(&format!("btoa(unescape(encodeURIComponent({})))", json!(fixture)))
+        .await
+        .unwrap();
+    page.send(
+        "Fetch.enable",
+        json!({"patterns":[{"urlPattern":"https://fixture.eightfold.ai/careers/apply*","resourceType":"Document"}]}),
+    )
+    .await
+    .unwrap();
+    let mut events = run.bridge.events();
+    let serve = async {
+        while let Ok(event) = events.recv().await {
+            if event.method == "Fetch.requestPaused" {
+                page.send(
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId":event.params["requestId"], "responseCode":200,
+                        "responseHeaders":[{"name":"Content-Type","value":"text/html"}], "body":encoded
+                    }),
+                )
+                .await
+                .unwrap();
+                return;
+            }
+        }
+    };
+    let (loaded, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(page.navigate(url), serve)
+    })
+    .await
+    .unwrap();
+    loaded.unwrap();
+    page
+}
+
+fn launch_eightfold_fixture() -> Running {
+    launch_with_args(
+        "data:text/html,<title>First</title>",
+        |_| Vec::new(),
+        &[
+            "--no-proxy-server",
+            "--host-resolver-rules=MAP fixture.eightfold.ai 127.0.0.1, MAP * ~NOTFOUND",
+        ],
+    )
+}
+
+fn eightfold_answers(resume: Option<&Path>) -> Answers {
+    let mut answers = json!({
+        "name": "Ada Example",
+        "email": "ada@example.com",
+        "phone": "+1 415 555 0100",
+        "address": {
+            "street": "1 Example Way", "city": "Springfield", "region": "Illinois",
+            "postal_code": "62701", "country": "United States of America",
+        },
+    });
+    if let Some(resume) = resume {
+        answers["resume"] = json!(resume);
+    }
+    serde_json::from_value(answers).unwrap()
+}
+
+/// A country list that loads its options from a query and shows none until something is typed
+/// (and none for a long name), a state that stays disabled until the country is chosen and then
+/// loads its options a moment later, and a city question that appears after the state.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_fills_a_searched_country_then_its_state_and_a_late_city() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"
+        <div class="q"><label id="Contact_firstname_label" class="required-x">First name</label><input id="Contact_firstname"></div>
+        <div class="q"><label id="Contact_country_label" class="required-x">Country</label>
+          <div id="Contact_country"><input role="combobox" aria-controls="countries" aria-expanded="false" autocomplete="off"></div>
+          <div id="countries" role="listbox"></div></div>
+        <div class="q"><label id="Contact_state_label" class="required-x">State</label>
+          <div id="Contact_state"><input role="combobox" aria-controls="states" aria-expanded="false" disabled aria-disabled="true"></div>
+          <div id="states" role="listbox"></div></div>
+        <div id="late"></div>
+        <script>
+        const country = document.querySelector("#Contact_country input");
+        const state = document.querySelector("#Contact_state input");
+        const countries = document.getElementById("countries"), states = document.getElementById("states");
+        const option = (name) => `<div role="option">${name}</div>`;
+        let timer;
+        country.addEventListener("input", () => {
+            clearTimeout(timer);
+            const query = country.value.toLowerCase();
+            timer = setTimeout(() => {
+                // The list answers only for a query, and only for names that hold it.
+                countries.innerHTML = !query ? "" : ["Canada", "United Kingdom", "United States"]
+                    .filter((name) => name.toLowerCase().includes(query)).map(option).join("");
+                country.setAttribute("aria-expanded", String(countries.children.length > 0));
+            }, 150);
+        });
+        countries.addEventListener("click", (event) => {
+            if (event.target.getAttribute("role") !== "option") return;
+            country.value = event.target.textContent;
+            countries.innerHTML = "";
+            country.setAttribute("aria-expanded", "false");
+            setTimeout(() => { state.disabled = false; state.setAttribute("aria-disabled", "false"); }, 700);
+        });
+        state.addEventListener("click", () => {
+            setTimeout(() => { states.innerHTML = ["Illinois", "Iowa"].map(option).join(""); state.setAttribute("aria-expanded", "true"); }, 200);
+        });
+        states.addEventListener("click", (event) => {
+            if (event.target.getAttribute("role") !== "option") return;
+            state.value = event.target.textContent;
+            states.innerHTML = "";
+            state.setAttribute("aria-expanded", "false");
+            setTimeout(() => {
+                document.getElementById("late").innerHTML =
+                    '<div class="q"><label id="Contact_city_label" class="required-x">City</label><input id="Contact_city"></div>';
+            }, 1500);
+        });
+        </script>"##,
+        r#"[{"questions":[
+            {"questionId":"firstname","type":"text","required":true},
+            {"questionId":"country","type":"select","required":true,"selectOptions":{"apiEndpoint":"/countries"}},
+            {"questionId":"state","type":"select","required":true,"selectOptions":{"apiEndpoint":"/states"}},
+            {"questionId":"city","type":"text","required":true}
+        ]}]"#,
+    )
+    .await;
+    let report = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    let value = async |id: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}')?.value ?? document.querySelector('#{id} input').value"
+        ))
+        .await
+        .unwrap()
+    };
+    assert_eq!(value("Contact_country").await, "United States");
+    assert_eq!(value("Contact_state").await, "Illinois");
+    assert_eq!(value("Contact_city").await, "Springfield");
+    assert_eq!(value("Contact_firstname").await, "Ada");
+    assert!(report.first_try_failures.is_empty(), "{:?}", report.first_try_failures);
+    let failed: Vec<_> = report
+        .outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome.result, FieldResult::Failed(_)))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    page.detach().await.unwrap();
+}
+
+/// Eightfold reads the resume into the form some seconds after it shows the file, and it then
+/// wipes what Maverick entered meanwhile. The read comes after Maverick filled the phone, so the
+/// phone must be entered again, while a last name the user typed in the meantime must stay.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_enters_a_phone_a_late_resume_read_wiped_and_keeps_what_the_user_typed() {
+    let mut run = launch_eightfold_fixture();
+    let resume = run.scratch.path().join("Ada-Example-Resume.pdf");
+    fs::write(&resume, BLANK_PDF).unwrap();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"
+        <div class="q"><label id="Resume_resume_label" class="required-x">Resume</label>
+          <div id="Resume_resume"><input type="file" id="resumeFile"><span id="shown"></span></div></div>
+        <div class="q"><label id="Contact_firstname_label" class="required-x">First name</label><input id="Contact_firstname"></div>
+        <div class="q"><label id="Contact_lastname_label" class="required-x">Last name</label><input id="Contact_lastname"></div>
+        <div class="q"><label id="Contact_phone_label" class="required-x">Phone</label><input id="Contact_phone" type="tel"></div>
+        <div id="agreement" hidden style="position:fixed;inset:0;background:#fff;z-index:9">
+          <button id="confirmUploadResume" type="button">I Agree</button></div>
+        <script>
+        const phone = document.getElementById("Contact_phone"), last = document.getElementById("Contact_lastname");
+        document.getElementById("resumeFile").addEventListener("change", () => {
+            // The privacy agreement shows after the file, as on a live form.
+            setTimeout(() => { document.getElementById("agreement").hidden = false; }, 800);
+        });
+        document.getElementById("confirmUploadResume").addEventListener("click", () => {
+            document.getElementById("agreement").hidden = true;
+            document.getElementById("shown").textContent = document.getElementById("resumeFile").files[0].name;
+            // The user fixes the last name once Maverick has typed it.
+            const watch = setInterval(() => {
+                if (last.value === "Example") { clearInterval(watch); setTimeout(() => { last.value = "Lovelace"; }, 400); }
+            }, 100);
+            // The read lands well after the form holds the phone, and wipes it.
+            const started = Date.now();
+            const read = setInterval(() => {
+                if (Date.now() - started > 5000 && phone.value !== "") {
+                    clearInterval(read);
+                    phone.value = "";
+                    window.wiped = true;
+                }
+            }, 100);
+        });
+        </script>"##,
+        r#"[{"questions":[
+            {"questionId":"resume","type":"resumeUpload","required":true},
+            {"questionId":"firstname","type":"text","required":true},
+            {"questionId":"lastname","type":"text","required":true},
+            {"questionId":"phone","type":"phone","required":true}
+        ]}]"#,
+    )
+    .await;
+    let report = System::Eightfold
+        .fill(&page, &eightfold_answers(Some(&resume)))
+        .await
+        .unwrap();
+    let value = async |id: &str| {
+        page.evaluate(&format!("document.getElementById('{id}').value"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        page.evaluate("window.wiped === true").await.unwrap(),
+        true,
+        "the late read never ran"
+    );
+    assert_eq!(value("Contact_phone").await, "4155550100");
+    assert_eq!(value("Contact_lastname").await, "Lovelace", "the user's edit stays");
+    assert_eq!(value("Contact_firstname").await, "Ada");
+    assert!(
+        report.note.as_deref().unwrap_or_default().contains("privacy agreement"),
+        "{:?}",
+        report.note
+    );
+    assert!(report.first_try_failures.is_empty(), "{:?}", report.first_try_failures);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_selects_an_option_even_when_the_search_text_matches_exactly() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><label id="Contact_country_label" class="required-x">Country</label>
+        <div id="Contact_country"><input role="combobox" aria-controls="options" aria-expanded="false"></div>
+        <div id="options" role="listbox"></div></div>
+        <script>
+        const input = document.querySelector("#Contact_country input");
+        const list = document.getElementById("options");
+        input.oninput = () => {
+            list.innerHTML = '<div role="option">United States of America</div>';
+            input.setAttribute("aria-expanded", "true");
+        };
+        list.onclick = e => {
+            window.selection = input.value = e.target.textContent;
+            list.innerHTML = "";
+            input.setAttribute("aria-expanded", "false");
+        };
+        </script>"##,
+        r#"[{"questions":[{"questionId":"country","type":"select","required":true,"selectOptions":{"apiEndpoint":"/countries"}}]}]"#,
+    ).await;
+    let report = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    assert_eq!(
+        page.evaluate("window.selection ?? null").await.unwrap(),
+        "United States of America"
+    );
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_keeps_a_selected_pill_with_an_empty_search_input() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><label id="Contact_country_label" class="required-x">Country</label>
+        <div id="Contact_country"><input aria-labelledby="Contact_country_label" role="combobox" aria-required="true" aria-controls="options" aria-expanded="false"></div>
+        <div id="options" role="listbox"></div></div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        const input = document.querySelector("#Contact_country input");
+        const list = document.getElementById("options");
+        input.oninput = () => {
+            list.innerHTML = '<div role="option">United States of America</div>';
+            input.setAttribute("aria-expanded", "true");
+        };
+        list.onclick = e => {
+            window.selection = e.target.textContent;
+            input.value = "";
+            input.insertAdjacentHTML("beforebegin", '<div id="selectPilloptions-option-0">United States of America<button aria-label="Remove United States of America"></button></div>');
+            list.innerHTML = "";
+            input.setAttribute("aria-expanded", "false");
+        };
+        </script>"##,
+        r#"[{"questions":[{"questionId":"country","type":"select","required":true,"selectOptions":{"apiEndpoint":"/countries"}}]}]"#,
+    ).await;
+    let report = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    assert_eq!(
+        page.evaluate("window.selection ?? null").await.unwrap(),
+        "United States of America"
+    );
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    let second = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    assert_eq!(
+        page.evaluate("document.querySelectorAll('[id^=selectPill]').length")
+            .await
+            .unwrap(),
+        1,
+        "{second:?}"
+    );
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_keeps_a_resume_selected_in_a_closed_dropdown() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><label id="Resume_resume_label" class="required-x">Upload your resume</label>
+        <input role="combobox" aria-expanded="false" aria-invalid="false" value="Selected.pdf">
+        <input type="file" onchange="window.changed = true"></div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>"##,
+        r#"[{"questions":[{"questionId":"resume","type":"resumeUpload","required":true}]}]"#,
+    ).await;
+    let report = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    assert_eq!(page.evaluate("!!window.changed").await.unwrap(), false, "{report:?}");
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// Microsoft's agreements are three questions in one fieldset, each a group of one tick box that
+/// carries its question's name. The page scan takes them for one group, which the boxes ticked
+/// beside it make look answered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_ticks_a_required_agreement_beside_ticked_ones_on_a_form_handed_back() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<fieldset><legend>Acknowledgment</legend><div id="all"></div></fieldset>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        window.clicks = [];
+        const titles = {
+            disclaimer1: "I have read and understand the privacy notice",
+            disclaimer2: "By checking this you agree to the Microsoft Data Privacy Notice (DPN).",
+            disclaimer3: "I acknowledge receipt of the applicant privacy notice",
+        };
+        for (const [id, title] of Object.entries(titles)) {
+            const name = "Acknowledgment_q_cust_" + id;
+            document.getElementById("all").insertAdjacentHTML("beforeend", `<div class="q">
+                <legend id="${name}_legend" class="required-x">${title}</legend>
+                <div id="${name}"><div><input type="checkbox" id="${name}-yes-0" name="${name}" value="yes" aria-required="true">
+                <label for="${name}-yes-0"><span>Yes</span></label></div></div></div>`);
+            const box = document.getElementById(name + "-yes-0");
+            box.checked = id !== "disclaimer2";
+            box.onclick = () => window.clicks.push(id);
+        }
+        </script>"##,
+        r#"[{"questions":[
+            {"questionId":"q_cust_disclaimer1","type":"checkbox","required":true},
+            {"questionId":"q_cust_disclaimer2","type":"checkbox","required":true},
+            {"questionId":"q_cust_disclaimer3","type":"checkbox","required":true}]}]"#,
+    )
+    .await;
+    let mut answers = eightfold_answers(None);
+    answers.handed_back = true;
+    let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    assert_eq!(report.held_for_the_user(), None, "{report:?}");
+    let second = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(
+        page.evaluate("window.clicks").await.unwrap(),
+        json!(["disclaimer2"]),
+        "{report:?} {second:?}"
+    );
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// Lists that work as Eightfold's do. The site checks a picked answer only once a key was pressed
+/// in the list. Until then it keeps the answer and leaves an older error beside it. A click on the
+/// option that is already picked takes it back. `lists` holds `[id, title, shown, kept, error]`.
+fn eightfold_lists(lists: &serde_json::Value) -> String {
+    format!(
+        r##"<div id="all"></div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        window.picks = [];
+        window.kept = {{}};
+        for (let [id, title, shown, kept, error] of {lists}) {{
+            document.getElementById("all").insertAdjacentHTML("beforeend", `<div class="q">
+                <label id="${{id}}_label" class="required-x">${{title}}</label>
+                <div id="${{id}}"><input role="combobox" aria-labelledby="${{id}}_label" aria-required="true" aria-controls="${{id}}-list"></div>
+                <div id="${{id}}-list" role="listbox"></div><div id="${{id}}_error"></div></div>`);
+            const input = document.querySelector(`#${{id}} input`);
+            const list = document.getElementById(id + "-list");
+            let open = false, pressed = false;
+            const draw = () => {{
+                input.value = shown;
+                input.setAttribute("aria-expanded", open);
+                input.setAttribute("aria-invalid", error);
+                if (error) input.setAttribute("aria-describedby", id + "_error");
+                else input.removeAttribute("aria-describedby");
+                document.getElementById(id + "_error").textContent = error ? "Error: Select a value." : "";
+                list.innerHTML = open ? ["Yes", "No"].map(text => `<div role="option" aria-selected="${{text === shown}}">${{text}}</div>`).join("") : "";
+                window.kept[id] = kept;
+            }};
+            input.onclick = () => {{ open = true; draw(); }};
+            input.onkeydown = event => {{
+                pressed = true;
+                if (event.key === "Escape") {{ open = false; draw(); }}
+            }};
+            list.onclick = event => {{
+                const text = event.target.textContent;
+                window.picks.push(id + ":" + text);
+                shown = shown === text ? "" : text;
+                open = false;
+                if (!shown || shown !== kept) {{
+                    if (pressed) {{ kept = shown || null; error = !kept; }}
+                    else if (shown) kept = shown;
+                }}
+                draw();
+            }};
+            draw();
+        }}
+        </script>"##
+    )
+}
+
+const TWO_EIGHTFOLD_LISTS: &str = r#"[{"questions":[
+    {"questionId":"legal","type":"select","required":true,"selectOptions":{"choices":[{"label":"Yes"},{"label":"No"}]}},
+    {"questionId":"other","type":"select","required":true,"selectOptions":{"choices":[{"label":"Yes"},{"label":"No"}]}}]}]"#;
+
+/// The answer on show may be the user's own, and no saved answer covers it here, so the fill gets
+/// the site to take that same answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_gets_an_old_error_off_an_answer_without_changing_it() {
+    let mut run = launch_eightfold_fixture();
+    let lists = eightfold_lists(&json!([
+        ["Work_legal", "Is the lab open on weekends?", "No", "No", true],
+        ["Work_other", "Is the lab open at night?", "No", "No", false],
+    ]));
+    let page = open_eightfold_fixture(&mut run, &lists, TWO_EIGHTFOLD_LISTS).await;
+    let mut answers = eightfold_answers(None);
+    answers.handed_back = true;
+    let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(report.held_for_the_user(), None, "{report:?}");
+    let picks = page.evaluate("window.picks").await.unwrap();
+    assert_eq!(picks, json!(["Work_legal:No", "Work_legal:No"]), "{report:?}");
+    System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(page.evaluate("window.picks").await.unwrap(), picks);
+    assert_eq!(
+        page.evaluate("window.kept").await.unwrap(),
+        json!({"Work_legal": "No", "Work_other": "No"})
+    );
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_picks_an_answer_so_that_the_site_checks_it() {
+    let mut run = launch_eightfold_fixture();
+    // The second list is empty on screen while the site still keeps the answer it showed before.
+    let lists = eightfold_lists(&json!([
+        [
+            "Work_legal",
+            "Are you legally authorized to work in the United States?",
+            "",
+            null,
+            true
+        ],
+        ["Work_other", "Will you require sponsorship?", "", "Yes", true],
+    ]));
+    let page = open_eightfold_fixture(&mut run, &lists, TWO_EIGHTFOLD_LISTS).await;
+    let mut answers = eightfold_answers(None);
+    answers.rules = serde_json::from_value(json!([
+        {"any": ["are you legally authorized to work in the united states?"], "answer": "yes"},
+        {"any": ["will you require sponsorship?"], "answer": "yes"},
+    ]))
+    .unwrap();
+    let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    assert_eq!(report.held_for_the_user(), None, "{report:?}");
+    assert_eq!(
+        page.evaluate("window.kept").await.unwrap(),
+        json!({"Work_legal": "Yes", "Work_other": "Yes"})
+    );
+    let picks = page.evaluate("window.picks").await.unwrap();
+    System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(page.evaluate("window.picks").await.unwrap(), picks);
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// Two countries of the list start with the same digits, and the list names the country in full.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_picks_the_whole_calling_code() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<fieldset class="q"><legend id="Contact_phone_legend" class="required-x">Phone</legend>
+        <div id="Contact_phone-country-code"><input role="combobox" aria-label="Country code" aria-required="true"
+            aria-controls="codes" aria-expanded="false"></div>
+        <div id="codes" role="listbox"></div>
+        <input id="Contact_phone" aria-required="true"></fieldset>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        const input = document.querySelector("#Contact_phone-country-code input");
+        const list = document.getElementById("codes");
+        const names = ["(+1 268) Antigua and Barbuda", "(+1) Canada", "(+44) United Kingdom", "(+1) United States of America"];
+        input.onclick = () => {
+            input.setAttribute("aria-expanded", "true");
+            list.innerHTML = names.map(name => `<div role="option">${name}</div>`).join("");
+        };
+        list.onclick = event => {
+            input.value = event.target.textContent;
+            input.setAttribute("aria-expanded", "false");
+            list.innerHTML = "";
+        };
+        </script>"##,
+        r#"[{"questions":[{"questionId":"phone","type":"phone","required":true}]}]"#,
+    )
+    .await;
+    let read = "[document.querySelector('#Contact_phone-country-code input').value, document.getElementById('Contact_phone').value]";
+    let wanted = json!(["(+1) United States of America", "4155550100"]);
+    let report = System::Eightfold.fill(&page, &eightfold_answers(None)).await.unwrap();
+    assert_eq!(page.evaluate(read).await.unwrap(), wanted, "{report:?}");
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// A list that takes several answers stays open after a pick, and shows each answer as a pill.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_picks_from_a_list_that_takes_several_answers() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><label id="Work_place_label" class="required-x">Where would you like to apply?</label>
+        <div id="Work_place" class="select-module_select-wrapper__a select-module_select-wrapper-multiple__b">
+            <input role="combobox" aria-labelledby="Work_place_label" aria-required="true" aria-controls="places" aria-expanded="false" readonly></div>
+        <div id="places" role="listbox" aria-multiselectable="true"></div></div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        const input = document.querySelector("#Work_place input");
+        const list = document.getElementById("places");
+        const picked = new Set();
+        const draw = open => {
+            input.setAttribute("aria-expanded", open);
+            list.innerHTML = open ? ["Atlanta", "Redmond"].map(name => `<div role="option">${name}</div>`).join("") : "";
+            document.querySelectorAll("[id^=selectPill]").forEach(pill => pill.remove());
+            for (const name of picked) input.insertAdjacentHTML("beforebegin", `<div id="selectPill-${name}">${name}<button aria-label="Remove ${name}"></button></div>`);
+        };
+        input.onclick = () => draw(true);
+        input.onkeydown = event => { if (event.key === "Escape") draw(false); };
+        list.onclick = event => {
+            const name = event.target.textContent;
+            picked.delete(name) || picked.add(name);
+            draw(true);
+        };
+        </script>"##,
+        r#"[{"questions":[{"questionId":"place","type":"multiselect","required":true,
+            "multiselectOptions":{"choices":[{"label":"Atlanta"},{"label":"Redmond"}]}}]}]"#,
+    )
+    .await;
+    let mut answers = eightfold_answers(None);
+    answers.rules =
+        serde_json::from_value(json!([{"any": ["where would you like to apply?"], "answer": "Redmond"}])).unwrap();
+    let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(report.held_for_the_user(), None, "{report:?}");
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    let question = report.outcomes[0].question.as_ref().unwrap();
+    assert!(
+        matches!(question.kind, maverick_core::answers::Kind::Choices { .. }),
+        "{question:?}"
+    );
+    let read = "[[...document.querySelectorAll('[id^=selectPill]')].map(pill => pill.textContent), document.querySelector('#Work_place input').getAttribute('aria-expanded')]";
+    let wanted = json!([["Redmond"], "false"]);
+    assert_eq!(page.evaluate(read).await.unwrap(), wanted);
+    System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert_eq!(page.evaluate(read).await.unwrap(), wanted);
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// The site marks every box of a required group as required, while one ticked box answers it. Two
+/// agreements with names of their own are each needed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_submits_a_required_group_with_one_box_ticked() {
+    let mut run = launch_eightfold_fixture();
+    let page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><legend id="Work_shift_legend" class="required-x">Which shifts can you work?</legend>
+        <div id="Work_shift" role="group" aria-labelledby="Work_shift_legend">
+            <input type="checkbox" id="day" name="Work_shift" aria-required="true"><label for="day">Day</label>
+            <input type="checkbox" id="night" name="Work_shift" aria-required="true"><label for="night">Night</label>
+        </div></div>
+        <div role="group">
+            <input type="checkbox" id="terms" name="terms" aria-required="true" checked><label for="terms">Terms</label>
+            <input type="checkbox" id="notice" name="notice" aria-required="true"><label for="notice">Notice</label>
+        </div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>"##,
+        r#"[{"questions":[{"questionId":"shift","type":"checkbox","required":true}]}]"#,
+    )
+    .await;
+    let waits_for = async |name: &str| {
+        let sent = System::Eightfold.submit(&page).await;
+        assert!(format!("{sent:?}").contains(&format!("Check {name}")), "{sent:?}");
+    };
+    waits_for("Which shifts can you work?").await;
+    page.evaluate("document.getElementById('night').click()").await.unwrap();
+    waits_for("Notice").await;
+    page.evaluate("document.getElementById('notice').click()")
+        .await
+        .unwrap();
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}
+
+/// The privacy agreement for the resume can come up while the lists fill, and covers them all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_accepts_an_agreement_that_comes_up_between_two_answers() {
+    let mut run = launch_eightfold_fixture();
+    let lists = eightfold_lists(&json!([
+        ["Work_legal", "Are you authorized to work?", "", null, false],
+        ["Work_other", "Will you require sponsorship?", "", null, false],
+    ])) + r#"<script>
+        document.getElementById("Work_legal-list").addEventListener("click", () => {
+            document.body.insertAdjacentHTML("beforeend", `<div id="cover" style="position:fixed;inset:0;background:white">
+                <button id="confirmUploadResume" onclick="window.agreed = true; this.parentElement.remove()">I Agree</button></div>`);
+        }, { once: true });
+        </script>"#;
+    let page = open_eightfold_fixture(&mut run, &lists, TWO_EIGHTFOLD_LISTS).await;
+    let mut answers = eightfold_answers(None);
+    answers.rules = serde_json::from_value(json!([
+        {"any": ["are you authorized to work?"], "answer": "yes"},
+        {"any": ["will you require sponsorship?"], "answer": "yes"},
+    ]))
+    .unwrap();
+    let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+    assert!(report.first_try_failures.is_empty(), "{report:?}");
+    assert_eq!(page.evaluate("window.agreed").await.unwrap(), true);
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
+    page.detach().await.unwrap();
+}

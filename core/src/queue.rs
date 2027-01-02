@@ -254,6 +254,16 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn can_finish(&self) -> bool {
+        self.tab.is_some()
+            && matches!(self.step, Step::Ready | Step::NeedsYou(_))
+            && !(self.system() == Some(System::Eightfold)
+                && self
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| matches!(report.end, End::MaybeSent(_))))
+    }
+
     /// The question Maverick asks now.
     pub fn question(&self) -> Option<&Question> {
         self.asked
