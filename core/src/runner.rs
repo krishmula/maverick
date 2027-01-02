@@ -17,6 +17,7 @@ use crate::application_answers::Draft;
 use crate::apply::{self, FillError, Report, Sent, System};
 use crate::auto;
 use crate::bridge::{self, Bridge, BridgeError, BrowserState, BrowserTab, ConnectionId, Tab, Unloaded};
+use crate::eightfold;
 use crate::jobs::{Activity, ActivityKind, Application, Decision, Failure, Stage};
 use crate::limits::Limits;
 use crate::page::Page;
@@ -218,6 +219,9 @@ struct Actor {
     unwatched: HashMap<String, (String, String)>,
     /// The postings whose form the extension unloaded, by address, until Maverick fills it again.
     unloaded: HashMap<String, Unloaded>,
+    /// The Eightfold forms that stopped at a sign-in, by posting address, until Maverick goes on
+    /// with them.
+    sign_ins: HashMap<String, SignInWait>,
     idle_minutes: usize,
     state: BrowserState,
     /// Whether a run asks the application system if the posting is still open before it opens a
@@ -316,6 +320,7 @@ impl Actor {
             may_submit: HashMap::new(),
             unwatched,
             unloaded: HashMap::new(),
+            sign_ins: HashMap::new(),
             state,
             asks_if_closed: true,
         };
@@ -487,6 +492,7 @@ impl Actor {
             && matches!(run.step, Step::Ready | Step::NeedsYou(_))
         {
             self.unloaded.remove(address);
+            self.sign_ins.remove(address);
             run.step = Step::NeedsYou(REOPEN.into());
             run.recoverable = true;
             run.tab = None;
@@ -513,6 +519,7 @@ impl Actor {
             return;
         }
         self.forget_tab_answers(&applied.address);
+        self.sign_ins.remove(&applied.address);
         if let Some(run) = self.queue.get_mut(&applied.address) {
             run.step = Step::Applied;
             run.tab = None;
@@ -582,6 +589,8 @@ impl Actor {
     /// Takes a posting out of the queue if it has not started.
     fn withdraw(&mut self, address: &str) {
         self.queue.withdraw(address);
+        // A form waiting on a sign-in keeps its tab, but Maverick no longer goes on with it.
+        self.sign_ins.remove(address);
         if let Some(may_submit) = self.may_submit.remove(address) {
             may_submit.store(false, Ordering::SeqCst);
         }
@@ -752,17 +761,18 @@ impl Actor {
         let Some(run) = self.queue.get(address) else {
             return;
         };
-        let (Some(mut tab), true) = (run.tab.clone(), matches!(run.step, Step::Ready | Step::NeedsYou(_))) else {
+        let (Some(mut tab), true) = (run.tab.clone(), run.can_finish()) else {
             return;
         };
         let Some(system) = run.system() else {
             return;
         };
-        let filled = run.report.as_ref().is_some_and(|report| match report.end {
-            apply::End::Stopped(_) | apply::End::MaybeSent(_) => false,
-            apply::End::Page => !report.is_unfinished(),
-            apply::End::Review | apply::End::Sent => true,
-        });
+        let filled = system != System::Eightfold
+            && run.report.as_ref().is_some_and(|report| match report.end {
+                apply::End::Stopped(_) | apply::End::MaybeSent(_) => false,
+                apply::End::Page => !report.is_unfinished(),
+                apply::End::Review | apply::End::Sent => true,
+            });
         // A form of one page describes its questions without what the tab holds, and the user may
         // have changed an answer there.
         let settled = match &run.report {
@@ -772,6 +782,7 @@ impl Actor {
             _ => Vec::new(),
         };
         let title = run.title.clone();
+        self.sign_ins.remove(address);
         let entry = Activity::now(
             address,
             &title,
@@ -973,7 +984,23 @@ impl Actor {
                 return;
             }
             Progress::Filling => Step::Filling,
-            Progress::Submitting => Step::Submitting,
+            Progress::Submitting(System::Eightfold) => {
+                run.step = Step::Submitting;
+                let entry = Activity::now(
+                    address,
+                    &run.title,
+                    ActivityKind::Filled,
+                    "Maverick started checking the Eightfold form before submission.",
+                );
+                self.log(entry);
+                return;
+            }
+            Progress::Pressed => {
+                let entry = Activity::now(address, &run.title, ActivityKind::Submitted, "Maverick pressed Submit.");
+                self.log(entry);
+                return;
+            }
+            Progress::Submitting(_) => Step::Submitting,
         };
         if run.step != step {
             run.step = step;
@@ -1014,8 +1041,12 @@ impl Actor {
         };
         // A sign-in page holds nothing to fill again.
         let refill = matches!(ended, Ok(Ok(_)));
+        self.sign_ins.remove(&address);
         let watch = match ended {
             Ok(Ok(filled)) => {
+                if filled.system == System::Eightfold {
+                    self.go_on_beside(&address, &filled.tab);
+                }
                 self.keep_first_try_failures(&address, &filled);
                 let (what, detail) = queue::filled(&filled.report);
                 self.log(Activity::now(&address, &title, ActivityKind::Filled, what).with_detail(detail));
@@ -1050,6 +1081,21 @@ impl Actor {
             Ok(Err(stopped)) => {
                 let run = self.queue.get_mut(&address);
                 let tab = run.as_ref().and_then(|run| run.tab.clone());
+                if stopped.sign_in
+                    && self.may_submit.contains_key(&address)
+                    && !restoring
+                    && System::of(&address) == Some(System::Eightfold)
+                    && let Some(wait) = tab.as_ref().and_then(|tab| SignInWait::new(tab, &address))
+                {
+                    let mut wait = wait;
+                    // Google can open before the fill reports the sign-in to the queue.
+                    if let BrowserState::Connected { tabs } = &self.state
+                        && let Some(current) = tabs.iter().find(|t| (t.connection, t.tab.id) == wait.tab)
+                    {
+                        wait.sees(&current.tab.url);
+                    }
+                    self.sign_ins.insert(address.clone(), wait);
+                }
                 if let Some(run) = run {
                     run.step = if stopped.needs_you || keep_for_review {
                         Step::NeedsYou(stopped.reason)
@@ -1100,10 +1146,86 @@ impl Actor {
         matches!(self.state, BrowserState::Connected { .. })
     }
 
+    /// Goes on with each form that waits on a sign-in once its tab is back on the form after
+    /// leaving it, as a sign-in does.
+    fn follow_sign_ins(&mut self) {
+        let BrowserState::Connected { tabs } = &self.state else {
+            return;
+        };
+        let mut back = Vec::new();
+        for (address, wait) in &mut self.sign_ins {
+            let listed = tabs
+                .iter()
+                .find(|listed| (listed.connection, listed.tab.id) == wait.tab && listed.tab.unloaded.is_none());
+            if let Some(listed) = listed
+                && wait.sees(&listed.tab.url)
+            {
+                back.push(address.clone());
+            }
+        }
+        for address in back {
+            self.go_on_after_sign_in(&address);
+        }
+    }
+
+    /// Goes on with the other forms on the site that wait on a sign-in, now that a form there
+    /// opened for Maverick: the site's sign-in holds for each tab in the browser. A tab away from
+    /// its form, as in the middle of a sign-in, is left alone.
+    fn go_on_beside(&mut self, address: &str, tab: &Tab) {
+        let sites: Vec<&str> = [tab.tab.url.as_str(), address]
+            .into_iter()
+            .filter_map(|at| eightfold::posting_on_any_site(at).map(|(site, _)| site))
+            .collect();
+        let beside: Vec<String> = self
+            .sign_ins
+            .iter()
+            .filter(|(other, wait)| {
+                other.as_str() != address
+                    && wait.tab.0 == tab.connection
+                    && !wait.left
+                    && wait.sites.iter().any(|site| sites.contains(&site.as_str()))
+            })
+            .map(|(other, _)| other.clone())
+            .collect();
+        for other in beside {
+            self.go_on_after_sign_in(&other);
+        }
+    }
+
+    fn go_on_after_sign_in(&mut self, address: &str) {
+        let Some(wait) = self.sign_ins.remove(address) else {
+            return;
+        };
+        if self.unloaded.contains_key(address) || !self.may_submit.contains_key(address) {
+            return;
+        }
+        let Some(run) = self.queue.get_mut(address) else {
+            return;
+        };
+        let Some(tab) = run
+            .tab
+            .clone()
+            .filter(|tab| (tab.connection, tab.tab.id) == wait.tab && matches!(run.step, Step::NeedsYou(_)))
+        else {
+            return;
+        };
+        run.step = Step::Filling;
+        run.recoverable = false;
+        let title = run.title.clone();
+        self.log(Activity::now(
+            address,
+            &title,
+            ActivityKind::Opened,
+            "Maverick checked the application again after sign-in.",
+        ));
+        self.run_fill(address.to_owned(), title, Target::SignedIn(tab), false);
+    }
+
     fn set_state(&mut self, state: BrowserState) {
         self.state = state;
         self.watch_again();
         self.follow_unloaded();
+        self.follow_sign_ins();
         self.pump();
     }
 
@@ -1184,6 +1306,57 @@ fn form_key(address: &str) -> Option<String> {
     }
 }
 
+/// An Eightfold form that stopped at a sign-in, and where its tab has been since.
+#[derive(Debug)]
+struct SignInWait {
+    tab: (ConnectionId, i32),
+    pid: String,
+    /// The sites the form showed on: its Eightfold address and the employer's own name for it.
+    sites: Vec<String>,
+    /// The tab left the form since the sign-in stopped it, as for the site's sign-in page.
+    left: bool,
+}
+
+impl SignInWait {
+    fn new(tab: &Tab, address: &str) -> Option<Self> {
+        let (site, pid) = eightfold::posting_on_any_site(address)?;
+        let mut sites = vec![site.to_owned()];
+        if let Some((shown, same)) = eightfold::posting_on_any_site(&tab.tab.url)
+            && same == pid
+            && shown != site
+        {
+            sites.push(shown.to_owned());
+        }
+        Some(Self {
+            tab: (tab.connection, tab.tab.id),
+            pid: pid.to_owned(),
+            sites,
+            left: false,
+        })
+    }
+
+    /// Follows the tab to `url`, and says whether it came back to the form after leaving it.
+    /// Before it leaves, a site the form shows on is learned; once it left, only a known site counts.
+    fn sees(&mut self, url: &str) -> bool {
+        let on = eightfold::posting_on_any_site(url)
+            .filter(|(_, pid)| *pid == self.pid)
+            .map(|(site, _)| site);
+        match on {
+            Some(site) if self.left => self.sites.iter().any(|known| known == site),
+            Some(site) => {
+                if !self.sites.iter().any(|known| known == site) {
+                    self.sites.push(site.to_owned());
+                }
+                false
+            }
+            None => {
+                self.left = true;
+                false
+            }
+        }
+    }
+}
+
 /// The approved postings with no application recorded, by `form_key`, with the name an
 /// application is recorded under and the posting's address.
 fn unsubmitted(database: &Path) -> HashMap<String, (String, String)> {
@@ -1226,6 +1399,8 @@ enum Target {
         settled: Vec<String>,
     },
     Restore(Tab),
+    /// The tab of a form that stopped at a sign-in, now signed in. It stays where it is.
+    SignedIn(Tab),
     /// Enter the answers the user gave away from the form. Its tab stays where it is.
     Answered {
         tab: Tab,
@@ -1487,8 +1662,8 @@ enum Progress {
     Opened(Tab),
     /// The form loaded and the answers are going in.
     Filling,
-    /// Nothing in the form is left for the user, and Maverick pressed Submit.
-    Submitting,
+    Submitting(System),
+    Pressed,
 }
 
 /// Why a fill ended without filling the form.
@@ -1499,6 +1674,8 @@ struct Stopped {
     needs_you: bool,
     /// Why the fill failed, when it did.
     failure: Failure,
+    /// The form waits for the user to sign in.
+    sign_in: bool,
 }
 
 impl From<String> for Stopped {
@@ -1507,6 +1684,7 @@ impl From<String> for Stopped {
             reason,
             needs_you: false,
             failure: Failure::Failed,
+            sign_in: false,
         }
     }
 }
@@ -1574,6 +1752,7 @@ async fn fill_form(
                 ),
                 needs_you: false,
                 failure: Failure::Unfillable,
+                sign_in: false,
             });
         };
         if ask_if_closed && system.is_closed(address).await {
@@ -1581,6 +1760,7 @@ async fn fill_form(
                 reason: FillError::Closed.to_string(),
                 needs_you: false,
                 failure: Failure::Closed,
+                sign_in: false,
             });
         }
     }
@@ -1592,6 +1772,7 @@ async fn fill_form(
         // The form keeps the file it holds, and the text has to match that file.
         Target::HandedBack { settled, .. } if !settled.is_empty() => ResumeChoice::Saved,
         Target::HandedBack { .. }
+        | Target::SignedIn(_)
         | Target::Unloaded {
             refill: Refill::Submit, ..
         } => ResumeChoice::PickedOrSaved,
@@ -1626,6 +1807,11 @@ async fn fill_form(
         Target::Answered { tab, given, settled } => {
             answers.given = given;
             answers.settled = settled;
+            let source = tab.tab.url.clone();
+            (tab, None, source)
+        }
+        // The user may be looking at another tab, so this one stays where it is.
+        Target::SignedIn(tab) => {
             let source = tab.tab.url.clone();
             (tab, None, source)
         }
@@ -1671,6 +1857,10 @@ async fn fill_form(
         .and_then(|system| system.posting_address(&source))
         .or_else(|| system.posting_address(on))
         .ok_or(not_fillable)?;
+    let approved_posting = application
+        .as_ref()
+        .map(|(_, posting, _)| posting.clone())
+        .unwrap_or_else(|| address.clone());
     let restoring = application.as_ref().is_some_and(|(_, _, restoring)| *restoring);
     let own = answers.clone();
     let mut answers = if restoring {
@@ -1712,6 +1902,13 @@ async fn fill_form(
             }
             Err(error) => Err(error.into()),
         },
+        None if system == System::Eightfold
+            && !eightfold::same_tab(&page, &approved_posting).await.unwrap_or(false) =>
+        {
+            Err(FillError::Changed(
+                "Open the approved Eightfold application in this tab before continuing.".into(),
+            ))
+        }
         None => {
             let reentry = if system == System::Workday {
                 page.evaluate("location.href")
@@ -1767,17 +1964,33 @@ async fn fill_form(
             let _turn = SUBMIT_TURN.lock().await;
             // The user may have taken the approval back while this form waited for its turn.
             if may_submit.load(Ordering::SeqCst) {
-                progress(Progress::Submitting);
+                progress(Progress::Submitting(resolved_system));
                 let forward = bridge::Command::ActivateTab {
                     tab_id: tab.tab.id,
                     window_id: tab.tab.window_id,
                 };
                 let _ = bridge.request(tab.connection, &forward).await;
-                Some(resolved_system.submit_completed(&page, &answers, report, &may_submit).await.unwrap_or_else(|error| {
+                let mut submission = apply::Submission {
+                    posting: Some(&approved_posting),
+                    ..Default::default()
+                };
+                let sent = resolved_system.submit_tracked(&page, &answers, report, &may_submit, &mut submission).await.unwrap_or_else(|error| {
                     Sent::Unconfirmed(format!(
                         "{error} Look at the tab before you do anything else: the application may have gone through."
                     ))
-                }))
+                });
+                if resolved_system == System::Eightfold {
+                    for _ in 0..submission.presses {
+                        progress(Progress::Pressed);
+                    }
+                    if submission.presses > 0
+                        && !submission.rejected
+                        && let Sent::Unconfirmed(why) = &sent
+                    {
+                        report.end = apply::End::MaybeSent(why.clone());
+                    }
+                }
+                Some(sent)
             } else {
                 None
             }
@@ -1807,6 +2020,7 @@ async fn fill_form(
         }
     }
     let report = report.map_err(|error| Stopped {
+        sign_in: matches!(error, FillError::SignInNeeded { .. } | FillError::SignIn(_)),
         needs_you: matches!(
             error,
             FillError::SignInNeeded { .. } | FillError::SignIn(_) | FillError::Changed(_)
@@ -2415,6 +2629,277 @@ mod tests {
         }
     }
 
+    fn tab_at(id: i32, url: &str) -> Tab {
+        Tab {
+            connection: 1,
+            tab: BrowserTab {
+                id,
+                window_id: 5,
+                title: "Apply".into(),
+                url: url.into(),
+                active: false,
+                unloaded: None,
+            },
+        }
+    }
+
+    /// An actor whose Eightfold forms, one per `(posting, tab)`, stopped at a sign-in. No Chrome is
+    /// connected, so a form Maverick goes on with stops again without a tab to fill.
+    fn signed_out_actor(postings: &[(&str, i32)]) -> (Actor, Inbox) {
+        let (mut actor, inbox) = Actor::new(Bridge::new(), Handle::current(), None, None);
+        for &(address, id) in postings {
+            let form = eightfold::form_address(address).unwrap();
+            actor.queue.adopt(queue::Run {
+                recoverable: false,
+                auto_company: None,
+                title: format!("Engineer {id} at Acme"),
+                address: address.into(),
+                step: Step::Filling,
+                tab: Some(tab_at(id, &form)),
+                report: None,
+                asked: None,
+                given: Vec::new(),
+                system: None,
+            });
+            actor
+                .may_submit
+                .insert(address.to_string(), Arc::new(AtomicBool::new(false)));
+            stop_at_sign_in(&mut actor, address);
+        }
+        (actor, inbox)
+    }
+
+    fn stop_at_sign_in(actor: &mut Actor, address: &str) {
+        let stopped = Stopped {
+            reason: "Sign in in that tab.".into(),
+            needs_you: true,
+            failure: Failure::Failed,
+            sign_in: true,
+        };
+        let title = actor.queue.get(address).unwrap().title.clone();
+        actor.end_fill(address.into(), title, Ok(Err(stopped)), false, true);
+        assert!(matches!(actor.queue.get(address).unwrap().step, Step::NeedsYou(_)));
+    }
+
+    /// Shows the actor Chrome's tabs, each at its address.
+    fn tabs_at(actor: &mut Actor, tabs: &[(i32, &str)]) {
+        let tabs = tabs.iter().map(|&(id, url)| tab_at(id, url)).collect();
+        actor.set_state(BrowserState::Connected { tabs });
+    }
+
+    fn step_of(actor: &Actor, address: &str) -> Step {
+        actor.queue.get(address).unwrap().step.clone()
+    }
+
+    /// Follows the news until no fill runs. A watch on a tab ends at once without Chrome, which
+    /// says nothing about the forms here.
+    async fn fills_end(actor: &mut Actor, inbox: &mut Inbox) {
+        while actor.queue.runs().iter().any(|run| run.step.is_running()) {
+            let event = tokio::time::timeout(Duration::from_secs(5), inbox.events.recv())
+                .await
+                .expect("the fill ends")
+                .unwrap();
+            if !matches!(event, Event::WatchEnded { .. }) {
+                actor.follow(event);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn eightfold_google_already_open_when_the_fill_stops() {
+        let job = "https://apply.careers.microsoft.com/careers/job/111";
+        let (mut actor, mut inbox) = signed_out_actor(&[(job, 21)]);
+        actor.sign_ins.clear();
+        actor.queue.get_mut(job).unwrap().step = Step::Filling;
+        tabs_at(&mut actor, &[(21, "https://accounts.google.com/signin")]);
+        stop_at_sign_in(&mut actor, job);
+        tabs_at(
+            &mut actor,
+            &[(21, "https://apply.careers.microsoft.com/careers/apply?pid=111")],
+        );
+        assert_eq!(step_of(&actor, job), Step::Filling);
+        fills_end(&mut actor, &mut inbox).await;
+    }
+
+    /// The Acme form went on after the user signed in, without Let Maverick finish: the tab left
+    /// the form for the site's sign-in, and came back on the employer's own name for the site.
+    #[tokio::test]
+    async fn eightfold_a_form_at_a_sign_in_goes_on_once_the_sign_in_brings_its_tab_back() {
+        let acme = "https://acme.eightfold.ai/careers/job/111";
+        let (mut actor, mut inbox) = signed_out_actor(&[(acme, 21)]);
+        // The site sent the form on to its own name, and the user has not signed in yet.
+        tabs_at(
+            &mut actor,
+            &[(21, "https://jobs.acme.com/careers/apply?pid=111&domain=acme.com")],
+        );
+        tabs_at(&mut actor, &[(21, "https://jobs.acme.com/careers/apply?pid=111#apply")]);
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+        for away in [
+            "https://jobs.acme.com/candidate/login?next=%2Fcareers%2Fapply%3Fpid%3D111",
+            "https://login.microsoftonline.com/common/oauth2/authorize",
+            // Another posting, and the same number on another employer's site, are not this form.
+            "https://jobs.acme.com/careers/apply?pid=222",
+            "https://other.eightfold.ai/careers/apply?pid=111",
+        ] {
+            tabs_at(&mut actor, &[(21, away)]);
+            assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)), "{away}");
+        }
+        // A sign-in in another tab says nothing about this one.
+        tabs_at(
+            &mut actor,
+            &[
+                (21, "https://jobs.acme.com/candidate/login"),
+                (22, "https://jobs.acme.com/careers/apply?pid=111"),
+            ],
+        );
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+
+        tabs_at(&mut actor, &[(21, "https://jobs.acme.com/careers/apply?pid=111")]);
+        assert_eq!(step_of(&actor, acme), Step::Filling);
+        // Without Auto-apply, the approval never let Maverick press Submit, and going on does not either.
+        assert!(!actor.may_submit[acme].load(Ordering::SeqCst));
+        assert_eq!(
+            actor.activity[0].what,
+            "Maverick checked the application again after sign-in."
+        );
+        // Chrome reports the tab again while the form fills: one fill only.
+        let entries = actor.activity.len();
+        tabs_at(&mut actor, &[(21, "https://jobs.acme.com/careers/apply?pid=111")]);
+        assert_eq!(actor.activity.len(), entries);
+        fills_end(&mut actor, &mut inbox).await;
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+    }
+
+    /// A sign-in that still asks for something, such as a code, stops the form again, and Maverick
+    /// tries no more until the tab leaves the form and comes back.
+    #[tokio::test]
+    async fn eightfold_a_form_that_still_asks_for_a_sign_in_waits_for_another_one() {
+        let acme = "https://acme.eightfold.ai/careers/job/111";
+        let form = "https://acme.eightfold.ai/careers/apply?pid=111";
+        let (mut actor, mut inbox) = signed_out_actor(&[(acme, 21)]);
+        tabs_at(&mut actor, &[(21, "https://acme.eightfold.ai/candidate/login")]);
+        tabs_at(&mut actor, &[(21, form)]);
+        assert_eq!(step_of(&actor, acme), Step::Filling);
+        fills_end(&mut actor, &mut inbox).await;
+        actor.queue.get_mut(acme).unwrap().step = Step::Filling;
+        stop_at_sign_in(&mut actor, acme);
+        for _ in 0..3 {
+            tabs_at(&mut actor, &[(21, form)]);
+            assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+        }
+        tabs_at(&mut actor, &[(21, "https://acme.eightfold.ai/candidate/verify")]);
+        tabs_at(&mut actor, &[(21, form)]);
+        assert_eq!(step_of(&actor, acme), Step::Filling);
+        fills_end(&mut actor, &mut inbox).await;
+    }
+
+    /// A decision taken back, a skip, a closed tab or Let Maverick finish ends the wait for the sign-in.
+    #[tokio::test]
+    async fn eightfold_a_form_taken_back_does_not_go_on_after_the_sign_in() {
+        let acme = "https://acme.eightfold.ai/careers/job/111";
+        let form = "https://acme.eightfold.ai/careers/apply?pid=111";
+        let comes_back = |actor: &mut Actor| {
+            tabs_at(actor, &[(21, "https://acme.eightfold.ai/candidate/login")]);
+            tabs_at(actor, &[(21, form)]);
+        };
+        let (mut actor, _inbox) = signed_out_actor(&[(acme, 21)]);
+        actor.obey(Command::Withdraw(acme.into()));
+        stop_at_sign_in(&mut actor, acme);
+        comes_back(&mut actor);
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+        assert!(!actor.may_submit.contains_key(acme));
+
+        let (mut actor, _inbox) = signed_out_actor(&[(acme, 21)]);
+        actor.obey(Command::Skip(acme.into()));
+        comes_back(&mut actor);
+        assert!(actor.queue.get(acme).is_none());
+
+        let (mut actor, _inbox) = signed_out_actor(&[(acme, 21)]);
+        actor.note_closed(acme);
+        comes_back(&mut actor);
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+
+        // The form moved to another tab: the wait was for the tab the user signs in from.
+        let (mut actor, _inbox) = signed_out_actor(&[(acme, 21)]);
+        actor.queue.get_mut(acme).unwrap().tab = Some(tab_at(30, form));
+        comes_back(&mut actor);
+        assert!(matches!(step_of(&actor, acme), Step::NeedsYou(_)));
+    }
+
+    /// Two Acme forms stopped at the sign-in. Once one form opened signed in, the other goes on
+    /// in its own tab with the same sign-in. A form on another site, or one whose tab is in the
+    /// middle of a sign-in, waits.
+    #[tokio::test]
+    async fn eightfold_one_sign_in_lets_the_other_forms_on_the_site_go_on() {
+        let first = "https://acme.eightfold.ai/careers/job/111";
+        let second = "https://acme.eightfold.ai/careers/job/222";
+        let signing_in = "https://acme.eightfold.ai/careers/job/444";
+        let elsewhere = "https://starbucks.eightfold.ai/careers/job/333";
+        let (mut actor, mut inbox) = signed_out_actor(&[(first, 21), (second, 22), (signing_in, 24), (elsewhere, 23)]);
+        let at = |pid: u32| format!("https://acme.eightfold.ai/careers/apply?pid={pid}");
+        let tabs = |first: &str| {
+            [
+                (21, first.to_owned()),
+                (22, at(222)),
+                (24, "https://acme.eightfold.ai/candidate/login".to_owned()),
+                (23, "https://starbucks.eightfold.ai/careers/apply?pid=333".to_owned()),
+            ]
+        };
+        let show = |actor: &mut Actor, first: &str| {
+            let tabs = tabs(first);
+            let tabs: Vec<(i32, &str)> = tabs.iter().map(|(id, url)| (*id, url.as_str())).collect();
+            tabs_at(actor, &tabs);
+        };
+        show(&mut actor, "https://acme.eightfold.ai/candidate/login");
+        show(&mut actor, &at(111));
+        assert_eq!(step_of(&actor, first), Step::Filling);
+        for waits in [second, signing_in, elsewhere] {
+            assert!(matches!(step_of(&actor, waits), Step::NeedsYou(_)), "{waits}");
+        }
+        // The first form's fill ends with the form read, signed in.
+        fills_end(&mut actor, &mut inbox).await;
+        actor.queue.get_mut(first).unwrap().step = Step::Filling;
+        let filled = Filled {
+            report: Report {
+                outcomes: Vec::new(),
+                model_problem: None,
+                first_try_failures: Vec::new(),
+                note: None,
+                end: apply::End::Page,
+            },
+            sent: None,
+            system: System::Eightfold,
+            tab: tab_at(21, &at(111)),
+        };
+        let title = actor.queue.get(first).unwrap().title.clone();
+        actor.end_fill(first.into(), title, Ok(Ok(filled)), false, true);
+        assert_eq!(step_of(&actor, second), Step::Filling);
+        assert!(!actor.may_submit[second].load(Ordering::SeqCst));
+        for waits in [signing_in, elsewhere] {
+            assert!(matches!(step_of(&actor, waits), Step::NeedsYou(_)), "{waits}");
+        }
+        fills_end(&mut actor, &mut inbox).await;
+        // The tab in the middle of a sign-in goes on once it is back on its form.
+        show(&mut actor, &at(111));
+        tabs_at(&mut actor, &[(24, &at(444))]);
+        assert_eq!(step_of(&actor, signing_in), Step::Filling);
+        assert!(matches!(step_of(&actor, elsewhere), Step::NeedsYou(_)));
+        fills_end(&mut actor, &mut inbox).await;
+    }
+
+    /// Auto-apply's leave to submit holds for a form that goes on after the sign-in, unless it was taken back.
+    #[tokio::test]
+    async fn eightfold_keeps_auto_apply_permission_after_sign_in() {
+        let acme = "https://acme.eightfold.ai/careers/job/111";
+        let form = "https://acme.eightfold.ai/careers/apply?pid=111";
+        let (mut actor, mut inbox) = signed_out_actor(&[(acme, 21)]);
+        actor.queue.get_mut(acme).unwrap().auto_company = Some("Acme".into());
+        tabs_at(&mut actor, &[(21, "https://acme.eightfold.ai/candidate/login")]);
+        tabs_at(&mut actor, &[(21, form)]);
+        assert!(actor.may_submit[acme].load(Ordering::SeqCst));
+        fills_end(&mut actor, &mut inbox).await;
+    }
+
     /// An actor with one form in Needs You, which the test drives itself. No Chrome is connected.
     fn waiting_actor(report: Option<Report>) -> (Actor, Inbox, String) {
         let address = "https://jobs.ashbyhq.com/example-co/0f3b8231-3a32-478a-b994-3441f4bb9455".to_owned();
@@ -2443,6 +2928,41 @@ mod tests {
             system: None,
         });
         (actor, inbox, address)
+    }
+
+    #[tokio::test]
+    async fn eightfold_rechecks_a_handed_back_form_and_never_repeats_an_uncertain_press() {
+        for uncertain in [false, true] {
+            let mut report = Report::empty();
+            if uncertain {
+                report.end = apply::End::MaybeSent("Check your email.".into());
+            }
+            let (mut actor, mut inbox, address) = waiting_actor(Some(report));
+            actor.queue.get_mut(&address).unwrap().system = Some(System::Eightfold);
+            actor.finish(&address);
+            let step = &actor.queue.get(&address).unwrap().step;
+            if uncertain {
+                assert!(matches!(step, Step::NeedsYou(_)), "{step:?}");
+            } else {
+                assert_eq!(step, &Step::Filling);
+            }
+            let (_, logged) = settled(&mut actor, &mut inbox, &address).await;
+            assert!(!logged.iter().any(|(kind, _)| *kind == ActivityKind::Submitted));
+        }
+    }
+
+    #[tokio::test]
+    async fn eightfold_does_not_log_a_click_when_checks_start() {
+        let (mut actor, _, address) = waiting_actor(None);
+        actor.queue.get_mut(&address).unwrap().system = Some(System::Eightfold);
+        actor.note_progress(&address, Progress::Submitting(System::Eightfold));
+        assert!(
+            actor
+                .activity
+                .iter()
+                .any(|entry| entry.what.contains("started checking"))
+        );
+        assert!(!actor.activity.iter().any(|entry| entry.kind == ActivityKind::Submitted));
     }
 
     /// Follows the news until the run at `address` rests.

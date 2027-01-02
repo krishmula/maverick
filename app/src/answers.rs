@@ -1530,6 +1530,8 @@ mod tests {
                 pay_without_a_range: Some(185_000),
             },
             handed_back: false,
+            eightfold_google_sites: Vec::new(),
+            eightfold_google_account: None,
             given: Vec::new(),
             settled: Vec::new(),
             remembered: Vec::new(),

@@ -2529,10 +2529,7 @@ impl Board {
                 outreach.posting_section(&link, verdict.team.as_deref(), palette, cx),
             )
         });
-        let reviewable = marked == 0
-            && run
-                .as_ref()
-                .is_some_and(|run| run.tab.is_some() && matches!(run.step, Step::NeedsYou(_) | Step::Ready));
+        let reviewable = marked == 0 && run.as_ref().is_some_and(|run| run.can_finish());
         let primary = (!word.is_empty()).then(|| {
             ui::button("approve", name, ui::primary_face(word, Some("a"), palette))
                 .on_click(cx.listener(|this, _, window, cx| this.decide(Decision::Approved, window, cx)))
@@ -3174,7 +3171,7 @@ fn run_status(run: &Run, palette: &Palette) -> impl IntoElement + use<> {
         Step::Filling => (Some(Signal::Model), "Filling the form in a background tab.".to_owned()),
         Step::Submitting => (
             Some(Signal::Model),
-            "Nothing was left for you, so Maverick pressed Submit.".to_owned(),
+            "Checking the application and waiting for the site to confirm submission.".to_owned(),
         ),
         Step::NeedsYou(why) => (Some(Signal::Yours), why.clone()),
         // The report says why Maverick would not submit this form itself, such as an unavailable model.

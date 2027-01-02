@@ -21,6 +21,10 @@ Applications that need input or review move here immediately. The queue keeps wo
 
 Click a posting in **Needs You** or **Queue** to read it in the side pane. **Open application** on the posting, or Enter, brings its tab forward.
 
+For Eightfold applications, Maverick uses the session in your connected Chrome window. To start Google sign-in automatically, put each career site's exact hostname on its own line in `~/Library/Application Support/dev.maverick.app/eightfold-google-sites.txt`. For example, Microsoft Careers uses `apply.careers.microsoft.com`. Add only sites where you already use Google.
+
+Maverick starts Google sign-in once per posting in that tab. If sign-in stops, **Let Maverick finish** can start it one more time. To select an account automatically, save its full email address in `eightfold-google-account.txt` beside the sites file. Maverick selects a single exact match on Google's account chooser. It can also continue when Google confirms you're signing back in to eightfold.ai with that account. If the account is missing, several entries match, or Google requires verification or consent, finish that step in Chrome. Maverick continues when the tab returns to the posting. If the form appears in place and stays in **Needs You**, click **Let Maverick finish**.
+
 In **Settings → Connections → Chrome**, choose 5, 15 (default), 30 or 60 minutes of inactivity, or **Never**. Maverick checks background tabs about every 30 seconds and unloads those nobody used for that long, so they stop using memory. The tab stays in the tab strip. These tabs stay loaded:
 
 - the tab in front of each window

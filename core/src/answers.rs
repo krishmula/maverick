@@ -70,6 +70,10 @@ pub struct Answers {
     /// Only for a run started by Let Maverick finish. Never saved or loaded.
     #[serde(skip)]
     pub handed_back: bool,
+    #[serde(skip)]
+    pub eightfold_google_sites: Vec<String>,
+    #[serde(skip)]
+    pub eightfold_google_account: Option<String>,
     /// What the user answered for this one application, away from the form. Never saved here.
     #[serde(skip)]
     pub given: Vec<Given>,
@@ -818,6 +822,7 @@ impl Question {
                 "data consent"
                     | "privacy consent"
                     | "data privacy consent"
+                    | "by checking this you agree to the microsoft data privacy notice (dpn)"
                     | "please read the privacy policy"
                     | "please read the privacy notice"
             ) {
@@ -1056,6 +1061,18 @@ impl Answers {
         let mut answers = Self::load(file)?;
         answers.voice = Voice::load(&file.with_file_name("voice.json"))?;
         answers.remembered = load_given(file)?;
+        if let Ok(sites) = fs::read_to_string(file.with_file_name("eightfold-google-sites.txt")) {
+            answers.eightfold_google_account = fs::read_to_string(file.with_file_name("eightfold-google-account.txt"))
+                .ok()
+                .map(|email| email.trim().to_owned())
+                .filter(|email| email.contains('@') && !email.contains(char::is_whitespace));
+            answers.eightfold_google_sites = sites
+                .lines()
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
         Ok(answers)
     }
 
@@ -2267,6 +2284,7 @@ mod tests {
             "I acknowledge",
             "I confirm",
             "Data consent",
+            "By checking this you agree to the Microsoft Data Privacy Notice (DPN).",
             "I confirm that I have read the privacy notice",
             "By clicking “I agree”, I acknowledge that I have read and understood the terms and conditions.*",
             "I hereby certify that all information I have provided in this application is true, complete and correct to the best of my knowledge.",
@@ -3065,6 +3083,37 @@ mod tests {
         saved.save(&file).unwrap();
         assert_eq!(Answers::load(&file), Ok(saved.clone()));
         assert_eq!(Answers::load_optional(&file), Ok(Some(saved)));
+    }
+
+    #[test]
+    fn eightfold_google_sites_are_local_to_the_answers_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("answers.json");
+        answers().save(&file).unwrap();
+        assert!(
+            Answers::load_with_voice(&file)
+                .unwrap()
+                .eightfold_google_sites
+                .is_empty()
+        );
+        fs::write(
+            scratch.path().join("eightfold-google-sites.txt"),
+            "apply.careers.microsoft.com\n\nacme.eightfold.ai\n",
+        )
+        .unwrap();
+        assert!(
+            Answers::load_with_voice(&file)
+                .unwrap()
+                .eightfold_google_account
+                .is_none()
+        );
+        fs::write(scratch.path().join("eightfold-google-account.txt"), "ada@example.org\n").unwrap();
+        let loaded = Answers::load_with_voice(&file).unwrap();
+        assert_eq!(loaded.eightfold_google_account.as_deref(), Some("ada@example.org"));
+        assert_eq!(
+            loaded.eightfold_google_sites,
+            ["apply.careers.microsoft.com", "acme.eightfold.ai"]
+        );
     }
 
     #[test]

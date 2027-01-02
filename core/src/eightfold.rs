@@ -11,8 +11,9 @@
 //! reads the questions on screen and takes their options from the reply. A question that shows
 //! after an answer, such as the state after the country, is filled in the next round.
 //!
-//! Most sites take applications without an account. Microsoft's does not, and its sign-in goes
-//! through Microsoft, LinkedIn, Google or Facebook, which Maverick leaves to the user.
+//! Most sites take applications without an account. Some, such as Microsoft's and Acme's, do
+//! not. Maverick starts Google sign-in on sites the user chose. A tab still showing the sign-in after the
+//! user signed in elsewhere, such as in another tab on the same site, loads the form again once.
 //!
 //! Verified on live forms without an account: the resume upload and its privacy agreement, text
 //! fields, the phone as a number box, a date, yes or no questions, drop-down lists, tick boxes,
@@ -28,8 +29,8 @@ use serde::Deserialize;
 
 use crate::answers::{Answer, Answers, Kind, Question, Role};
 use crate::apply::{
-    self, End, Enter, Field, FieldResult, FillError, Form, Outcome, Problem, Report, during, expect_value, plain_text,
-    quoted, settles,
+    self, End, Enter, Field, FieldResult, FillError, FirstTryFailure, Form, Outcome, Problem, Report, during,
+    expect_value, plain_text, quoted, settles,
 };
 use crate::page::{Key, Locator, Page, PageError};
 
@@ -41,14 +42,116 @@ pub const SUBMITTED: &str = r#"#form-submission-success-message, [data-test-id="
 /// press on Submit.
 pub const REFUSED: &str = r#"[...document.querySelectorAll('[id$="_error"]')].filter(error => error.getClientRects().length && getComputedStyle(error).visibility !== "hidden").map((error) => error.textContent.replace(/\s+/g, " ").trim()).filter(Boolean)"#;
 
+pub(crate) const REMEMBER_REJECTION: &str = r#"(() => {
+    const keys = [...document.querySelectorAll('[id$="_error"]')]
+        .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden" && el.textContent.trim())
+        .map(el => el.id.slice(0, -6));
+    const values = key => JSON.stringify([...document.querySelectorAll('input:not([type=hidden]):not([type=password]), textarea, select')]
+        .filter(el => !el.disabled && (key === null || el.id === key || el.name === key ||
+            el.closest('[id="' + CSS.escape(key) + '"], [id="' + CSS.escape(key + "-country-code") + '"]')))
+        .map(el => [el.id, el.name, el.value, el.checked]));
+    const refused = (keys.length ? keys : [null]).map(key => {
+        const before = values(key);
+        return () => values(key) === before;
+    });
+    window.__maverickEightfoldPress = {unchanged:() => refused.some(check => check())};
+    return true;
+})()"#;
+
+pub(crate) async fn same_tab(page: &Page, expected: &str) -> Result<bool, PageError> {
+    let url = page.evaluate("location.href").await?;
+    let Some((site, pid)) = url.as_str().and_then(posting_on_any_site) else {
+        return Ok(false);
+    };
+    let Some((approved, job)) = posting_on_any_site(expected) else {
+        return Ok(false);
+    };
+    Ok(pid == job
+        && (site == approved
+            || (approved.ends_with(".eightfold.ai")
+                && !site.ends_with(".eightfold.ai")
+                && branded_site(page, url.as_str().unwrap_or_default()).await?)))
+}
+
+pub(crate) async fn check_submit(page: &Page, expected: Option<&str>) -> Result<Option<String>, PageError> {
+    if let Some(expected) = expected {
+        let url = page.evaluate("location.href").await?;
+        let actual = url.as_str().unwrap_or_default();
+        if posting_on_any_site(actual).is_none()
+            || posting_on_any_site(actual) != posting_on_any_site(expected)
+            || !matches!(
+                actual.split('?').next().and_then(|url| url.split_once("/careers/")),
+                Some((_, "apply" | "apply/"))
+            )
+            || (!is_posting(actual) && !branded_site(page, actual).await?)
+        {
+            return Ok(Some(
+                "The tab is no longer on the approved Eightfold application. Check it before submitting.".into(),
+            ));
+        }
+    }
+    let missing = page
+        .evaluate(&format!(
+            "({READ}).find(field => field.required && !field.held && field.control !== 'file')?.title ?? null"
+        ))
+        .await?;
+    if let Some(name) = missing.as_str() {
+        return Ok(Some(format!("Check {name} in the tab. Eightfold needs an answer.")));
+    }
+    let result = page.evaluate(r#"(() => {
+        const controls = () => [...document.querySelectorAll('input:not([type=hidden]):not([type=password]), textarea, select')]
+            .filter(el => !el.disabled && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+        // Each box of a required group says it is required, and one ticked box answers the group.
+        const answered = box => box.checked || !!box.name &&
+            [...box.closest('[role="group"]')?.querySelectorAll('input[type="checkbox"]') ?? []]
+                .some(other => other.name === box.name && other.checked);
+        const last = window.__maverickEightfoldPress;
+        if (last && !last.unchanged) return "Eightfold has not confirmed the last submission. Check the tab and your email.";
+        if (last && last.unchanged()) return "Eightfold rejected these answers. Correct the flagged field before trying again.";
+        for (const el of controls()) {
+            const label = el.getAttribute("aria-labelledby") ?? "";
+            const owner = label.endsWith("_label") ? document.getElementById(label.slice(0, -6)) : null;
+            const group = owner?.contains(el) ? owner : el.closest('[aria-owns]');
+            const selected = el.matches('input[role="combobox"]') &&
+                group?.querySelector('[id^="selectPill"] button[aria-label^="Remove "]');
+            const missing = !selected && el.getAttribute("aria-required") === "true" &&
+                (el.type === "checkbox" ? !answered(el) : !["radio","file"].includes(el.type) && !el.value.trim());
+            if (el.validity.valid && !missing && el.getAttribute("aria-invalid") !== "true") continue;
+            const name = el.labels?.[0]?.innerText || el.getAttribute("aria-label") || el.name || el.id || "the highlighted field";
+            return "Check " + name + ": " + (el.validationMessage || "Eightfold needs a valid answer.");
+        }
+        if (!window.__maverickWatchingEightfold) {
+            window.__maverickWatchingEightfold = true;
+            document.addEventListener("click", event => {
+                if (!event.isTrusted || !event.target.closest('button[data-test-id="submitApplicationButton"]')) return;
+                window.__maverickEightfoldPress = {};
+            }, true);
+        }
+        return null;
+    })()"#).await?;
+    Ok(result.as_str().map(str::to_owned))
+}
+
 /// How long the application gets to show its form, or a sign-in, after it opens.
 const SCREEN_WAIT: Duration = Duration::from_secs(30);
 const LOOK_GAP: Duration = Duration::from_millis(400);
 const UPLOAD_WAIT: Duration = Duration::from_secs(45);
 /// How long the privacy agreement gets to close after a click, before Maverick clicks again.
 const AGREEMENT_GAP: Duration = Duration::from_millis(1500);
-/// How many times the fill reads the page again for questions that an answer brought out.
-const MOST_ROUNDS: usize = 5;
+/// How many rounds of questions the fill takes. A round is one read of the page that found
+/// something to fill. A question that shows after an answer comes in the next round.
+const MOST_ROUNDS: usize = 8;
+/// How long the fill keeps reading a form that shows nothing new to fill, for a question that
+/// shows a moment after an answer, as a city does after its state.
+const LATE_WAIT: Duration = Duration::from_millis(2500);
+/// How long the fill waits for a control that is disabled until an answer, such as the state
+/// until the country is chosen.
+const ENABLE_WAIT: Duration = Duration::from_secs(8);
+/// How long after the resume went in the fill keeps reading the form, because Eightfold reads
+/// the resume into the form late, and then wipes what was typed.
+const RESUME_WATCH: Duration = Duration::from_secs(8);
+/// How many times the fill enters an answer again that a late resume read wiped.
+const MOST_REFILLS: u32 = 2;
 /// How long Eightfold gets to read an uploaded resume into the form.
 const PARSE_WAIT: Duration = Duration::from_secs(15);
 /// How often in a row the form's fields must look the same before the resume counts as read.
@@ -57,6 +160,26 @@ const STEADY_LOOKS: u32 = 5;
 /// True for an address on an Eightfold career site that names a posting.
 pub fn is_posting(address: &str) -> bool {
     posting(address).is_some()
+}
+
+pub(crate) fn is_receipt(initial: &str, current: &str) -> bool {
+    let Some((host, pid)) = posting_on_any_site(initial) else {
+        return false;
+    };
+    let Some((path, query)) = current.split_once('?') else {
+        return false;
+    };
+    path.trim_end_matches('/') == format!("https://{host}/careers/apply/success") && query_pid(query, None) == Some(pid)
+}
+
+fn query_pid<'a>(query: &'a str, path_id: Option<&'a str>) -> Option<&'a str> {
+    let mut ids = query
+        .split('#')
+        .next()?
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("pid="));
+    let Some(id) = ids.next() else { return path_id };
+    (ids.next().is_none() && path_id.is_none_or(|path| path == id)).then_some(id)
 }
 
 /// The posting's page, `https://<site>/careers/job/<pid>`.
@@ -74,25 +197,47 @@ pub fn job_data_address(address: &str) -> Option<String> {
     posting(address).map(|(host, pid)| format!("https://{host}/api/apply/v2/jobs/{pid}"))
 }
 
+pub(crate) async fn branded_site(page: &Page, address: &str) -> Result<bool, PageError> {
+    if posting_on_any_site(address).is_none() {
+        return Ok(false);
+    }
+    let evidence = page.evaluate(r#"(() => {
+        const scripts = [...document.scripts].filter(script => script.src && new URL(script.src).origin === location.origin);
+        return [["pcsx-data", "pcsxPwa"], ["smartApplyData", "smartApply"]].some(([id, name]) =>
+            document.getElementById(id)?.textContent.trim() &&
+            scripts.some(script => new URL(script.src).pathname.startsWith("/gen/js/" + name + ".")));
+    })()"#).await?;
+    Ok(evidence == true)
+}
+
 /// The site and the posting's number.
 fn posting(address: &str) -> Option<(&str, &str)> {
     let (host, pid) = posting_on_any_site(address)?;
-    let site = (host.ends_with(".eightfold.ai") && host != "app.eightfold.ai") || host == "apply.careers.microsoft.com";
+    let site = (host.ends_with(".eightfold.ai") && host != "app.eightfold.ai")
+        || matches!(
+            host,
+            "apply.careers.microsoft.com" | "explore.jobs.netflix.net" | "careers.qualcomm.com"
+        );
     site.then_some((host, pid))
 }
 
 /// The site and the posting's number, on a site of any name. An employer may send its
 /// `eightfold.ai` address on to its own, such as `careers.example.com`, with the same paths.
-fn posting_on_any_site(address: &str) -> Option<(&str, &str)> {
+pub(crate) fn posting_on_any_site(address: &str) -> Option<(&str, &str)> {
     let rest = address.strip_prefix("https://")?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    let path = path.split('#').next()?;
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let path = path.split('#').next().unwrap_or(path);
     let pid = match path.strip_prefix("careers/job/") {
-        Some(rest) => rest.split('/').next()?,
-        None if matches!(path, "careers" | "careers/" | "careers/apply" | "careers/apply/") => {
-            query.split(['&', '#']).find_map(|pair| pair.strip_prefix("pid="))?
-        }
+        Some(rest) => query_pid(query, rest.split('/').next())?,
+        None if matches!(path, "careers" | "careers/" | "careers/apply" | "careers/apply/") => query_pid(query, None)?,
         None => return None,
     };
     (!pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())).then_some((host, pid))
@@ -109,13 +254,47 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     let form = posting_on_any_site(&address)
         .map(|(host, pid)| format!("https://{host}/careers/apply?pid={pid}"))
         .ok_or_else(|| FillError::NotAPosting(address.clone()))?;
-    if !address.contains("/careers/apply") {
+    let navigated = !address.contains("/careers/apply");
+    if navigated {
         page.navigate(&form).await.map_err(during("opening the application"))?;
     }
-    match screen(page).await? {
+    let mut shown = screen(page).await?;
+    // A page keeps its sign-in after the user signed in in another tab on the site, and a page
+    // that signed in without loading again can keep it too. Only a fresh load shows the form.
+    if matches!(shown, Screen::SignIn) && !navigated {
+        page.navigate(&form)
+            .await
+            .map_err(during("opening the application again after the sign-in"))?;
+        shown = screen(page).await?;
+    }
+    let google = posting(&form).is_some_and(|(host, _)| answers.eightfold_google_sites.iter().any(|site| site == host));
+    if google && matches!(shown, Screen::SignIn) {
+        shown = google_sign_in(
+            page,
+            &form,
+            answers.eightfold_google_account.as_deref(),
+            answers.handed_back,
+        )
+        .await?;
+    }
+    match shown {
         Screen::Form => {}
         Screen::SignIn => return Err(sign_in_needed()),
         Screen::Closed => return Err(FillError::Closed),
+    }
+    if google {
+        let email = page
+            .evaluate("document.getElementById('Contact_Information_email')?.value?.trim() || ''")
+            .await
+            .map_err(during("checking the signed-in email"))?;
+        if email
+            .as_str()
+            .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case(answers.email.trim()))
+        {
+            return Err(FillError::SignIn(
+                "Eightfold shows a different email. Check the signed-in account before continuing.".into(),
+            ));
+        }
     }
     page.evaluate(NO_FILE_PREVIEWS)
         .await
@@ -156,12 +335,79 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     // The questions in the order the fill took them, each with what happened to it last.
     let mut taken: Vec<(String, Outcome)> = Vec::new();
     let mut tried_again: HashSet<String> = HashSet::new();
-    for _ in 0..MOST_ROUNDS {
+    let mut rounds = 0;
+    let mut quiet_since: Option<Instant> = None;
+    let mut watch_until: Option<Instant> = None;
+    let mut refills: HashMap<String, u32> = HashMap::new();
+    let mut taken_again: HashSet<String> = HashSet::new();
+    loop {
         let seen = page.evaluate(READ).await.map_err(during("reading the form"))?;
         let seen: Vec<Seen> = Vec::deserialize(seen)
             .map_err(|error| FillError::UnexpectedForm(format!("the form's fields could not be read: {error}")))?;
+        // A late resume read empties what was typed. An answer that went in and is gone from the
+        // form goes in again. A box that holds anything, even something else, stays as it is: it
+        // may be what the user typed.
+        for field in &seen {
+            let went_in = taken
+                .iter()
+                .any(|(path, outcome)| *path == field.path && matches!(outcome.result, FieldResult::Filled { .. }));
+            let tries = refills.entry(field.path.clone()).or_default();
+            if watch_until.is_some()
+                && went_in
+                && !field.held
+                && !field.waiting
+                && refillable(&field.control)
+                && *tries < MOST_REFILLS
+            {
+                *tries += 1;
+                done.remove(&field.path);
+            }
+        }
+        // The answer stays the one on show, which may be the user's. Only the site's old error goes.
+        // A resume still to go in can change the lists, so they wait for it.
+        let resume_open = seen
+            .iter()
+            .any(|seen| seen.control == "resume" && !seen.held && !done.contains(&seen.path));
+        if let Some(field) = seen
+            .iter()
+            .find(|seen| seen.rejected && !seen.waiting && !resume_open && !taken_again.contains(&seen.path))
+        {
+            taken_again.insert(field.path.clone());
+            eightfold
+                .accept_agreement(page)
+                .await
+                .map_err(during("accepting the privacy agreement"))?;
+            match take_again(page, &field.path).await {
+                Ok(()) => {}
+                Err(Problem::Page(error)) if error.ends_the_work() => {
+                    return Err(during("getting the site to check a list again")(error));
+                }
+                Err(problem) => whole.add_first_try_failures(vec![FirstTryFailure {
+                    title: field.title.clone(),
+                    problem: problem.to_string(),
+                }]),
+            }
+            continue;
+        }
+        let waiting = seen
+            .iter()
+            .filter(|seen| seen.waiting && !done.contains(&seen.path))
+            .count();
         let new = to_fill(seen, &done);
         if new.is_empty() {
+            // Nothing to fill yet. A question may still show, a disabled control may still open,
+            // or the resume may still be read, so the form is read again for a while.
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            let wait = if waiting > 0 { ENABLE_WAIT } else { LATE_WAIT };
+            if since.elapsed() >= wait && watch_until.is_none_or(|until| Instant::now() >= until) {
+                break;
+            }
+            tokio::time::sleep(LOOK_GAP).await;
+            continue;
+        }
+        quiet_since = None;
+        rounds += 1;
+        if rounds > MOST_ROUNDS {
             break;
         }
         // Eightfold reads an uploaded resume into the form a moment after it shows the file. On a
@@ -210,6 +456,7 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         }
         if alone {
             parsed(page).await?;
+            watch_until = Some(Instant::now() + RESUME_WATCH);
         }
     }
     whole.outcomes = taken.into_iter().map(|(_, outcome)| outcome).collect();
@@ -243,11 +490,182 @@ async fn parsed(page: &Page) -> Result<(), FillError> {
     Ok(())
 }
 
+// Only the Google account chooser may select an identity. Leave consent and challenges alone.
+const GOOGLE_CHOOSER: &str = r#"location.origin === 'https://accounts.google.com' &&
+    /^\/(?:v\d+\/)?(?:signin\/(?:oauth\/)?)?(?:accountchooser|chooseaccount)\/?$/i.test(location.pathname)"#;
+
+async fn choose_google_account(page: &Page, account: &str) -> Result<(), FillError> {
+    let row = Locator::script(
+        "saved Google account",
+        format!(
+            r#"(() => {{
+        if (!({GOOGLE_CHOOSER})) return null;
+        const email = {}.toLowerCase();
+        const matches = new Set();
+        for (const el of document.querySelectorAll('[data-identifier], [data-email]')) {{
+            if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue;
+            const ids = [el.dataset.identifier, el.dataset.email].filter(Boolean);
+            if (!ids.length || !ids.every(id => id.trim().toLowerCase() === email)) continue;
+            const row = el.closest('[role=link], [role=button], button, a') || el;
+            if (row.closest('[aria-disabled=true], [disabled], [inert]')) continue;
+            matches.add(row);
+        }}
+        return matches.size === 1 ? [...matches][0] : null;
+    }})()"#,
+            quoted(account)
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let status = format!(
+        "!({GOOGLE_CHOOSER}) ? 'away' : ({}) ? 'found' : 'waiting'",
+        row.as_script()
+    );
+    loop {
+        match page.evaluate(&status).await.ok().as_ref().and_then(|v| v.as_str()) {
+            Some("waiting") if Instant::now() < deadline => tokio::time::sleep(LOOK_GAP).await,
+            Some("found") => return page.click(&row).await.map_err(|_| sign_in_needed()),
+            Some("away") => return Ok(()),
+            _ => {
+                return Err(FillError::SignIn(
+                    "Select your Google account. Maverick could not identify one matching account.".into(),
+                ));
+            }
+        }
+    }
+}
+
+const GOOGLE_RETURN: &str =
+    "location.origin === 'https://accounts.google.com' && location.pathname === '/signin/oauth/id'";
+
+async fn continue_google_sign_in(page: &Page, account: &str) -> Result<(), FillError> {
+    let button = Locator::script(
+        "Continue signing back in to Eightfold",
+        format!(
+            r#"(() => {{
+        if (!({GOOGLE_RETURN})) return null;
+        const text = document.body.innerText.toLowerCase();
+        const heading = [...document.querySelectorAll('h1, [role=heading]')].some(el =>
+            el.getClientRects().length && /^you['’]re signing back in to eightfold\.ai$/i.test(el.innerText.trim()));
+        if (!heading || /access to|wants |permissions?|allow |will share|additional access|agree to|verify your/i.test(text)) return null;
+        const emails = text.match(/[a-z0-9._%+\-]+@[a-z0-9.\-]+/g) || [];
+        if (!emails.length || emails.some(email => email !== {}.toLowerCase())) return null;
+        const buttons = [...document.querySelectorAll('button,[role=button]')].filter(el =>
+            el.getClientRects().length && el.innerText.trim() === 'Continue' && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        return buttons.length === 1 ? buttons[0] : null;
+    }})()"#,
+            quoted(account)
+        ),
+    );
+    page.click(&button)
+        .await
+        .map_err(|_| FillError::SignIn("Check Google's sign-in prompt and account before continuing.".into()))
+}
+
+async fn google_sign_in(
+    page: &Page,
+    form: &str,
+    account: Option<&str>,
+    handed_back: bool,
+) -> Result<Screen, FillError> {
+    let (host, pid) = posting(form).ok_or_else(sign_in_needed)?;
+    let key = quoted(&format!("maverick.google.{pid}"));
+    let eligible = format!(
+        r#"location.origin === {} && /^\/careers\/apply\/?$/.test(location.pathname)
+        && new URLSearchParams(location.search).getAll('pid').join(',') === {}"#,
+        quoted(&format!("https://{host}")),
+        quoted(pid)
+    );
+    let button = Locator::script(
+        "Google sign-in",
+        format!(
+            r#"(() => {{
+        if (!({eligible}) || ({LOOK}) !== "sign-in") return null;
+        const buttons = [...document.querySelectorAll('button, a, [role=button]')].filter(el =>
+            el.getClientRects().length && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+            /^(?:sign in (?:using|with)|continue with) Google$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g,' ')));
+        return buttons.length === 1 ? buttons[0] : null;
+    }})()"#
+        ),
+    );
+    // Only an explicit handback can start a second sign-in after the first window closed.
+    let claim = format!(
+        r#"(() => {{
+        const previous = sessionStorage.getItem({key});
+        if (!({}) || (previous && !({handed_back} && previous === 'started'))) return false;
+        sessionStorage.setItem({key}, previous ? 'retried' : 'started');
+        return true;
+    }})()"#,
+        button.as_script()
+    );
+    let mut before = page.tab_ids();
+    if page.evaluate(&claim).await.ok() != Some(serde_json::Value::Bool(true)) {
+        return Ok(Screen::SignIn);
+    }
+    page.click(&button).await.map_err(|_| sign_in_needed())?;
+    let deadline = Instant::now() + SCREEN_WAIT;
+    let check =
+        format!("({eligible}) ? ({LOOK}) : ({GOOGLE_CHOOSER}) ? 'chooser' : ({GOOGLE_RETURN}) ? 'return' : 'away'");
+    let mut selected = false;
+    let mut continued = false;
+    let mut redirect_until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        tokio::time::sleep(LOOK_GAP).await;
+        let Ok(state) = page.evaluate(&check).await else {
+            continue;
+        };
+        match state.as_str() {
+            Some("form") => return Ok(Screen::Form),
+            Some("closed") => return Ok(Screen::Closed),
+            Some("return") if !continued => {
+                continue_google_sign_in(page, account.ok_or_else(sign_in_needed)?).await?;
+                continued = true;
+                redirect_until = Instant::now() + Duration::from_secs(5);
+            }
+            Some("chooser") if !selected && !continued => {
+                choose_google_account(page, account.ok_or_else(sign_in_needed)?).await?;
+                selected = true;
+                redirect_until = Instant::now() + Duration::from_secs(5);
+            }
+            Some("away") if Instant::now() >= redirect_until => return Ok(Screen::SignIn),
+            Some("sign-in") if !continued => {
+                if let Some(account) = account
+                    && let Some(popup) = page
+                        .new_popup(&mut before, |url| {
+                            url.strip_prefix("https://accounts.google.com/").is_some_and(|path| {
+                                let route = path.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+                                route == "signin/oauth/id"
+                                    || !selected
+                                        && matches!(
+                                            route.rsplit('/').next().unwrap_or("").to_ascii_lowercase().as_str(),
+                                            "chooseaccount" | "accountchooser"
+                                        )
+                            })
+                        })
+                        .await
+                {
+                    let picked = if popup.evaluate(GOOGLE_RETURN).await.is_ok_and(|v| v == true) {
+                        continued = true;
+                        continue_google_sign_in(&popup, account).await
+                    } else if !selected {
+                        selected = true;
+                        choose_google_account(&popup, account).await
+                    } else {
+                        Ok(())
+                    };
+                    let _ = popup.detach().await;
+                    picked?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Screen::SignIn)
+}
+
 fn sign_in_needed() -> FillError {
     FillError::SignIn(
-        "This Eightfold career site shows the application only to a signed-in account, and its sign-in goes \
-         through Microsoft, LinkedIn, Google or Facebook, which Maverick leaves to you. Sign in in that tab, \
-         then click Let Maverick finish."
+        "Sign in to Eightfold in the application tab. Maverick continues when the site returns to this posting. \
+         If the form opens in place, click Let Maverick finish."
             .into(),
     )
 }
@@ -260,16 +678,6 @@ enum Screen {
 
 /// Waits for the application to show its form, a sign-in, or word that the posting is gone.
 async fn screen(page: &Page) -> Result<Screen, FillError> {
-    const LOOK: &str = r#"(() => {
-        const shown = (el) => el.getClientRects().length > 0;
-        const text = document.body?.innerText ?? "";
-        const buttons = [...document.querySelectorAll("button")].filter(shown);
-        if (buttons.some((button) => /^sign in (using|with) /i.test(button.textContent.trim()))) return "sign-in";
-        if (/need to be logged.in to apply/i.test(text)) return "sign-in";
-        if (/no longer (available|accepting)|is not valid\. please select a different position|job .* not found/i.test(text)) return "closed";
-        if ([...document.querySelectorAll('label[id$="_label"], legend[id$="_legend"]')].some(shown)) return "form";
-        return "waiting";
-    })()"#;
     let deadline = Instant::now() + SCREEN_WAIT;
     loop {
         let looked = page
@@ -291,6 +699,20 @@ async fn screen(page: &Page) -> Result<Screen, FillError> {
         tokio::time::sleep(LOOK_GAP).await;
     }
 }
+
+/// Says what the application shows. The form comes before a button to sign in: a signed-in page
+/// can still offer one, as to link a profile, and only the words that the application needs a
+/// signed-in account outrank the form.
+const LOOK: &str = r#"(() => {
+    const shown = (el) => el.getClientRects().length > 0;
+    const text = document.body?.innerText ?? "";
+    if (/need to be logged.in to apply/i.test(text)) return "sign-in";
+    if (/no longer (available|accepting)|is not valid\. please select a different position|job .* not found/i.test(text)) return "closed";
+    if ([...document.querySelectorAll('label[id$="_label"], legend[id$="_legend"]')].some(shown)) return "form";
+    const buttons = [...document.querySelectorAll('button, a, [role=button]')].filter(shown);
+    if (buttons.some(button => /^(sign in (using|with) |continue with Google$)/i.test((button.innerText || button.getAttribute('aria-label') || '').trim()))) return "sign-in";
+    return "waiting";
+})()"#;
 
 /// Keeps the page from showing an uploaded file in a frame.
 ///
@@ -328,26 +750,50 @@ struct Asked {
     description: String,
 }
 
-/// Fetches the questions the page asked for, as the page asked for them, and keeps them on the
-/// page for `READ`. Also fetches the job description for the model.
+/// Fetches the questions, and keeps them on the page for `READ`. Also fetches the job description
+/// for the model.
+///
+/// A tab can retain requests from before sign-in or from a different posting.
 const QUESTIONS: &str = r#"(async () => {
-    const asked = performance.getEntriesByType("resource").map((entry) => entry.name)
-        .find((name) => name.includes("/api/application/v2/questions"));
     const pid = new URLSearchParams(location.search).get("pid");
-    let address = asked;
-    if (!address) {
-        let domain = "";
-        try { domain = JSON.parse(document.getElementById("pcsx-data")?.textContent ?? "{}").domain ?? ""; } catch {}
-        address = `/api/application/v2/questions?domain=${encodeURIComponent(domain)}&pids=${pid}&user_mode=logged_out_candidate`;
+    const newest = performance.getEntriesByType("resource").map(entry => entry.name).reverse().find(name => {
+        if (!name.startsWith(location.origin + "/")) return false;
+        const url = new URL(name);
+        return url.pathname === "/api/application/v2/questions" && url.searchParams.get("pids") === pid;
+    });
+    const byTheSession = (address) => {
+        const url = new URL(address, location.href);
+        url.searchParams.delete("user_mode");
+        return url.pathname + url.search;
+    };
+    let domain = "";
+    try { domain = JSON.parse(document.getElementById("pcsx-data")?.textContent ?? "{}").domain ?? ""; } catch {}
+    const plain = `/api/application/v2/questions?domain=${encodeURIComponent(domain)}&pids=${pid}`;
+    const addresses = [...new Set([
+        newest?.includes("user_mode=logged_out_candidate") ? null : newest,
+        newest && byTheSession(newest),
+        plain,
+        `${plain}&user_mode=logged_out_candidate`,
+    ].filter(Boolean))];
+    let first = null;
+    let found = null;
+    for (const address of addresses) {
+        let status = 0, message = "", body = {};
+        try {
+            const reply = await fetch(address, { credentials: "include" });
+            try { body = await reply.json(); } catch {}
+            status = Number(body.status ?? reply.status);
+            message = String(body.error?.message || body.data?.message || "");
+        } catch (error) {
+            message = String(error);
+        }
+        if (status === 200 && Array.isArray(body.data?.fields)) { found = body; break; }
+        if (status === 200) { status = 502; message = "Eightfold returned no questions."; }
+        first ??= { status, message };
     }
-    const reply = await fetch(address, { credentials: "include" });
-    let body = {};
-    try { body = await reply.json(); } catch {}
-    const status = Number(body.status ?? reply.status);
-    const message = String(body.error?.message || body.data?.message || "");
-    if (status !== 200) return { status, message };
-    window.__maverickQuestions = body.data?.fields ?? [];
-    const position = (body.data?.positions ?? [])[0] ?? {};
+    if (!found) return first;
+    window.__maverickQuestions = found.data?.fields ?? [];
+    const position = (found.data?.positions ?? [])[0] ?? {};
     const places = (position.locations ?? []).join("; ");
     const job = [position.name, places].filter(Boolean).join(", ");
     let description = "";
@@ -355,7 +801,7 @@ const QUESTIONS: &str = r#"(async () => {
         const posting = await fetch(`/api/apply/v2/jobs/${pid}`, { credentials: "include" });
         if (posting.ok) description = (await posting.json()).job_description ?? "";
     } catch {}
-    return { status, message, job, description };
+    return { status: 200, message: "", job, description };
 })()"#;
 
 /// One question on screen, as the page script reads it.
@@ -366,12 +812,19 @@ struct Seen {
     /// The question's id in Eightfold's reply, or empty when the reply has none for it.
     #[serde(default)]
     id: String,
-    /// `resume`, `file`, `text`, `textarea`, `phone`, `date`, `radios`, `select`, `checks`, `check`,
+    /// `resume`, `file`, `text`, `textarea`, `phone`, `date`, `radios`, `select`, `multiselect`,
+    /// `checks`, `check`,
     /// or what else the page shows.
     control: String,
     title: String,
     required: bool,
     held: bool,
+    /// True for a list that shows an answer the site marks as wrong.
+    #[serde(default)]
+    rejected: bool,
+    /// True while the control is disabled, as the state is until the country is chosen.
+    #[serde(default)]
+    waiting: bool,
     #[serde(default)]
     options: Vec<String>,
 }
@@ -415,10 +868,17 @@ const READ: &str = r#"(() => {
         const title = clean(label.textContent);
         const required = /(^|\s)required-/.test(label.className) || question?.required === true;
         // A site may number its questions, and the id is read as text either way.
-        const base = { path, id: String(question?.questionId ?? ""), title, required, options: [] };
+        const off = (el) => !!el && (el.disabled === true || el.getAttribute("aria-disabled") === "true");
+        const box_input = control?.matches?.("input, textarea") ? control : control?.querySelector?.('input[role="combobox"], input, textarea');
+        const base = { path, id: String(question?.questionId ?? ""), title, required, waiting: off(control) || off(box_input), options: [] };
         const file = box.querySelector('input[type="file"]');
         if (type === "resumeUpload" || (file && /^resume_/i.test(path))) {
-            out.push({ ...base, control: "resume", held: /\.(pdf|docx?)\b/i.test(box.innerText) });
+            // Signed-in sites can show a saved resume only in the closed dropdown's value.
+            const picker = box.querySelector('input[role="combobox"]');
+            const held = picker ? picker.getAttribute("aria-expanded") === "false" &&
+                picker.getAttribute("aria-invalid") !== "true" && /\.(pdf|docx?)$/i.test(picker.value.trim())
+                : /\.(pdf|docx?)\b/i.test(box.innerText);
+            out.push({ ...base, control: "resume", held });
         } else if (file) {
             out.push({ ...base, control: "file", held: false });
         } else if (control?.getAttribute("role") === "radiogroup") {
@@ -426,10 +886,14 @@ const READ: &str = r#"(() => {
             out.push({ ...base, control: "radios", held: radios.some((radio) => radio.checked), options: radios.map(labelFor) });
         } else if (control?.querySelector('input[role="combobox"]')) {
             const options = optionsOf(question);
+            const input = control.querySelector('input[role="combobox"]');
             out.push({
                 ...base,
-                control: options && options.length > 0 ? "select" : "search",
-                held: control.querySelector('input[role="combobox"]').value.trim() !== "",
+                control: !options?.length ? "search"
+                    : /select-wrapper-multiple/.test(control.className) ? "multiselect" : "select",
+                rejected: input.value.trim() !== "" && input.getAttribute("aria-invalid") === "true",
+                held: input.value.trim() !== "" ||
+                    !!control.querySelector('[id^="selectPill"] button[aria-label^="Remove "]'),
                 options: options ?? [],
             });
         } else if (box.querySelector('input[type="checkbox"]')) {
@@ -461,8 +925,19 @@ const READ: &str = r#"(() => {
 /// the user has a phone number without one, and the phone number would fill it.
 fn to_fill(seen: Vec<Seen>, done: &HashSet<String>) -> Vec<Seen> {
     seen.into_iter()
-        .filter(|seen| !done.contains(&seen.path) && (seen.required || !asks_for_extension(&seen.title)))
+        .filter(|seen| {
+            !done.contains(&seen.path) && !seen.waiting && (seen.required || !asks_for_extension(&seen.title))
+        })
         .collect()
+}
+
+/// True for a control whose answer a late resume read can wipe, and that is empty when it holds
+/// nothing. A tick box is not one: it holds nothing when the answer was no.
+fn refillable(control: &str) -> bool {
+    matches!(
+        control,
+        "text" | "textarea" | "phone" | "date" | "select" | "multiselect" | "search" | "radios"
+    )
 }
 
 /// One field for each control, in the same order, so that each outcome belongs to its control.
@@ -524,7 +999,7 @@ fn question_of(seen: &Seen) -> (Kind, Option<Role>) {
         // A country list words its countries its own way, so the fill picks the nearest one.
         "select" | "search" if role == Some(Role::Country) => Kind::Search,
         "radios" | "select" => Kind::Choice { options: options() },
-        "checks" => Kind::Choices { options: options() },
+        "checks" | "multiselect" => Kind::Choices { options: options() },
         "search" => Kind::Search,
         other => Kind::Unsupported(other.to_owned()),
     };
@@ -563,6 +1038,22 @@ struct Eightfold {
 
 impl Enter for Eightfold {
     async fn enter(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
+        match self.enter_once(page, field, answer).await {
+            // The privacy agreement can come up between two answers.
+            Err(Problem::Page(PageError::Covered { .. })) if self.accept_agreement(page).await? => {
+                self.enter_once(page, field, answer).await
+            }
+            entered => entered,
+        }
+    }
+}
+
+/// How often Maverick clicks an agreement that stays on screen.
+const AGREEMENT_TRIES: usize = 4;
+const AGREED: &str = "Maverick accepted the site's privacy agreement for the resume.";
+
+impl Eightfold {
+    async fn enter_once(&self, page: &Page, field: &Field, answer: &Answer) -> Result<String, Problem> {
         let control = self
             .controls
             .lock()
@@ -601,22 +1092,16 @@ impl Enter for Eightfold {
             (Answer::Choice(wanted), _) => choose(page, path, &control, wanted).await,
             (Answer::Choices(wanted), _) => {
                 for option in wanted {
-                    tick_option(page, path, option).await?;
+                    choose(page, path, &control, option).await?;
                 }
                 Ok(wanted.join(", "))
             }
         }
     }
-}
 
-/// How often Maverick clicks an agreement that stays on screen.
-const AGREEMENT_TRIES: usize = 4;
-const AGREED: &str = "Maverick accepted the site's privacy agreement for the resume.";
-
-impl Eightfold {
-    /// Accepts the privacy agreement when it is on screen. On live forms it came up after the uploaded file already showed, and then every
+    /// Accepts the privacy agreement when it is on screen, and says whether it did. On live forms it came up after the uploaded file already showed, and then every
     /// click on the form met it.
-    async fn accept_agreement(&self, page: &Page) -> Result<(), PageError> {
+    async fn accept_agreement(&self, page: &Page) -> Result<bool, PageError> {
         let button = Locator::script(
             "the privacy agreement's I Agree button",
             r#"(() => {
@@ -627,6 +1112,7 @@ impl Eightfold {
                 return top && button.contains(top) ? button : null;
             })()"#,
         );
+        let mut accepted = false;
         for _ in 0..AGREEMENT_TRIES {
             let asks = page.evaluate(&format!("!!({})", button.as_script())).await? == true;
             if !asks {
@@ -634,6 +1120,7 @@ impl Eightfold {
             }
             match page.click(&button).await {
                 Ok(()) => {
+                    accepted = true;
                     let mut notes = self.notes.lock().expect("no code panics while holding this lock");
                     if !notes.iter().any(|note| note == AGREED) {
                         notes.push(AGREED.to_owned());
@@ -644,7 +1131,7 @@ impl Eightfold {
             }
             tokio::time::sleep(AGREEMENT_GAP).await;
         }
-        Ok(())
+        Ok(accepted)
     }
 
     /// Uploads the resume. Eightfold then asks to accept its privacy agreement before it reads
@@ -736,7 +1223,16 @@ fn file_name(file: &std::path::Path) -> String {
 }
 
 async fn shows_file(page: &Page, path: &str, name: &str) -> Result<bool, Problem> {
-    let shows = format!("(({})?.innerText ?? '').includes({})", question_box(path), quoted(name));
+    let shows = format!(
+        r#"((box, name) => {{
+            const picker = box?.querySelector('input[role="combobox"]');
+            return picker ? picker.getAttribute("aria-expanded") === "false" &&
+                picker.getAttribute("aria-invalid") !== "true" && picker.value.trim() === name
+                : (box?.innerText ?? '').includes(name);
+        }})({}, {})"#,
+        question_box(path),
+        quoted(name)
+    );
     Ok(page.evaluate(&shows).await? == true)
 }
 
@@ -753,17 +1249,39 @@ async fn upload(page: &Page, path: &str, file: &std::path::Path) -> Result<Strin
     Err(Problem::Mismatch("Eightfold did not show the uploaded file"))
 }
 
+/// Reads the calling code out of the name of a country, such as 1268 from "(+1 268) Antigua and Barbuda".
+const CALLING_CODE: &str = r"((name) => (name.match(/\+([\d\s-]+)/)?.[1] ?? '').replace(/\D/g, ''))";
+
 /// Types the number without the country code, which the list beside it holds.
 async fn enter_phone(page: &Page, path: &str, number: &str) -> Result<String, Problem> {
     let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-    let national = match digits.len() {
-        11 if digits.starts_with('1') => &digits[1..],
-        _ => &digits[digits.len().saturating_sub(10)..],
-    };
+    let code_path = format!("{path}-country-code");
+    let code_input = list_input(&code_path);
+    let code = format!("({CALLING_CODE})(({})?.value ?? '')", code_input.as_script());
+    let international = number.trim_start().starts_with('+') || (digits.len() == 11 && digits.starts_with('1'));
+    let mut prefix = String::new();
+    if international && page.evaluate(&format!("!!({})", code_input.as_script())).await? == true {
+        prefix = page.evaluate(&code).await?.as_str().unwrap_or_default().to_owned();
+        if prefix.is_empty() || !digits.starts_with(&prefix) {
+            pick(page, &code_path, &digits).await?;
+            prefix = page.evaluate(&code).await?.as_str().unwrap_or_default().to_owned();
+            if prefix.is_empty() || !digits.starts_with(&prefix) {
+                return Err(Problem::Mismatch(
+                    "the selected country code does not match the phone number",
+                ));
+            }
+        }
+    } else if digits.len() == 11 && digits.starts_with('1') {
+        prefix.push('1');
+    }
+    let national = &digits[prefix.len()..];
+    if national.is_empty() {
+        return Err(Problem::Mismatch("the phone number has no national digits"));
+    }
     let input = by_id(path);
     page.fill(&input, national).await?;
     let value = format!("({})?.value ?? ''", input.as_script());
-    let same = format!("({value}).replace(/\\D/g, '').endsWith({})", quoted(national));
+    let same = format!("({value}).replace(/\\D/g, '') === {}", quoted(national));
     let entered = settles(page, &same).await?;
     let shown = page.evaluate(&value).await?.as_str().unwrap_or_default().to_owned();
     if entered { Ok(shown) } else { Err(Problem::Shows(shown)) }
@@ -771,7 +1289,7 @@ async fn enter_phone(page: &Page, path: &str, number: &str) -> Result<String, Pr
 
 async fn choose(page: &Page, path: &str, control: &str, wanted: &str) -> Result<String, Problem> {
     match control {
-        "select" | "search" => pick(page, path, wanted).await,
+        "select" | "multiselect" | "search" => pick(page, path, wanted).await,
         _ => {
             tick_option(page, path, wanted).await?;
             Ok(wanted.to_owned())
@@ -779,17 +1297,21 @@ async fn choose(page: &Page, path: &str, control: &str, wanted: &str) -> Result<
     }
 }
 
-/// Picks an option from a drop-down list. The option is the one the list spells as `wanted`,
-/// or else the longest one that `wanted` starts with, or that starts with `wanted`, such as
-/// "United States" for "United States of America".
-async fn pick(page: &Page, path: &str, wanted: &str) -> Result<String, Problem> {
-    let input = Locator::script(
+fn list_input(path: &str) -> Locator {
+    Locator::script(
         format!("the list {path}"),
         format!(
             r#"document.getElementById({})?.querySelector('input[role="combobox"]') ?? null"#,
             quoted(path)
         ),
-    );
+    )
+}
+
+/// Picks an option from a drop-down list. The option is the one the list spells as `wanted`,
+/// or else the longest one that `wanted` starts with, or that starts with `wanted`, such as
+/// "United States" for "United States of America".
+async fn pick(page: &Page, path: &str, wanted: &str) -> Result<String, Problem> {
+    let input = list_input(path);
     let list = format!(
         r#"(() => {{
             const input = {};
@@ -799,18 +1321,41 @@ async fn pick(page: &Page, path: &str, wanted: &str) -> Result<String, Problem> 
         input.as_script()
     );
     let clean = r#"((text) => (text ?? "").replace(/\s+/g, " ").trim())"#;
-    let shows = |option: &str| format!("{clean}(({})?.value) === {}", input.as_script(), quoted(option));
-    page.click(&input).await?;
-    if !settles(page, &format!("(({list}) ?? []).length > 0")).await? {
-        return Err(Problem::Mismatch("the list showed no options"));
+    let pill = |option: &str| {
+        format!(
+            r#"[...(document.getElementById({})?.querySelectorAll('[id^="selectPill"] button[aria-label]') ?? [])]
+            .some(button => {clean}(button.getAttribute('aria-label')) === 'Remove ' + {})"#,
+            quoted(path),
+            quoted(option)
+        )
+    };
+    let shows = |option: &str| {
+        format!(
+            "({clean}(({})?.value) === {} || {})",
+            input.as_script(),
+            quoted(option),
+            pill(option)
+        )
+    };
+    if page.evaluate(&pill(wanted)).await? == true {
+        return Ok(wanted.to_owned());
     }
-    let chosen = page
-        .evaluate(&format!(
+    let has_options = format!("(({list}) ?? []).length > 0");
+    let choice = |wanted: &str| {
+        format!(
             r#"(() => {{
                 const clean = {clean};
                 const norm = (text) => clean(text).toLowerCase();
                 const wanted = norm({wanted});
                 const names = (({list}) ?? []).map((option) => clean(option.title || option.textContent));
+                if ({phone_code}) {{
+                    const code = {CALLING_CODE};
+                    const matches = names.filter(name => code(name) && wanted.startsWith(code(name)));
+                    const longest = Math.max(...matches.map(name => code(name).length));
+                    const same = matches.filter(name => code(name).length === longest);
+                    // Several countries share +1. Eightfold stores just the calling code.
+                    return same.find(name => /\(\+1\) United States( of America)?$/i.test(name)) ?? same[0] ?? null;
+                }}
                 const same = names.find((name) => norm(name) === wanted);
                 if (same) return same;
                 const near = names.filter((name) => name && (wanted.startsWith(norm(name)) || norm(name).startsWith(wanted)));
@@ -818,38 +1363,122 @@ async fn pick(page: &Page, path: &str, wanted: &str) -> Result<String, Problem> 
                 return near[0] ?? null;
             }})()"#,
             wanted = quoted(wanted),
-        ))
-        .await?;
-    let Some(chosen) = chosen.as_str().map(str::to_owned) else {
-        page.press(Key::Escape).await?;
-        return Err(Problem::Mismatch("the list has no such option"));
+            phone_code = path.ends_with("-country-code"),
+        )
     };
-    if page.evaluate(&shows(&chosen)).await? == true {
+    page.click(&input).await?;
+    page.press(TOUCH).await?;
+    // A list that loads its options from a query shows none until something is typed, and then
+    // only the names that hold what was typed. So when the list shows no option like the
+    // answer, the answer is typed into it, whole and then by its first word, then by its start.
+    let mut opened = settles(page, &has_options).await?;
+    let mut queries: Vec<String> = Vec::new();
+    if !path.ends_with("-country-code") {
+        let first = wanted.split_whitespace().next().unwrap_or_default();
+        let start: String = wanted.chars().take(3).collect();
+        for query in [wanted, first, start.as_str()] {
+            if !query.is_empty() && !queries.iter().any(|known| known == query) {
+                queries.push(query.to_owned());
+            }
+        }
+    }
+    let mut queries = queries.into_iter();
+    let mut typed = false;
+    let chosen = loop {
+        if opened {
+            let chosen = page.evaluate(&choice(wanted)).await?;
+            if let Some(chosen) = chosen.as_str() {
+                break Some(chosen.to_owned());
+            }
+        }
+        let Some(query) = queries.next() else { break None };
+        typed = true;
+        page.fill(&input, &query).await?;
+        opened = settles(page, &has_options).await?;
+    };
+    let Some(chosen) = chosen else {
+        if typed {
+            // What was typed to search is not an answer.
+            page.fill(&input, "").await?;
+        }
+        page.press(Key::Escape).await?;
+        return Err(Problem::Mismatch(if opened {
+            "the list has no such option"
+        } else {
+            "the list showed no options"
+        }));
+    };
+    if !typed && page.evaluate(&shows(&chosen)).await? == true {
         page.press(Key::Escape).await?;
         return Ok(chosen);
     }
-    // The list draws itself again while the page settles, so a mouse click can land on the
-    // option next to this one. The option's own click does not move.
-    let clicked = page
-        .evaluate(&format!(
-            r#"(() => {{
-                const option = (({list}) ?? []).find((option) => {clean}(option.title || option.textContent) === {});
-                if (!option) return false;
-                option.click();
-                return true;
-            }})()"#,
-            quoted(&chosen)
-        ))
-        .await?;
-    if clicked != true {
-        return Err(Problem::Mismatch("the option went away before Maverick could pick it"));
-    }
+    click_option(page, &input, &chosen).await?;
     let closed = format!("({})?.getAttribute('aria-expanded') !== 'true'", input.as_script());
-    if settles(page, &format!("{} && {closed}", shows(&chosen))).await? {
-        Ok(chosen)
-    } else {
-        Err(Problem::Shows(text_shown(page, &input).await?))
+    settles(page, &shows(&chosen)).await?;
+    // A list that takes several answers stays open for the next one.
+    if page.evaluate(&format!("{} && !({closed})", pill(&chosen))).await? == true {
+        page.press(Key::Escape).await?;
     }
+    if !settles(page, &format!("{} && {closed}", shows(&chosen))).await? {
+        return Err(Problem::Shows(text_shown(page, &input).await?));
+    }
+    // The site can keep an answer its list no longer shows. It then takes the pick for no change.
+    if !settles(page, &unmarked(&input)).await? && text_shown(page, &input).await? == chosen {
+        take_again(page, path).await?;
+    }
+    Ok(chosen)
+}
+
+/// The key that tells the site a list is in use. Without a key press, Eightfold's lists keep a
+/// picked answer and never check it, so an older error stays. This one changes nothing by itself.
+const TOUCH: Key = Key::ArrowUp;
+
+fn unmarked(input: &Locator) -> String {
+    format!("({})?.getAttribute('aria-invalid') !== 'true'", input.as_script())
+}
+
+/// Clicks an option of an open list. The list draws itself again while the page settles, so a
+/// mouse click can land on the option next to this one. The option's own click does not move.
+async fn click_option(page: &Page, input: &Locator, option: &str) -> Result<(), Problem> {
+    let clicked = format!(
+        r#"(() => {{
+            const clean = (text) => (text ?? "").replace(/\s+/g, " ").trim();
+            const input = {};
+            const list = input && document.getElementById(input.getAttribute("aria-controls"));
+            const option = [...(list?.querySelectorAll('[role="option"]') ?? [])]
+                .find((option) => clean(option.title || option.textContent) === {});
+            option?.click();
+            return !!option;
+        }})()"#,
+        input.as_script(),
+        quoted(option)
+    );
+    if settles(page, &clicked).await? {
+        Ok(())
+    } else {
+        Err(Problem::Mismatch("the option went away before Maverick could pick it"))
+    }
+}
+
+/// Gets the site to check the answer a list shows, when the site marks it as wrong. A click on the
+/// option on show takes it back, and the next one picks it again.
+async fn take_again(page: &Page, path: &str) -> Result<(), Problem> {
+    let input = list_input(path);
+    let shown = text_shown(page, &input).await?;
+    for _ in 0..2 {
+        page.click(&input).await?;
+        page.press(TOUCH).await?;
+        if let Err(problem) = click_option(page, &input, &shown).await {
+            page.press(Key::Escape).await?;
+            return Err(problem);
+        }
+        let closed = format!("({})?.getAttribute('aria-expanded') !== 'true'", input.as_script());
+        settles(page, &closed).await?;
+        if text_shown(page, &input).await? == shown && settles(page, &unmarked(&input)).await? {
+            return Ok(());
+        }
+    }
+    Err(Problem::Mismatch("the site still marks the answer as wrong"))
 }
 
 async fn text_shown(page: &Page, input: &Locator) -> Result<String, Problem> {
@@ -929,12 +1558,33 @@ mod tests {
         for address in [
             "https://acme.eightfold.ai/careers",
             "https://acme.eightfold.ai/careers/job/abc",
+            "https://acme.eightfold.ai/careers/apply?pid=111&pid=222",
+            "https://acme.eightfold.ai/careers/job/111?pid=222",
+            "https://acme.eightfold.ai/careers/apply?x=1#pid=222",
             "https://app.eightfold.ai/careers/job/1",
             "https://eightfold.ai.example.com/careers/job/1",
             "https://careers.microsoft.com/careers/job/1",
             "http://acme.eightfold.ai/careers/job/1",
         ] {
             assert!(!is_posting(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn branded_eightfold_sites_keep_their_own_host_and_posting() {
+        for host in ["explore.jobs.netflix.net", "careers.qualcomm.com"] {
+            let job = format!("https://{host}/careers/job/790000000001");
+            let form = format!("https://{host}/careers/apply?pid=790000000001");
+            assert_eq!(apply::System::of(&job), Some(apply::System::Eightfold));
+            assert_eq!(form_address(&job), Some(form.clone()));
+            assert_eq!(posting_address(&form), Some(job));
+        }
+        for host in [
+            "sofi.com",
+            "explore.jobs.netflix.net.example.com",
+            "careers.qualcomm.com@evil.eightfold.ai",
+        ] {
+            assert!(!is_posting(&format!("https://{host}/careers/job/123")));
         }
     }
 
@@ -946,6 +1596,8 @@ mod tests {
             title: title.into(),
             required: true,
             held: false,
+            rejected: false,
+            waiting: false,
             options: options.iter().map(|&option| option.to_owned()).collect(),
         }
     }

@@ -28,6 +28,13 @@ use crate::workday;
 const SETTLE_WAIT: Duration = Duration::from_secs(3);
 const SETTLE_GAP: Duration = Duration::from_millis(50);
 
+#[derive(Default)]
+pub(crate) struct Submission<'a> {
+    pub posting: Option<&'a str>,
+    pub presses: usize,
+    pub rejected: bool,
+}
+
 /// An application system Maverick can fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum System {
@@ -162,6 +169,12 @@ impl System {
     // A generic thank-you, navigation or disappearing form is not proof of receipt.
     // Check the same signal before pressing, including on a repaired form.
     fn confirmation(self) -> String {
+        if self == Self::Eightfold {
+            return format!(
+                "[...document.querySelectorAll({})].some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')",
+                quoted(eightfold::SUBMITTED)
+            );
+        }
         if !matches!(self, Self::Amazon | Self::Generic) {
             return format!(
                 "(document.querySelector({}) || location.pathname.includes('/jobTasks/completed/'))",
@@ -231,7 +244,7 @@ impl System {
             Self::Eightfold => {
                 r#"(() => {
                     const found = [...document.querySelectorAll('button[data-test-id="submitApplicationButton"]')]
-                        .filter((button) => button.getClientRects().length > 0 && !button.disabled);
+                        .filter((button) => button.getClientRects().length > 0 && getComputedStyle(button).visibility === "visible" && !button.disabled && button.getAttribute("aria-disabled") !== "true");
                     return found.length === 1 ? found[0] : null;
                 })()"#
             }
@@ -267,7 +280,8 @@ impl System {
 
     /// Check the queue's live approval again after waiting for the button.
     pub async fn submit_if_approved(self, page: &Page, may_submit: &AtomicBool) -> Result<Sent, FillError> {
-        self.submit_once(page, may_submit, &mut false, None).await
+        self.submit_once(page, may_submit, &mut Submission::default(), None)
+            .await
     }
 
     /// Only an explicit rejection can lead to a second press. The same form must still
@@ -278,6 +292,18 @@ impl System {
         answers: &Answers,
         report: &mut Report,
         may_submit: &AtomicBool,
+    ) -> Result<Sent, FillError> {
+        self.submit_tracked(page, answers, report, may_submit, &mut Submission::default())
+            .await
+    }
+
+    pub(crate) async fn submit_tracked(
+        self,
+        page: &Page,
+        answers: &Answers,
+        report: &mut Report,
+        may_submit: &AtomicBool,
+        submission: &mut Submission<'_>,
     ) -> Result<Sent, FillError> {
         if report.end == End::Sent {
             return Ok(Sent::Confirmed);
@@ -301,6 +327,15 @@ impl System {
         }
         if before.fields.iter().any(|field| refuses(field, answers.handed_back)) {
             if !generic::repair(page, answers, &before, report).await? {
+                if self == Self::Eightfold {
+                    let current = generic::scan_page(page).await?;
+                    if let Some(field) = current.fields.iter().find(|field| refuses(field, answers.handed_back)) {
+                        return Ok(Sent::Unconfirmed(format!(
+                            "Check {} in the tab: {}",
+                            field.label, field.validation
+                        )));
+                    }
+                }
                 return Ok(Sent::Unconfirmed(
                     "The page still shows a field error. Check it in the tab.".into(),
                 ));
@@ -313,11 +348,10 @@ impl System {
             }
             before = generic::scan_page(page).await?;
         }
-        let mut rejected = false;
         let sent = self
-            .submit_once(page, may_submit, &mut rejected, Some((&before, &answers.email)))
+            .submit_once(page, may_submit, submission, Some((&before, &answers.email)))
             .await?;
-        if rejected
+        if submission.rejected
             && may_submit.load(Ordering::SeqCst)
             && generic::repair(page, answers, &before, report).await?
             && report.held_for_the_user().is_none()
@@ -330,7 +364,7 @@ impl System {
             {
                 return Ok(Sent::Unconfirmed(reason));
             }
-            return self.submit_if_approved(page, may_submit).await;
+            return self.submit_once(page, may_submit, submission, None).await;
         }
         Ok(sent)
     }
@@ -370,11 +404,11 @@ impl System {
         self,
         page: &Page,
         may_submit: &AtomicBool,
-        rejected: &mut bool,
+        submission: &mut Submission<'_>,
         context: Option<(&generic::Snapshot, &str)>,
     ) -> Result<Sent, FillError> {
         if self == Self::Icims {
-            return icims::submit(page, may_submit, rejected).await;
+            return icims::submit(page, may_submit, &mut submission.rejected).await;
         }
         if self == Self::Ashby
             && let Some(reason) = ashby::remaining_questions(page).await?
@@ -403,11 +437,35 @@ impl System {
             }
         }
         let button = self.submit_button();
-        if !self
-            .shows_submit(page)
-            .await
-            .map_err(during("looking for the Submit button"))?
-        {
+        let ready = if self == Self::Eightfold {
+            let receipt = self.confirmation();
+            let ready = format!(
+                "({receipt}) || !!({}) || ({}).length > 0",
+                button.as_script(),
+                eightfold::REFUSED
+            );
+            settles(page, &ready).await?;
+            if page.evaluate(&receipt).await? == true {
+                return Ok(Sent::Confirmed);
+            }
+            let errors = page
+                .evaluate(&format!("({}).slice(0, 3).join(' ')", eightfold::REFUSED))
+                .await?;
+            if let Some(reason) = errors.as_str().filter(|message| !message.is_empty()) {
+                return Ok(Sent::Unconfirmed(format!(
+                    "Check the Eightfold form in the tab: {reason}"
+                )));
+            }
+            if let Some(problem) = eightfold::check_submit(page, submission.posting).await? {
+                return Ok(Sent::Unconfirmed(problem));
+            }
+            self.shows_submit(page).await?
+        } else {
+            self.shows_submit(page)
+                .await
+                .map_err(during("looking for the Submit button"))?
+        };
+        if !ready {
             let missing = "The form is complete, and Maverick did not find one Submit button on the page. \
                            Submit it in the tab yourself.";
             return Ok(Sent::Unconfirmed(missing.to_owned()));
@@ -469,6 +527,8 @@ impl System {
         {
             return Ok(Sent::Unconfirmed("Approval was withdrawn before submission.".into()));
         }
+        submission.presses += 1;
+        submission.rejected = false;
         let look = format!(
             r#"(() => {{
                 if ({confirmation}) return "confirmed";
@@ -518,7 +578,7 @@ impl System {
                 }}
                 // Workday reads each new page's name out as an alert.
                 const formErrors = messages.filter((t) => t.length < 240 && !/ page is loaded\.?$/i.test(t) && (!before.has(t) || /your form needs corrections|missing entry for required field|please fix the following|please correct the errors/i.test(t)));
-                if (formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
+                if (!{eightfold} && formErrors.length > 0) return "refused: " + formErrors.slice(0, 3).join(" ");
                 if ({ashby} && window.__maverickInvalidBefore) {{
                     const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(el =>
                         !window.__maverickInvalidBefore.has(el) && el.getClientRects().length &&
@@ -564,7 +624,10 @@ impl System {
                 )));
             }
             if let Some(errors) = last.strip_prefix("refused: ") {
-                *rejected = !entered_code;
+                submission.rejected = !entered_code;
+                if self == Self::Eightfold {
+                    page.evaluate(eightfold::REMEMBER_REJECTION).await?;
+                }
                 return Ok(Sent::Unconfirmed(format!(
                     "Maverick pressed Submit, and {name} did not take the form: {errors} Fix it in the tab, then \
                      submit it yourself."

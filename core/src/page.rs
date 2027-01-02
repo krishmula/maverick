@@ -173,6 +173,47 @@ impl Page {
         Ok(page)
     }
 
+    pub(crate) fn tab_ids(&self) -> Vec<i32> {
+        match self.bridge.state() {
+            crate::bridge::BrowserState::Connected { tabs } => tabs
+                .into_iter()
+                .filter(|tab| tab.connection == self.connection)
+                .map(|tab| tab.tab.id)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    // Chrome can omit openerTabId for a sign-in window. The debugger still identifies its opener.
+    pub(crate) async fn new_popup(&self, before: &mut Vec<i32>, accept: impl Fn(&str) -> bool) -> Option<Page> {
+        let crate::bridge::BrowserState::Connected { tabs } = self.bridge.state() else {
+            return None;
+        };
+        let mut candidates = tabs.into_iter().filter(|tab| {
+            tab.connection == self.connection
+                && !before.contains(&tab.tab.id)
+                && tab.tab.id != self.tab_id
+                && accept(&tab.tab.url)
+        });
+        let tab = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let info = self.send("Target.getTargetInfo", json!({})).await.ok()?;
+        let parent = info["targetInfo"]["targetId"].as_str()?;
+        let popup = Page::attach(self.bridge.clone(), &tab).await.ok()?;
+        if popup
+            .send("Target.getTargetInfo", json!({}))
+            .await
+            .is_ok_and(|info| info["targetInfo"]["openerId"] == parent)
+        {
+            return Some(popup);
+        }
+        before.push(tab.tab.id);
+        let _ = popup.detach().await;
+        None
+    }
+
     async fn attach_debugger(&self) -> Result<(), PageError> {
         self.request(&Command::AttachDebugger { tab_id: self.tab_id }).await?;
         self.request(&self.debug("Page.enable", json!({}))).await?;

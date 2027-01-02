@@ -109,6 +109,9 @@ pub fn form_address(address: &str) -> Option<String> {
 /// Recording an application needs stronger evidence than stopping navigation.
 /// A generic success page can also follow an upload or a sign-in.
 pub fn confirms_application(initial_url: &str, initial_title: &str, url: &str, title: &str) -> bool {
+    if crate::eightfold::is_posting(initial_url) {
+        return crate::eightfold::is_receipt(initial_url, url);
+    }
     let receipt_url = |address: &str| {
         let path = address
             .split(['?', '#'])
@@ -978,6 +981,12 @@ async fn detect_configured(page: &Page) -> Result<Option<(System, Option<String>
         Err(error) if error.ends_the_work() => return Err(during("inspecting frames")(error)),
         Err(_) => Vec::new(),
     };
+    if let Some(top) = urls.first()
+        && System::configured(top).is_none()
+        && crate::eightfold::branded_site(page, top).await?
+    {
+        return Ok(Some((System::Eightfold, None)));
+    }
     Ok(configured_in_urls(&urls))
 }
 
@@ -1573,10 +1582,15 @@ impl Snapshot {
         }
         let plain = |name: &str| name.trim_end_matches("[]").replace('_', "-");
         let path = plain(&field.path);
+        // Boxes of different names in one group can each be a question of their own. What the
+        // group holds then says nothing about one of them.
+        let of_several = |item: &ScannedField| {
+            item.widget == "checkbox_group" && item.name.is_empty() && field.question.kind == Kind::YesNo
+        };
         let keyed: Vec<_> = self
             .fields
             .iter()
-            .filter(|item| !path.is_empty() && item.keys.iter().any(|key| plain(key) == path))
+            .filter(|item| !path.is_empty() && item.keys.iter().any(|key| plain(key) == path) && !of_several(item))
             .collect();
         if let [item] = keyed[..] {
             return Some(item);
@@ -3348,6 +3362,24 @@ mod tests {
             "https://careers.example/application-submitted",
             "Done"
         ));
+    }
+
+    #[test]
+    fn eightfold_tab_confirmation_belongs_to_the_approved_posting() {
+        let initial = "https://acme.eightfold.ai/careers/apply?pid=123";
+        let confirmed = |url, title| confirms_application(initial, "Apply", url, title);
+        assert!(confirmed(
+            "https://acme.eightfold.ai/careers/apply/success?pid=123",
+            "Application"
+        ));
+        for url in [
+            "https://acme.eightfold.ai/careers/apply/success?pid=456",
+            "https://other.eightfold.ai/careers/apply/success?pid=123",
+            "https://acme.eightfold.ai/careers/apply?pid=456",
+            "https://id.example.com/success",
+        ] {
+            assert!(!confirmed(url, "Thank you for applying"), "{url}");
+        }
     }
 
     #[test]
