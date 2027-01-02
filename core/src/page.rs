@@ -18,7 +18,8 @@ use crate::bridge::{Bridge, BridgeError, Command, ConnectionId, DebuggerEvent, T
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_GAP: Duration = Duration::from_millis(100);
-/// How often a click looks again at an element that something covers, and the pause between looks.
+/// How often a click looks again at an element that something covers, and the pause between looks
+/// and between presses that missed.
 const COVER_RETRIES: usize = 8;
 const PRESS_TRIES: usize = 5;
 const COVER_GAP: Duration = Duration::from_millis(250);
@@ -535,6 +536,8 @@ impl Page {
                 return Ok(true);
             }
             let _ = self.evaluate("window.__maverickPress?.stop()").await;
+            // A dialog that is still opening moves the element for a few hundred milliseconds.
+            tokio::time::sleep(COVER_GAP).await;
         }
         Err(PageError::Covered {
             element: element.name.clone(),
