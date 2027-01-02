@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use maverick_core::answers::{Answers, Given, Kind};
+use maverick_core::application_answers::Draft;
 use maverick_core::apply::{End, FieldResult, FillError, Outcome, Report, Sent, Source, System};
 use maverick_core::ashby;
 use maverick_core::bridge::{self, Bridge, BrowserState, Command, Tab, Unloaded};
@@ -3972,6 +3973,40 @@ async fn a_press_never_lands_on_what_moved_under_the_mouse() {
     assert_eq!(page.evaluate("heard.at(-1)").await.unwrap(), "click other");
 }
 
+/// A dialog that is still opening moves its buttons under every press until it is done.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn a_press_waits_for_a_dialog_that_is_still_opening() {
+    let Running {
+        bridge,
+        mut states,
+        scratch: _scratch,
+        _browser,
+    } = launch("data:text/html,<title>First</title>");
+    let tabs = wait_for(&mut states, "the tab listed", |tabs| titled(tabs, "First").is_some()).await;
+    let page = Page::attach(bridge, &titled(&tabs, "First").unwrap()).await.unwrap();
+    let url = serve(
+        r#"<title>Opening</title><style>button { display: block; height: 20px; width: 200px }</style>
+        <div id="list"><button id="wanted">Wanted</button></div>
+        <script>
+        window.heard = [];
+        document.addEventListener('click', (event) => heard.push(event.target.id));
+        let opened;
+        document.getElementById('wanted').addEventListener('mousemove', () => {
+            opened ??= performance.now() + 700;
+            if (performance.now() > opened) return;
+            const other = document.createElement('button');
+            other.id = 'other';
+            document.getElementById('list').prepend(other);
+        });
+        </script>"#,
+    )
+    .await;
+    page.navigate(&url).await.unwrap();
+    page.click(&Locator::css("#wanted")).await.unwrap();
+    assert_eq!(page.evaluate("heard").await.unwrap(), json!(["wanted"]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MAVERICK_E2E_CHROME"]
 async fn every_dropdown_a_form_adds_is_opened_and_read_before_it_is_answered() {
@@ -5299,6 +5334,78 @@ async fn eightfold_keeps_a_resume_selected_in_a_closed_dropdown() {
     assert_eq!(page.evaluate("!!window.changed").await.unwrap(), false, "{report:?}");
     assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
     page.detach().await.unwrap();
+}
+
+/// A signed-in account offers the resume it kept from an earlier application, here under the same
+/// name. The one Maverick picked goes in once, and a failed upload never passes as done.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MAVERICK_E2E_CHROME"]
+async fn eightfold_replaces_the_resume_an_account_kept() {
+    let mut run = launch_eightfold_fixture();
+    let resume = run.scratch.path().join("Ada.pdf");
+    fs::write(&resume, "the picked resume").unwrap();
+    let mut page = open_eightfold_fixture(
+        &mut run,
+        r##"<div class="q"><label id="Resume_resume_label" class="required-x">Upload your resume</label>
+        <input role="combobox" aria-expanded="false" aria-invalid="false" value="Ada.pdf">
+        <input type="file"></div>
+        <button data-test-id="submitApplicationButton" onclick="this.outerHTML='<div id=form-submission-success-message>Sent</div>'">Submit</button>
+        <script>
+        window.uploads = [];
+        document.querySelector("input[type=file]").onchange = async (event) => {
+            const text = await event.target.files[0].text();
+            event.target.value = "";
+            const request = new XMLHttpRequest();
+            request.open("GET", "/api/application/v2/resume_upload?domain=fixture");
+            request.onload = () => uploads.push(request.status + " " + text);
+            request.send();
+        };
+        </script>"##,
+        r#"[{"questions":[{"questionId":"resume","type":"resumeUpload","required":true}]}]"#,
+    )
+    .await;
+    page.send("Fetch.enable", json!({"patterns":[{"urlPattern":"*/resume_upload*"}]}))
+        .await
+        .unwrap();
+    let mut events = run.bridge.events();
+    // A form opened again keeps what it holds, apart from this resume.
+    let mut answers = eightfold_answers(Some(&resume));
+    let database = run.scratch.path().join("maverick.db");
+    let address = "https://fixture.eightfold.ai/careers/job/1";
+    Draft::load(&database, address, &mut answers, false).unwrap();
+    page.draft = Some(Draft::load(&database, address, &mut answers, true).unwrap());
+    let mut statuses = [500, 200].into_iter();
+    let answers_uploads = async {
+        while let Ok(event) = events.recv().await {
+            if event.method != "Fetch.requestPaused" {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            page.send(
+                "Fetch.fulfillRequest",
+                json!({"requestId": event.params["requestId"], "responseCode": statuses.next().unwrap(), "body": ""}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let fills = async {
+        let report = System::Eightfold.fill(&page, &answers).await.unwrap();
+        let wanted = json!(["500 the picked resume", "200 the picked resume"]);
+        assert_eq!(page.evaluate("window.uploads").await.unwrap(), wanted, "{report:?}");
+        assert!(
+            matches!(report.outcomes[0].result, FieldResult::Filled { .. }),
+            "{report:?}"
+        );
+        assert_eq!(report.first_try_failures.len(), 1, "{report:?}");
+        System::Eightfold.fill(&page, &answers).await.unwrap();
+        assert_eq!(page.evaluate("window.uploads").await.unwrap(), wanted);
+    };
+    tokio::select! {
+        () = fills => {}
+        () = answers_uploads => panic!("the tab went away"),
+    }
+    assert_eq!(System::Eightfold.submit(&page).await.unwrap(), Sent::Confirmed);
 }
 
 /// Microsoft's agreements are three questions in one fieldset, each a group of one tick box that

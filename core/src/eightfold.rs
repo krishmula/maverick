@@ -331,6 +331,16 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
         note: None,
         end: End::Page,
     };
+    // An account offers the resume it kept, which can be an old one under the same name.
+    let replace_saved = answers.resume.is_file()
+        && page
+            .evaluate(&format!(
+                "{SENT_RESUME} !== {}",
+                quoted(&resume_version(&answers.resume))
+            ))
+            .await
+            .map_err(during("checking which resume the form holds"))?
+            == true;
     let mut done: HashSet<String> = HashSet::new();
     // The questions in the order the fill took them, each with what happened to it last.
     let mut taken: Vec<(String, Outcome)> = Vec::new();
@@ -342,8 +352,11 @@ pub async fn fill(page: &Page, answers: &Answers) -> Result<Report, FillError> {
     let mut taken_again: HashSet<String> = HashSet::new();
     loop {
         let seen = page.evaluate(READ).await.map_err(during("reading the form"))?;
-        let seen: Vec<Seen> = Vec::deserialize(seen)
+        let mut seen: Vec<Seen> = Vec::deserialize(seen)
             .map_err(|error| FillError::UnexpectedForm(format!("the form's fields could not be read: {error}")))?;
+        for field in seen.iter_mut().filter(|field| field.saved && replace_saved) {
+            field.held = done.contains(&field.path);
+        }
         // A late resume read empties what was typed. An answer that went in and is gone from the
         // form goes in again. A box that holds anything, even something else, stays as it is: it
         // may be what the user typed.
@@ -822,6 +835,9 @@ struct Seen {
     /// True for a list that shows an answer the site marks as wrong.
     #[serde(default)]
     rejected: bool,
+    /// True for a resume that the signed-in account may have kept from an earlier application.
+    #[serde(default)]
+    saved: bool,
     /// True while the control is disabled, as the state is until the country is chosen.
     #[serde(default)]
     waiting: bool,
@@ -878,7 +894,7 @@ const READ: &str = r#"(() => {
             const held = picker ? picker.getAttribute("aria-expanded") === "false" &&
                 picker.getAttribute("aria-invalid") !== "true" && /\.(pdf|docx?)$/i.test(picker.value.trim())
                 : /\.(pdf|docx?)\b/i.test(box.innerText);
-            out.push({ ...base, control: "resume", held });
+            out.push({ ...base, control: "resume", held, saved: held && !!picker });
         } else if (file) {
             out.push({ ...base, control: "file", held: false });
         } else if (control?.getAttribute("role") === "radiogroup") {
@@ -1138,6 +1154,10 @@ impl Eightfold {
     /// the resume.
     async fn upload_resume(&self, page: &Page, path: &str, file: &std::path::Path) -> Result<String, Problem> {
         let name = file_name(file);
+        // The list can show a saved resume of the same name all along, so only the site's answer
+        // to the upload says that this one is in.
+        let same_name = shows_file(page, path, &name).await?;
+        page.evaluate(WATCH_UPLOADS).await?;
         page.upload(&file_input(path), &[file]).await?;
         let agreement = Locator::script(
             "the privacy agreement's I Agree button",
@@ -1158,7 +1178,14 @@ impl Eightfold {
                 return Err(Problem::Mismatch("Eightfold did not show the uploaded resume"));
             }
             let asks = page.evaluate(&format!("!!({})", agreement.as_script())).await? == true;
-            if !asks && shows_file(page, path, &name).await? {
+            let taken = page.evaluate("window.__maverickUploaded").await?;
+            if taken == false {
+                return Err(Problem::Mismatch("Eightfold did not take the resume"));
+            }
+            let uploaded = !same_name || taken == true;
+            if !asks && uploaded && shows_file(page, path, &name).await? {
+                let sent = format!("{SENT_RESUME} = {}", quoted(&resume_version(file)));
+                page.evaluate(&sent).await?;
                 return Ok(name);
             }
             if asks {
@@ -1180,6 +1207,28 @@ impl Eightfold {
             tokio::time::sleep(LOOK_GAP).await;
         }
     }
+}
+
+/// Where a tab keeps which resume Maverick put in its form, so that a later fill leaves it alone.
+const SENT_RESUME: &str = r#"sessionStorage["maverick.resume." + new URLSearchParams(location.search).get("pid")]"#;
+
+/// Notes whether the site took an upload, once it answers.
+const WATCH_UPLOADS: &str = r#"(() => {
+    window.__maverickUploaded = null;
+    window.__maverickUploads?.disconnect();
+    window.__maverickUploads = new PerformanceObserver((list) => {
+        const upload = list.getEntries().find((entry) => /\/resume_upload\b/.test(entry.name));
+        if (upload) window.__maverickUploaded = upload.responseStatus >= 200 && upload.responseStatus < 300;
+    });
+    window.__maverickUploads.observe({ type: "resource" });
+})()"#;
+
+/// Tells one version of a resume file from the next.
+fn resume_version(file: &std::path::Path) -> String {
+    let (size, changed) = std::fs::metadata(file)
+        .map(|found| (found.len(), found.modified().ok()))
+        .unwrap_or_default();
+    format!("{} {size} {changed:?}", file.display())
 }
 
 /// The control of the question with this id in the page.
@@ -1597,6 +1646,7 @@ mod tests {
             required: true,
             held: false,
             rejected: false,
+            saved: false,
             waiting: false,
             options: options.iter().map(|&option| option.to_owned()).collect(),
         }
