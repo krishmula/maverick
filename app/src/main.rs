@@ -82,6 +82,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some("run") => return cli::run(),
         Some("tracker") => return cli::tracker(&arguments.collect::<Vec<_>>()),
+        Some("application-mail") => {
+            const USAGE: &str = "usage: maverick application-mail [--days <count>]";
+            let days = match (arguments.next().as_deref(), arguments.next()) {
+                (None, _) => 30,
+                (Some("--days"), Some(count)) => count.parse().map_err(|_| USAGE)?,
+                _ => return Err(USAGE.into()),
+            };
+            return cli::application_mail(days);
+        }
         Some("google") => return cli::google(&arguments.collect::<Vec<_>>()),
         Some("ticktick") => return cli::ticktick(&arguments.collect::<Vec<_>>()),
         Some("models") => return cli::models(&arguments.collect::<Vec<_>>()),
